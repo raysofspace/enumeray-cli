@@ -61,6 +61,9 @@ pub struct ContextCreate {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ShareBootstrap {
+    /// Require private access and share-scoped publication registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_share: Option<bool>,
     #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub model: ModelMetadata,
     #[cfg_attr(feature = "openapi", schema(value_type = Object))]
@@ -550,19 +553,6 @@ impl utoipa::ToSchema for InvitationCreate {}
 #[serde(deny_unknown_fields)]
 pub struct InvitationAcceptance {
     pub token: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AccessRequestCreate {
-    #[serde(default)]
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AccessRequestDecision {
-    pub decision: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

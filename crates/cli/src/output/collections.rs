@@ -7,11 +7,6 @@ use serde_json::Value;
 use std::fmt::Write;
 
 type Columns = &'static [(&'static str, &'static str)];
-const MODELS: Columns = &[
-    ("MODEL", "/model_id"),
-    ("NAME", "/name"),
-    ("DESCRIPTION", "/description"),
-];
 const RUNS: Columns = &[
     ("RUN", "/run_id"),
     ("MODEL", "/model_id"),
@@ -41,9 +36,6 @@ pub(super) fn render(output: &mut String, args: &Args, value: &Value) -> bool {
     // The command, not a guessed response shape, selects collection rendering.
     let (title, columns, page, mut words): (&str, Columns, &PageArgs, Vec<String>) =
         match &args.command {
-            Command::Model(Model::List { page }) => {
-                ("Models", MODELS, page, vec!["model".into(), "list".into()])
-            }
             Command::Model(Model::Publications { id, page }) => (
                 "Publications",
                 &[
@@ -147,18 +139,6 @@ pub(super) fn render(output: &mut String, args: &Args, value: &Value) -> bool {
                 ],
                 page,
                 vec!["connector".into(), "list".into()],
-            ),
-            Command::Access(Access::Requests { model, page }) => (
-                "Access requests",
-                &[
-                    ("REQUEST", "/id"),
-                    ("USER", "/user_id"),
-                    ("STATUS", "/status"),
-                    ("MESSAGE", "/message"),
-                    ("CREATED", "/created_at"),
-                ],
-                page,
-                vec!["access".into(), "requests".into(), model.clone()],
             ),
             Command::Access(Access::Invitations { model, page }) => (
                 "Invitations",
@@ -313,7 +293,6 @@ pub(super) fn render(output: &mut String, args: &Args, value: &Value) -> bool {
         );
     }
     match &args.command {
-        Command::Model(Model::List { .. }) => output.push_str("Inspect access, availability, contract and disclosure with model get MODEL_ID.\n"),
         Command::Model(Model::Publications { id, .. }) => super::next(output, args, &["model", "publication", id, "PUBLICATION_ID"]),
         Command::Connector(Connector::Grant(ConnectorGrant::List { .. })) => output.push_str("A revoked timestamp marks withdrawn authority; a missing timestamp alone does not establish execution readiness.\n"),
         Command::Run(Run::List { .. }) | Command::Model(Model::Runs { .. }) => output.push_str("Inspect current state and results with run get RUN_ID.\n"),

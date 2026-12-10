@@ -16,7 +16,6 @@ use enumeray_contracts::{
         PublicationActivationReceipt, PublicationCreate, PublicationDetail,
         PublicationRegistration,
     },
-    models::parse_publication,
     numeric::equivalent,
 };
 use serde_json::{Value, json};
@@ -52,7 +51,6 @@ pub(crate) fn execute(
             file.as_deref(),
             rollback_from.as_deref(),
             candidate.as_deref(),
-            None,
         )
         .map(|mut value| {
             next_invocation(args, &mut value);
@@ -119,92 +117,6 @@ pub(crate) fn execute(
     }
 }
 
-pub(crate) fn wizard_init(
-    args: &Args,
-    client: &EnumerayClient,
-    path: &Path,
-    model: &str,
-    source: &Value,
-) -> Result<Value, Failure> {
-    let mut value = init(client, model, path, None, None, None, Some(source))?;
-    next_invocation(args, &mut value);
-    Ok(value)
-}
-
-pub(crate) fn wizard_status(
-    args: &Args,
-    client: &EnumerayClient,
-    path: &Path,
-    model: &str,
-    source: &Value,
-) -> Result<Value, Failure> {
-    let directory = Directory::inspect(path)?;
-    let (release, mut progress, snapshot) = wizard_snapshot(client, &directory, model, source)?;
-    // Validate the remote identity without retaining observations on disk.
-    observe_identity(&release, &mut progress, &snapshot)?;
-    wizard_summary(args, &directory, &release, &progress, &snapshot)
-}
-
-pub(crate) fn wizard_review(
-    args: &Args,
-    client: &EnumerayClient,
-    path: &Path,
-    model: &str,
-    source: &Value,
-    approved: &Value,
-) -> Result<Value, Failure> {
-    let directory = Directory::open(path)?;
-    let (release, mut progress, snapshot) = wizard_snapshot(client, &directory, model, source)?;
-    observe_identity(&release, &mut progress, &snapshot)?;
-    let latest = review_candidate(&release, &progress, &snapshot)?;
-    if latest != serde_json::from_value::<Review>(approved.clone())? {
-        return Err(invalid(
-            "Current publication or candidate authority changed after your preview. Inspect the comparison and confirm it again.",
-        )
-        .into());
-    }
-    progress.review = Some(latest);
-    directory.write("state.json", &progress, true)?;
-    wizard_summary(args, &directory, &release, &progress, &snapshot)
-}
-
-fn wizard_snapshot(
-    client: &EnumerayClient,
-    directory: &Directory,
-    model: &str,
-    source: &Value,
-) -> Result<(Release, Progress, Snapshot), Failure> {
-    let (release, progress) = directory.load(client)?;
-    if release.model_id != model
-        || release.source["kind"] != "publication"
-        || !equivalent(&release.source["publication"], source)
-    {
-        return Err(invalid(
-            "The saved candidate belongs to a different model or declaration. Preserve this directory and start a new setup for the revised declaration.",
-        )
-        .into());
-    }
-    require_account(&release, client.me()?.user_id)?;
-    let snapshot = inspect(client, &release)?;
-    Ok((release, progress, snapshot))
-}
-
-fn wizard_summary(
-    args: &Args,
-    directory: &Directory,
-    release: &Release,
-    progress: &Progress,
-    snapshot: &Snapshot,
-) -> Result<Value, Failure> {
-    let mut value = summary(directory, release, progress, snapshot)?;
-    next_invocation(args, &mut value);
-    if matches!(value["stage"].as_str(), Some("ready" | "reviewed")) {
-        value["review_snapshot"] =
-            serde_json::to_value(review_candidate(release, progress, snapshot)?)?;
-    }
-    Ok(value)
-}
-
 fn init(
     client: &EnumerayClient,
     model: &str,
@@ -212,7 +124,6 @@ fn init(
     file: Option<&Path>,
     rollback: Option<&str>,
     adopted: Option<&str>,
-    approved_source: Option<&Value>,
 ) -> Result<Value, Error> {
     if std::fs::symlink_metadata(path).is_ok() {
         return Err(invalid(
@@ -250,15 +161,8 @@ fn init(
             candidate,
             json!({"kind":"adopted","publication":publication}),
         )
-    } else if file.is_some() || approved_source.is_some() {
-        let (source, parsed) = match approved_source {
-            Some(source) => {
-                let parsed = parse_publication(&serde_json::to_vec(source)?)
-                    .map_err(|error| invalid(error.to_string()))?;
-                (source.clone(), parsed)
-            }
-            None => publication_source(file.expect("file or approved source"))?,
-        };
+    } else if let Some(file) = file {
+        let (source, parsed) = publication_source(file)?;
         if parsed.model.id != model {
             return Err(invalid(
                 "Publication source model ID differs from the selected release model.",

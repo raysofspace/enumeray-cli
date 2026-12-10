@@ -2,7 +2,7 @@
 use super::{typed_get, typed_mutate, typed_paged_get};
 use enumeray_contracts::management::*;
 
-use super::{accept_transfer, member, paged_get};
+use super::{accept_transfer, member};
 use crate::{args::Model, manifest::publication_source};
 use enumeray_client::{EnumerayClient, Error};
 use enumeray_contracts::{
@@ -16,7 +16,6 @@ use serde_json::Value;
 
 pub(crate) fn model(client: &EnumerayClient, command: &Model) -> Result<Value, Error> {
     match command {
-        Model::List { page } => paged_get(client, &["models"], page),
         Model::Get { id } => typed_get::<ManagedModel>(client, &["models", id]),
         Model::Create {
             id,
@@ -48,11 +47,7 @@ pub(crate) fn model(client: &EnumerayClient, command: &Model) -> Result<Value, E
                 &ModelCreate { model: metadata },
             )
         }
-        Model::Validate { .. }
-        | Model::Init { .. }
-        | Model::Release(_)
-        | Model::Setup(_)
-        | Model::Share(_) => {
+        Model::Validate { .. } | Model::Init { .. } | Model::Release(_) | Model::Share(_) => {
             unreachable!()
         }
         Model::Publications { id, page } => typed_paged_get::<Collection<PublicationSummary>>(

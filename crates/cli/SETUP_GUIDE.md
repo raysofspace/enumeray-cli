@@ -218,9 +218,8 @@ Arrange host installation access as well as the compute grant.
 
 The author runs `enumeray connector grant available`. The handoff is
 complete when the command shows the intended context and the author knows
-where and how to install the release. The author can then use
-[`enumeray model setup`](AUTHOR_GUIDE.md#use-guided-model-setup) to prepare
-the model, run a candidate trial and review it for activation.
+where and how to install the release. The author can then
+[save the release, run a candidate trial, and review it for activation](AUTHOR_GUIDE.md#save-a-release-resume-readiness-review-and-activate).
 For day-to-day service tasks, see
 [service operation](../connector/README.md#enrollment-and-service-operation).
 

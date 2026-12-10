@@ -275,7 +275,7 @@ mod tests {
     fn unconfigured_default_and_named_profiles_use_the_public_service_without_saving() {
         let profiles = Profiles::default();
         for name in ["default", "analysis"] {
-            let args = Args::parse_from(["enumeray", "--profile", name, "model", "list"]);
+            let args = Args::parse_from(["enumeray", "--profile", name, "describe", "example"]);
             assert!(args.api.is_none());
             assert_eq!(api_origin(&args, None), "https://api.enumeray.com");
             assert_eq!(
@@ -307,10 +307,10 @@ mod tests {
         profiles
             .profiles
             .insert("default".into(), Profile::new("invalid-origin".into()));
-        let args = Args::parse_from(["enumeray", "model", "list"]);
+        let args = Args::parse_from(["enumeray", "describe", "example"]);
         assert!(client(&args, &profiles).is_err());
         profiles.profiles.get_mut("default").unwrap().api_url = "https://api.enumeray.com/".into();
-        let args = Args::parse_from(["enumeray", "--api", "invalid-origin", "model", "list"]);
+        let args = Args::parse_from(["enumeray", "--api", "invalid-origin", "describe", "example"]);
         assert!(client(&args, &profiles).is_err());
     }
 

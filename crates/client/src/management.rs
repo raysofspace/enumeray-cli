@@ -255,59 +255,6 @@ impl ManagementClient<'_> {
                 None,
             )
     }
-    pub fn access_requests(
-        &self,
-        model_id: &str,
-        query: &[(&str, &str)],
-    ) -> Result<Collection<AccessRequestSummary>, Error> {
-        let path = resource_path(&["models", model_id, "access-requests"])?;
-        let mut url = reqwest::Url::parse(&format!("https://enumeray.invalid{path}"))
-            .expect("encoded resource path");
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query.iter().copied());
-        }
-        let path = format!(
-            "{}{}",
-            url.path(),
-            url.query().map(|q| format!("?{q}")).unwrap_or_default()
-        );
-        self.client
-            .request::<Collection<AccessRequestSummary>, serde_json::Value>(
-                Method::GET,
-                &path,
-                None,
-                None,
-            )
-    }
-    pub fn request_access(
-        &self,
-        model_id: &str,
-        request: &AccessRequestCreate,
-    ) -> Result<AccessRequestReceipt, Error> {
-        let path = resource_path(&["models", model_id, "access-requests"])?;
-        self.client
-            .request::<AccessRequestReceipt, AccessRequestCreate>(
-                Method::POST,
-                &path,
-                Some(request),
-                None,
-            )
-    }
-    pub fn decide_access(
-        &self,
-        model_id: &str,
-        request_id: &str,
-        request: &AccessRequestDecision,
-    ) -> Result<AccessDecisionReceipt, Error> {
-        let path = resource_path(&["models", model_id, "access-requests", request_id])?;
-        self.client
-            .request::<AccessDecisionReceipt, AccessRequestDecision>(
-                Method::PUT,
-                &path,
-                Some(request),
-                None,
-            )
-    }
     pub fn publication_delegations(
         &self,
         model_id: &str,

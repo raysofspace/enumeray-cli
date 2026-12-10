@@ -3,9 +3,6 @@ mod cancel;
 mod collect;
 pub(crate) mod recovery;
 pub(crate) mod state;
-mod wizard;
-
-pub(crate) use wizard::{wizard_preview, wizard_status, wizard_submit};
 
 use crate::{
     app::{Completion, Failure},

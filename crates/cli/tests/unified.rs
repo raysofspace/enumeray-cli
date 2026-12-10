@@ -33,6 +33,7 @@ fn one_help_tree_and_version_work_without_profiles() {
         vec!["connector", "--help"],
         vec!["connector", "run", "--help"],
         vec!["model", "share", "--help"],
+        vec!["model", "get", "--help"],
         vec!["compute-runner", "--help"],
         vec!["local-worker", "--help"],
         vec!["transfer-worker", "--help"],
@@ -72,6 +73,15 @@ fn one_help_tree_and_version_work_without_profiles() {
             .unwrap();
         assert!(legacy.status.success(), "unavailable legacy {command}");
         no_secret(&legacy);
+    }
+    for retired in ["list", "setup"] {
+        let output = isolated(root.path())
+            .args(["model", retired, "--help"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{retired}: {output:?}");
+        assert!(output.stdout.is_empty());
+        no_secret(&output);
     }
     let output = isolated(root.path())
         .args(["connector", "--help"])

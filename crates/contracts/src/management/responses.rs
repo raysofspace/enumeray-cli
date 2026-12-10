@@ -137,33 +137,6 @@ pub struct AcceptanceReceipt {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct AccessRequestSummary {
-    pub id: Uuid,
-    pub user_id: Uuid,
-    pub status: String,
-    pub message: String,
-    pub created_at: String,
-    #[cfg_attr(feature = "openapi", schema(required = true))]
-    pub resolved_at: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct AccessRequestReceipt {
-    pub id: Uuid,
-    pub status: String,
-    pub model_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct AccessDecisionReceipt {
-    pub id: Uuid,
-    pub status: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct InvitationSummary {
     pub id: Uuid,
     pub model_id: String,

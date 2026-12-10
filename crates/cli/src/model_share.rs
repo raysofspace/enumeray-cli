@@ -199,7 +199,11 @@ fn ensure_launcher(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn bootstrap(source: &ParsedPublication, root: &Path) -> Result<ShareBootstrap, Error> {
+fn bootstrap(
+    source: &ParsedPublication,
+    root: &Path,
+    private_share: bool,
+) -> Result<ShareBootstrap, Error> {
     let definition = ExecutionContextDefinition {
         execution_mode: ExecutionMode::Development,
         driver: DriverConfig::Process {
@@ -222,6 +226,7 @@ fn bootstrap(source: &ParsedPublication, root: &Path) -> Result<ShareBootstrap, 
     };
     definition.validate_execution().map_err(invalid)?;
     Ok(ShareBootstrap {
+        private_share: private_share.then_some(true),
         model: source.model.clone(),
         definition,
         metadata: ContextMetadata {
@@ -915,7 +920,7 @@ fn serve(
 fn require_private_policy(model: &ManagedModel) -> Result<(), Error> {
     if model.access_mode != AccessMode::Invite || model.visibility != Visibility::Unlisted {
         return Err(invalid(
-            "Top-level share requires invite-only, unlisted access. Change the existing share policy with enumeray access set-policy before resuming.",
+            "This private share has an unexpected access policy. Inspect its policy before reopening admission.",
         ));
     }
     Ok(())
@@ -1105,6 +1110,12 @@ fn execute_share(args: &Args, options: &PublishOptions<'_>) -> Result<Completion
         {
             return Err(invalid("This project already has a share bound to another service or account. Restore its original settings to resume.").into());
         }
+        if options.simple && state.bootstrap.private_share != Some(true) {
+            return Err(invalid(
+                "This project has a legacy share. To publish a private share, use a separate project directory.",
+            )
+            .into());
+        }
         Some(state)
     } else {
         None
@@ -1136,7 +1147,7 @@ fn execute_share(args: &Args, options: &PublishOptions<'_>) -> Result<Completion
             user_id,
             uid,
             share_id: Uuid::new_v4(),
-            bootstrap: bootstrap(source, &root)?,
+            bootstrap: bootstrap(source, &root, options.simple)?,
             registration: None,
             current: None,
             pending: None,

@@ -5,10 +5,7 @@ use enumeray_contracts::management::*;
 use super::{require_new_output, save_secret_output, secret_request_error, stdin_secret};
 use crate::args::Access;
 use enumeray_client::{EnumerayClient, Error};
-use enumeray_contracts::management::{
-    AccessPolicyUpdate, AccessRequestCreate, AccessRequestDecision, InvitationAcceptance,
-    InvitationCreate,
-};
+use enumeray_contracts::management::{AccessPolicyUpdate, InvitationAcceptance, InvitationCreate};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -97,31 +94,6 @@ pub(crate) fn access(
             &["models", model, "invitations", "accept"],
             &InvitationAcceptance {
                 token: stdin_secret()?,
-            },
-        ),
-        Access::Request { model, message } => typed_mutate::<AccessRequestReceipt, _>(
-            client,
-            Method::POST,
-            &["models", model, "access-requests"],
-            &AccessRequestCreate {
-                message: message.clone(),
-            },
-        ),
-        Access::Requests { model, page } => typed_paged_get::<Collection<AccessRequestSummary>>(
-            client,
-            &["models", model, "access-requests"],
-            page,
-        ),
-        Access::Decide {
-            model,
-            request,
-            decision,
-        } => typed_mutate::<AccessDecisionReceipt, _>(
-            client,
-            Method::PUT,
-            &["models", model, "access-requests", request],
-            &AccessRequestDecision {
-                decision: decision.clone(),
             },
         ),
         Access::Block {

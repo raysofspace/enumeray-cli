@@ -65,7 +65,7 @@ pub enum Command {
     /// Create author projects and manage model publications, ownership and history.
     #[command(subcommand, hide = true)]
     Model(Model),
-    /// Manage model access policies, invitations, requests and per-user blocks.
+    /// Manage model access policies, invitations and per-user blocks.
     #[command(subcommand)]
     Access(Access),
     /// Inspect accepted run history, diagnostics and lifecycle by ID; execute through analysis directories.
@@ -190,7 +190,7 @@ pub enum Analysis {
     },
     /// Save a current publication or exact candidate and inputs for review. Does not upload or execute.
     Init {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         model: String,
         /// Trial this exact ready or published candidate using its captured compute authority.
         #[arg(long, value_name = "PUBLICATION")]
@@ -899,8 +899,6 @@ pub enum Connector {
 pub enum Model {
     /// Share a trusted local process model while this terminal stays open.
     Share(ModelShare),
-    /// Guide a model author from a local project to a reviewed candidate.
-    Setup(ModelSetup),
     /// Save, resume, review and explicitly activate one publication release.
     #[command(subcommand)]
     Release(Release),
@@ -921,14 +919,9 @@ pub enum Model {
         #[arg(long, value_enum, default_value_t = StarterDriver::Process)]
         driver: StarterDriver,
     },
-    /// List the model catalogue visible to your account, one page at a time.
-    List {
-        #[command(flatten)]
-        page: PageArgs,
-    },
     /// Inspect model metadata, current publication and execution destination.
     Get {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
     },
     /// Create model catalogue metadata from explicit fields or a publication source.
@@ -955,26 +948,26 @@ pub enum Model {
     Publications {
         #[command(flatten)]
         page: PageArgs,
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
     },
     /// Inspect an exact publication, readiness and captured execution settings.
     Publication {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
         /// Immutable publication ID from model publications or model release status.
         publication: String,
     },
     /// Permanently revoke this publication while preserving its accepted history.
     RevokePublication {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
         /// Immutable publication ID from model publications or model release status.
         publication: String,
     },
     /// Retire this publication's installation configuration after its work drains.
     RetirePublication {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
         /// Immutable publication ID from model publications or model release status.
         publication: String,
@@ -984,7 +977,7 @@ pub enum Model {
     },
     /// Activate a validated candidate; omit --expected-current for first publication.
     Publish {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
         /// Immutable publication ID from model publications or model release status.
         publication: String,
@@ -996,24 +989,24 @@ pub enum Model {
     Runs {
         #[command(flatten)]
         page: PageArgs,
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
     },
     /// Read one page of this model's audit history.
     Audit {
         #[command(flatten)]
         page: PageArgs,
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
     },
     /// Inspect the model owner, co-administrators and current model generation.
     Members {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
     },
     /// Add a model co-administrator at the observed model generation.
     MemberAdd {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
         /// Stable UUID of the target account; use auth whoami to find your own ID.
         #[arg(long)]
@@ -1024,7 +1017,7 @@ pub enum Model {
     },
     /// Remove a model co-administrator at the observed model generation.
     MemberRemove {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
         /// Stable UUID of the target account; use auth whoami to find your own ID.
         #[arg(long)]
@@ -1035,7 +1028,7 @@ pub enum Model {
     },
     /// Propose model ownership transfer to an account that must accept it.
     Transfer {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
         /// Stable UUID of the proposed owner, who must separately accept the transfer.
         #[arg(long)]
@@ -1046,14 +1039,14 @@ pub enum Model {
     },
     /// Accept the named model ownership transfer as its recipient.
     AcceptTransfer {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
         /// Ownership-transfer ID returned by the transfer proposal; only its recipient may accept.
         transfer_id: String,
     },
     /// Permanently archive the model at its observed model generation.
     Archive {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         id: String,
         /// Observed model generation from model get/members; shared by access and governance changes.
         #[arg(long)]
@@ -1076,30 +1069,11 @@ pub struct ModelShare {
     pub invite_user: Option<uuid::Uuid>,
 }
 
-#[derive(clap::Args)]
-pub struct ModelSetup {
-    /// Private workspace to create or resume.
-    #[arg(long)]
-    pub directory: Option<PathBuf>,
-    #[command(subcommand)]
-    pub command: Option<ModelSetupCommand>,
-}
-
-#[derive(Subcommand)]
-pub enum ModelSetupCommand {
-    /// Inspect saved progress and the next action without advancing setup.
-    Status {
-        /// Existing private model setup workspace.
-        #[arg(long)]
-        directory: PathBuf,
-    },
-}
-
 #[derive(Subcommand)]
 pub enum Release {
     /// Freeze a locally validated candidate. Does not register or activate it.
     Init {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         model: String,
         /// New private release operation directory; freezes one exact candidate and its retry identities.
         #[arg(long)]
@@ -1195,17 +1169,17 @@ pub enum StarterDriver {
 
 #[derive(Subcommand)]
 pub enum Access {
-    /// Inspect the model's access mode, catalogue visibility and generation.
+    /// Inspect the model's access mode, visibility and generation.
     Policy {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         model: String,
     },
     /// Preview or update access policy while preserving omitted visibility.
     SetPolicy {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         model: String,
-        /// open admits eligible users, request requires approval, invite requires an accepted invitation; blocks still apply.
-        #[arg(long, value_parser=["open", "request", "invite"])]
+        /// open admits eligible users, invite requires an invitation or an explicit grant. Blocks still apply.
+        #[arg(long, value_parser=["open", "invite"])]
         mode: String,
         /// Catalogue visibility; omission preserves the observed value.
         #[arg(long, value_parser=["listed", "unlisted"])]
@@ -1219,7 +1193,7 @@ pub enum Access {
     },
     /// Create a user or email invitation and save its one-time secret privately.
     Invite {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         model: String,
         /// Recipient account UUID; provide exactly one of --user or --email.
         #[arg(long, conflicts_with = "email", required_unless_present = "email")]
@@ -1235,42 +1209,17 @@ pub enum Access {
     Invitations {
         #[command(flatten)]
         page: PageArgs,
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         model: String,
     },
     /// Read an invitation token from stdin; tokens never appear in process arguments.
     Accept {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         model: String,
-    },
-    /// Request access to a model, optionally explaining the intended use.
-    Request {
-        /// Stable model ID from model list/get or supplied by its author.
-        model: String,
-        /// Optional explanation shown to model administrators; defaults to empty.
-        #[arg(long, default_value = "")]
-        message: String,
-    },
-    /// List access requests visible to your account for this model.
-    Requests {
-        #[command(flatten)]
-        page: PageArgs,
-        /// Stable model ID from model list/get or supplied by its author.
-        model: String,
-    },
-    /// Approve, reject or withdraw a model access request.
-    Decide {
-        /// Stable model ID from model list/get or supplied by its author.
-        model: String,
-        /// Access-request ID from access requests or access request.
-        request: String,
-        /// approved/rejected for a model administrator; withdrawn for the requesting account.
-        #[arg(value_parser=["approved", "rejected", "withdrawn"])]
-        decision: String,
     },
     /// Block one account's model access at the observed model generation.
     Block {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         model: String,
         /// Stable UUID of the target account; use auth whoami to find your own ID.
         user: uuid::Uuid,
@@ -1280,7 +1229,7 @@ pub enum Access {
     },
     /// Grant an account model access and remove its block at the observed model generation.
     Unblock {
-        /// Stable model ID from model list/get or supplied by its author.
+        /// Stable model ID supplied by its author.
         model: String,
         /// Stable UUID of the target account; use auth whoami to find your own ID.
         user: uuid::Uuid,

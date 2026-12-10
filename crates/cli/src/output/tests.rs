@@ -64,20 +64,20 @@ fn observations_name_responsible_roles_without_inventing_blockage_or_outcome() {
 }
 
 #[test]
-fn catalogue_is_a_table_with_full_ids_unicode_and_no_invented_access() {
-    let value = json!({"items":[{"model_id":"a-model-with-a-long-identity","name":"Ääni λ","description":"safe\n\u{1b}[2J\u{202e}text","token":"never-print-this"}],"next_cursor":null});
-    let output = render(&args(&["model", "list"]), &value);
-    assert!(output.contains("MODEL"));
-    assert!(output.contains("a-model-with-a-long-identity"));
+fn connector_list_preserves_identifiers_and_unicode_and_escapes_control_characters() {
+    let value = json!({"items":[{"connector_id":"a-connector-with-a-long-identity","label":"Ääni λ safe\n\u{1b}[2J\u{202e}text","token":"never-print-this"}],"next_cursor":null});
+    let output = render(&args(&["connector", "list"]), &value);
+    assert!(output.contains("CONNECTOR"));
+    assert!(output.contains("a-connector-with-a-long-identity"));
     assert!(output.contains("Ääni λ"));
     assert!(output.contains("\\u{a}\\u{1b}[2J\\u{202e}text"));
     assert!(output.contains("Returned 1 item(s)"));
-    assert!(output.contains("model get MODEL_ID"));
+    assert!(output.contains("End of collection at this observation."));
     assert!(!output.contains("never-print-this"));
     assert!(!output.contains("CAN RUN"));
     assert!(!output.contains('\u{1b}'));
     let empty = render(
-        &args(&["model", "list"]),
+        &args(&["connector", "list"]),
         &json!({"items":[],"next_cursor":null}),
     );
     assert!(empty.contains("No items returned"));
@@ -115,7 +115,7 @@ fn model_details_distinguish_access_availability_and_disclosure() {
     value["current_publication"] = Value::Null;
     let output = render(&args(&["model", "get", "example"]), &value);
     assert!(output.contains("unknown / not disclosed"));
-    assert!(output.contains("access request example"));
+    assert!(output.contains("ask the model owner for a recipient-bound invitation"));
     assert!(!output.contains("Input schema:"));
 }
 
@@ -228,17 +228,17 @@ fn previews_generations_profiles_and_secret_receipts_are_readable() {
             "set-policy",
             "example",
             "--mode",
-            "request",
+            "invite",
             "--generation",
             "7",
             "--dry-run",
         ]),
-        &json!({"observed":{"generation":7,"mode":"open","visibility":"unlisted"},"proposed":{"mode":"request","visibility":"unlisted"},"token":"never-print-this"}),
+        &json!({"observed":{"generation":7,"mode":"open","visibility":"unlisted"},"proposed":{"mode":"invite","visibility":"unlisted"},"token":"never-print-this"}),
     );
     for expected in [
         "no change applied",
         "Observed generation: 7",
-        "Proposed mode: request",
+        "Proposed mode: invite",
         "Proposed visibility: unlisted",
     ] {
         assert!(output.contains(expected));
@@ -548,7 +548,7 @@ fn shell_words_escape_controls_without_changing_the_argument() {
 fn raw_api_keeps_pretty_json_and_missing_fields_never_panic() {
     let value = json!({"future_field":{"anything":[1,2]}});
     assert_eq!(
-        render(&args(&["api", "GET", "/api/v1/models"]), &value),
+        render(&args(&["api", "GET", "/api/v1/runs"]), &value),
         serde_json::to_string_pretty(&value).unwrap()
     );
     for command in [
@@ -570,8 +570,8 @@ fn tables_shorten_prose_without_shortening_identifiers_or_detail_text() {
     let id = "a".repeat(64);
     let prose = "Long scientific description λ. ".repeat(100);
     let output = render(
-        &args(&["model", "list"]),
-        &json!({"items":[{"model_id":id,"name":"Example","description":prose}],"next_cursor":null}),
+        &args(&["connector", "list"]),
+        &json!({"items":[{"connector_id":id,"label":prose}],"next_cursor":null}),
     );
     assert!(output.contains(&id));
     assert!(!output.contains(&prose));

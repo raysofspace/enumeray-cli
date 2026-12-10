@@ -328,7 +328,7 @@ fn structured_errors_preserve_status_request_id_and_retry_hint() {
     let (origin, worker) = serve(vec![response("409 Conflict", "Retry-After: 3\r\n", &body)]);
     let client =
         EnumerayClient::new(&origin, Some("secret".into()), Duration::from_secs(5)).unwrap();
-    match client.get::<Value>("/api/v1/models") {
+    match client.get::<Value>("/api/v1/runs") {
         Err(Error::Api {
             status,
             failure,
@@ -485,7 +485,7 @@ fn management_client_decodes_shared_records_and_preserves_pagination_and_guards(
     let owner = uuid::Uuid::new_v4();
     let record = json!({"connector_id":"worker","owner_id":owner,"ownership_generation":1,"label":"Lab","generation":1,"observed_generation":0,"draining":false,"authority_withdrawn":false,"max_outstanding_assignments":4,"archived_at":null});
     let page = json!({"items":[],"next_cursor":"a+b/c?="});
-    let policy = json!({"mode":"request","visibility":"listed","generation":8});
+    let policy = json!({"mode":"invite","visibility":"listed","generation":8});
     let (origin, worker) = serve(vec![
         response("200 OK", "", &record.to_string()),
         response("200 OK", "", &page.to_string()),
@@ -506,7 +506,7 @@ fn management_client_decodes_shared_records_and_preserves_pagination_and_guards(
         api.set_access_policy(
             "example",
             &AccessPolicyUpdate {
-                mode: AccessMode::Request,
+                mode: AccessMode::Invite,
                 visibility: None,
                 expected_generation: 7
             }
@@ -635,7 +635,7 @@ fn renewable_credentials_are_shared_by_clones_and_observers_without_replaying_mu
     let source = Arc::new(RenewableCredentials::new(&origin));
     let client =
         EnumerayClient::with_credentials(&origin, source.clone(), Duration::from_secs(5)).unwrap();
-    client.clone().get::<Value>("/api/v1/models").unwrap();
+    client.clone().get::<Value>("/api/v1/runs").unwrap();
     let observer = client.observation_client().unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -681,7 +681,7 @@ fn renewal_and_cancellation_consume_the_same_absolute_request_budget() {
         .unwrap()
         .with_deadline(std::time::Instant::now() + Duration::from_millis(20));
     assert!(
-        matches!(client.get::<Value>("/api/v1/models"), Err(Error::Invalid(message)) if message.contains("deadline"))
+        matches!(client.get::<Value>("/api/v1/runs"), Err(Error::Invalid(message)) if message.contains("deadline"))
     );
     assert_eq!(slow.calls.load(Ordering::SeqCst), 1);
     let cancellation = enumeray_client::CancellationToken::new();
@@ -695,7 +695,7 @@ fn renewal_and_cancellation_consume_the_same_absolute_request_budget() {
         matches!(client.post::<Value, _>("/api/v1/tokens", &json!({})), Err(Error::Invalid(message)) if message.contains("cancelled"))
     );
     assert_eq!(source.calls.load(Ordering::SeqCst), 1);
-    assert!(client.get::<Value>("/api/v1/models").is_err());
+    assert!(client.get::<Value>("/api/v1/runs").is_err());
     assert_eq!(
         source.calls.load(Ordering::SeqCst),
         1,
@@ -711,7 +711,7 @@ fn renewal_and_cancellation_consume_the_same_absolute_request_budget() {
         EnumerayClient::with_credentials(&origin, source.clone(), Duration::from_secs(5)).unwrap();
     assert!(
         client
-            .get::<Value>("https://other.invalid/api/v1/models")
+            .get::<Value>("https://other.invalid/api/v1/runs")
             .is_err()
     );
     assert!(
@@ -754,7 +754,7 @@ fn asynchronous_acquisition_inherits_absolute_deadlines_without_dispatching_late
         .build()
         .unwrap();
     let error = runtime
-        .block_on(observer.get::<Value>("/api/v1/models"))
+        .block_on(observer.get::<Value>("/api/v1/runs"))
         .unwrap_err();
     assert!(error.to_string().contains("deadline"));
     runtime.shutdown_timeout(Duration::from_secs(1));
@@ -779,7 +779,7 @@ fn asynchronous_acquisition_keeps_observation_timers_responsive() {
         .build()
         .unwrap()
         .block_on(async {
-            let (result, _) = tokio::join!(observer.get::<Value>("/api/v1/models"), async {
+            let (result, _) = tokio::join!(observer.get::<Value>("/api/v1/runs"), async {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 assert!(
                     !source.finished.load(Ordering::SeqCst),

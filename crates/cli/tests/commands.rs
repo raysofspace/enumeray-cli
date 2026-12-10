@@ -86,7 +86,7 @@ fn cli_version_recommendation_is_a_nonblocking_stderr_notice() {
     ] {
         let (url, worker) = server_with_cli_version(200, payload.clone(), version.clone());
         let output = cli(&config)
-            .args(["--api", &url, "api", "GET", "/api/v1/models"])
+            .args(["--api", &url, "api", "GET", "/api/v1/runs"])
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -102,7 +102,7 @@ fn cli_version_recommendation_is_a_nonblocking_stderr_notice() {
         } else {
             assert!(diagnostic.is_empty(), "{diagnostic}");
         }
-        assert!(worker.join().unwrap().starts_with("GET /api/v1/models "));
+        assert!(worker.join().unwrap().starts_with("GET /api/v1/runs "));
     }
 
     let (url, worker) = server_with_cli_version(
@@ -111,7 +111,7 @@ fn cli_version_recommendation_is_a_nonblocking_stderr_notice() {
         Some(newer),
     );
     let output = cli(&config)
-        .args(["--api", &url, "api", "GET", "/api/v1/models"])
+        .args(["--api", &url, "api", "GET", "/api/v1/runs"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -987,8 +987,8 @@ fn policy_dry_run_shows_observed_and_resolved_changes_without_mutation() {
     for (before_mode, before_visibility, mode, visibility) in [
         ("invite", "unlisted", "open", None),
         ("open", "listed", "invite", None),
-        ("invite", "unlisted", "request", Some("listed")),
-        ("request", "listed", "invite", Some("unlisted")),
+        ("invite", "unlisted", "open", Some("listed")),
+        ("open", "listed", "invite", Some("unlisted")),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let observed = json!({"mode":before_mode,"visibility":before_visibility,"generation":7});
@@ -1033,11 +1033,36 @@ fn policy_dry_run_shows_observed_and_resolved_changes_without_mutation() {
 }
 
 #[test]
+fn retired_access_request_commands_and_policy_are_rejected_locally() {
+    let directory = tempfile::tempdir().unwrap();
+    for arguments in [
+        &["request", "example"][..],
+        &["requests", "example"][..],
+        &["decide", "example", "retired", "approved"][..],
+        &[
+            "set-policy",
+            "example",
+            "--mode",
+            "request",
+            "--generation",
+            "1",
+        ][..],
+    ] {
+        let output = cli(&directory.path().join("missing.json"))
+            .arg("access")
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+    }
+}
+
+#[test]
 fn policy_application_keeps_optional_visibility_and_the_supplied_generation() {
     for (before_visibility, mode, visibility) in [
         ("unlisted", "open", None),
         ("listed", "invite", None),
-        ("unlisted", "request", Some("listed")),
+        ("unlisted", "invite", Some("listed")),
         ("listed", "invite", Some("unlisted")),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -1146,7 +1171,7 @@ fn policy_dry_run_uses_normal_stdout_rendering_without_a_stderr_summary() {
             "set-policy",
             "example",
             "--mode",
-            "request",
+            "invite",
             "--generation",
             "7",
             "--dry-run",
@@ -1160,7 +1185,7 @@ fn policy_dry_run_uses_normal_stdout_rendering_without_a_stderr_summary() {
     assert!(stdout.contains("no change applied"));
     assert!(stdout.contains("Observed generation: 7"));
     assert!(stdout.contains("Observed mode: open"));
-    assert!(stdout.contains("Proposed mode: request"));
+    assert!(stdout.contains("Proposed mode: invite"));
     assert!(stdout.contains("Proposed visibility: listed"));
     assert_eq!(requests.len(), 1);
 }
@@ -1599,7 +1624,7 @@ fn automatic_renewal_sends_one_mutation_and_concurrent_commands_share_rotation()
             .unwrap();
         let second = concurrent.then(|| {
             cli(&path)
-                .args(["model", "list"])
+                .args(["run", "list"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -1665,12 +1690,12 @@ fn pending_verification_reuses_persisted_rotation_after_identity_outage() {
         (200, json!({"items":[]})),
     ]);
     save_session(&path, &api.origin, &token_origin, 1, 1);
-    let first = cli(&path).args(["model", "list"]).output().unwrap();
+    let first = cli(&path).args(["run", "list"]).output().unwrap();
     assert!(!first.status.success());
     let pending = saved_session(&path);
     assert_eq!(pending["refresh_token"], "replacement-refresh");
     assert_eq!(pending["oauth"]["renewal"]["status"], "verify_pending");
-    let second = cli(&path).args(["model", "list"]).output().unwrap();
+    let second = cli(&path).args(["run", "list"]).output().unwrap();
     assert!(
         second.status.success(),
         "{}",
@@ -1688,8 +1713,8 @@ fn pending_verification_reuses_persisted_rotation_after_identity_outage() {
     assert_eq!(
         requests
             .iter()
-            .filter(|request| request.starts_with("GET /api/v1/models ")
-                || request.starts_with("GET /api/v1/models?"))
+            .filter(|request| request.starts_with("GET /api/v1/runs ")
+                || request.starts_with("GET /api/v1/runs?"))
             .count(),
         1
     );
@@ -1723,7 +1748,7 @@ fn expired_pending_verification_renews_the_durable_replacement_not_the_consumed_
     save_session(&path, &api.origin, &provider.origin, 1, 1);
     assert!(
         !cli(&path)
-            .args(["model", "list"])
+            .args(["run", "list"])
             .output()
             .unwrap()
             .status
@@ -1733,7 +1758,7 @@ fn expired_pending_verification_renews_the_durable_replacement_not_the_consumed_
     contents["profiles"]["default"]["expires_at"] = json!(1);
     contents["profiles"]["default"]["oauth"]["renew_after"] = json!(1);
     std::fs::write(&path, contents.to_string()).unwrap();
-    let result = cli(&path).args(["model", "list"]).output().unwrap();
+    let result = cli(&path).args(["run", "list"]).output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -1774,14 +1799,14 @@ fn temporary_provider_failure_preserves_session_for_a_later_command_without_retr
         (200, json!({"items":[]})),
     ]);
     save_session(&path, &api.origin, &provider.origin, 1, 1);
-    let first = cli(&path).args(["model", "list"]).output().unwrap();
+    let first = cli(&path).args(["run", "list"]).output().unwrap();
     assert!(!first.status.success());
     let error = String::from_utf8_lossy(&first.stderr);
     assert!(error.contains("session_provider_unavailable"));
     assert!(!error.contains("private failure detail"));
     assert_eq!(saved_session(&path)["oauth"]["renewal"]["status"], "ready");
     assert_eq!(saved_session(&path)["refresh_token"], "previous-refresh");
-    let second = cli(&path).args(["model", "list"]).output().unwrap();
+    let second = cli(&path).args(["run", "list"]).output().unwrap();
     assert!(
         second.status.success(),
         "{}",
@@ -1813,7 +1838,7 @@ fn pinned_provider_changes_and_permission_denials_do_not_exchange_refresh_creden
             if denied { u64::MAX } else { 1 },
             if denied { u64::MAX } else { 1 },
         );
-        let result = cli(&path).args(["model", "list"]).output().unwrap();
+        let result = cli(&path).args(["run", "list"]).output().unwrap();
         assert!(!result.status.success());
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(error.contains(if denied {
@@ -1945,7 +1970,7 @@ fn killed_refresh_owner_leaves_an_uncertain_marker_and_never_reuses_the_old_toke
     let api = PolicyServer::new(vec![(200, session_auth(&provider.origin))]);
     save_session(&path, &api.origin, &provider.origin, 1, 1);
     let mut child = cli(&path)
-        .args(["model", "list"])
+        .args(["run", "list"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1967,7 +1992,7 @@ fn killed_refresh_owner_leaves_an_uncertain_marker_and_never_reuses_the_old_toke
     child.wait().unwrap();
     provider.release.send(()).unwrap();
     provider.worker.join().unwrap();
-    let retry = cli(&path).args(["model", "list"]).output().unwrap();
+    let retry = cli(&path).args(["run", "list"]).output().unwrap();
     assert!(!retry.status.success());
     assert!(String::from_utf8_lossy(&retry.stderr).contains("session_renewal_uncertain"));
     assert_eq!(saved_session(&path)["refresh_token"], "previous-refresh");
@@ -1987,7 +2012,7 @@ fn rotation_persistence_failure_preserves_uncertainty_and_never_follows_a_symlin
     let api = PolicyServer::new(vec![(200, session_auth(&provider.origin))]);
     save_session(&path, &api.origin, &provider.origin, 1, 1);
     let child = cli(&path)
-        .args(["model", "list"])
+        .args(["run", "list"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2015,7 +2040,7 @@ fn rotation_persistence_failure_preserves_uncertainty_and_never_follows_a_symlin
     );
     std::fs::remove_file(&path).unwrap();
     std::fs::rename(&marker, &path).unwrap();
-    let retry = cli(&path).args(["model", "list"]).output().unwrap();
+    let retry = cli(&path).args(["run", "list"]).output().unwrap();
     assert!(!retry.status.success());
     assert!(String::from_utf8_lossy(&retry.stderr).contains("session_renewal_uncertain"));
     assert_eq!(saved_session(&path)["refresh_token"], "previous-refresh");
@@ -2034,12 +2059,12 @@ fn expired_legacy_profile_requires_one_explicit_refresh_and_environment_tokens_s
         .unwrap()
         .remove("oauth");
     std::fs::write(&path, contents.to_string()).unwrap();
-    let result = cli(&path).args(["model", "list"]).output().unwrap();
+    let result = cli(&path).args(["run", "list"]).output().unwrap();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("auth refresh once"));
     let result = cli(&path)
         .env("ENUMERAY_TOKEN", "environment-token")
-        .args(["model", "list"])
+        .args(["run", "list"])
         .output()
         .unwrap();
     assert!(
@@ -2173,7 +2198,7 @@ fn stored_credentials_are_private_redacted_and_bound_to_the_original_origin() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("secret-test-token"));
     let (other, other_worker) = server(json!({"items":[]}));
     let output = cli(&path)
-        .args(["--api", &other, "model", "list"])
+        .args(["--api", &other, "run", "list"])
         .output()
         .unwrap();
     assert!(
@@ -2503,7 +2528,6 @@ fn grant_update_conflict_is_not_retried_or_refreshed() {
 
 fn paginated_commands() -> Vec<(Vec<&'static str>, &'static str)> {
     vec![
-        (vec!["model", "list"], "/api/v1/models"),
         (
             vec!["model", "publications", "example"],
             "/api/v1/models/example/publications",
@@ -2536,10 +2560,6 @@ fn paginated_commands() -> Vec<(Vec<&'static str>, &'static str)> {
         (
             vec!["connector", "audit", "worker"],
             "/api/v1/audit/connector/worker",
-        ),
-        (
-            vec!["access", "requests", "example"],
-            "/api/v1/models/example/access-requests",
         ),
         (
             vec!["access", "invitations", "example"],
@@ -2896,8 +2916,6 @@ fn collection_page(path: &str, cursor: &str) -> Value {
         json!({"run_id":id,"model_id":"example","publication_id":"full-identifier","context_id":"cpu","execution_location":"Lab","connector_id":"worker","state":"succeeded","phase":null,"created_at":at,"blocked_reason":null})
     } else if path.ends_with("/connectors") {
         json!({"connector_id":"full-identifier","label":"Worker","generation":1,"observed_generation":1,"draining":false,"authority_withdrawn":false,"max_outstanding_assignments":4})
-    } else if path.ends_with("/access-requests") {
-        json!({"id":id,"user_id":user,"status":"pending","message":"","created_at":at,"resolved_at":null})
     } else if path.ends_with("/invitations") {
         json!({"id":id,"model_id":"example","recipient_id":user,"recipient_email":null,"expires_at":at,"accepted_by":null,"accepted_at":null,"created_at":at,"status":"pending"})
     } else {

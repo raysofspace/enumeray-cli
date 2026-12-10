@@ -10,7 +10,7 @@ where the model will run and gives your account permission to publish there.
 | Try a local example | [Download the projects and run the tests](#run-the-downloaded-model-examples-offline). You need Python 3.9 or newer to run them. |
 | Adapt a model | [Generate a starter and map your inputs and outputs](#scaffold-and-map-your-science). You can test it before signing in. |
 | Share from this computer | [Share a trusted local model](#share-a-trusted-local-model). |
-| Publish a tested model | [Use guided model setup](#use-guided-model-setup) or [arrange installation](#install-an-immutable-release-and-select-compute) and follow the individual release commands. |
+| Publish to operator-managed compute | [Arrange installation](#install-an-immutable-release-and-select-compute) and [review and activate the release](#save-a-release-resume-readiness-review-and-activate). |
 | Give other people access | [Choose who can find and run the model](#choose-visibility-and-access-explicitly) or [give a named reviewer access to a candidate](#hand-a-candidate-to-another-administrator). |
 | Change the version users run | [Publish an update or restore a prior version](#updates-and-rollback). |
 
@@ -59,8 +59,9 @@ connection. You can inspect files staged on your computer. The submitter and
 model administrators can inspect retained run inputs, outputs, and logs through
 Enumeray.
 
-Give the printed stable share ID and private invitation file to the signed-in
-recipient. From a workspace containing prepared inputs, they can run
+Shares created by this command stay private. Give the printed stable share ID
+and private invitation file to the signed-in recipient. From a workspace
+containing prepared inputs, they can run
 `enumeray submit SHARE --invite-file PATH --wait`. Enumeray collects the output
 into the run folder beside the inputs it used.
 
@@ -81,48 +82,10 @@ directory. `enumeray logs RUN --follow` shows those records under the
 The `--stream stdout` and `--stream stderr` filters include the corresponding
 external source alongside the entrypoint's own stream.
 
-If you previously opened or listed a share through `enumeray model share .`,
-use `enumeray access set-policy` to make it invite-only and unlisted before
-resuming it with `enumeray share`. The legacy workflow remains available for
-projects built with `model init`. For operator-managed compute, use
-[guided model setup](#use-guided-model-setup).
-
-## Use guided model setup
-
-From a terminal, choose a private directory for one setup operation.
-
-```sh
-enumeray model setup --directory model-setup-r1
-```
-
-Choose a new starter or supply your editable `publication.json`. You can
-start before signing in. If you generate a starter, adapt the wrapper and
-declaration and run your local tests before continuing. Give your publication
-a named example and decide how you will check its result. Exact JSON compares
-the trial inputs and collected values with the example. Use author review for
-a numerical tolerance or a result file, and record the check before submitting
-the trial. For publications with collections, follow the [individual release
-and analysis commands](#save-a-release-resume-readiness-review-and-activate).
-
-Sign in to the intended service with your author account before selecting
-compute. Ask the connector owner for a compute grant. Agree with the site on
-the installation directory and the account that must be able to run the
-wrapper. Install the release under the approved root through the site's usual
-procedure, including any runtime and data required by your example.
-
-Resume with the same command after each handoff. Use the status command to
-see the next action and who can take it.
-
-```sh
-enumeray model setup status --directory model-setup-r1
-```
-
-Review the exact candidate, its trial inputs, execution location and data
-access before approving submission. Check the collected evidence from the
-trial. When the wizard saves the release review, it prints the command you
-can run to make that candidate current. Keep the setup directory if a
-registration, run or collection is interrupted. It contains the release
-and trial directories used for recovery.
+If you already operate a share created by `enumeray model share .`, keep its
+project and state for recovery. Use a separate project directory for a new
+private share with the compact manifest. For operator-managed compute,
+[install the release and select compute](#install-an-immutable-release-and-select-compute).
 
 ## Run the downloaded model examples offline
 
@@ -810,26 +773,11 @@ stops apply without retrying. After a lost successful reply, an exact retry with
 the original generation conflicts; inspect the policy and audit before deciding
 on another guarded change.
 
-Choose `listed`/`unlisted` for discovery and `open`/`request`/`invite` for run access.
+Choose `listed` or `unlisted` visibility and `open` or `invite` access.
 Open access applies to authenticated users and remains subject to explicit blocks
 and execution/service limits. Unlisted models remain discoverable to authorized
 users who know the ID. Publication and access changes have separate guards.
 
-For request access, first select `--mode request --visibility listed` with a
-freshly observed generation. The prospective user then runs:
-
-```sh
-enumeray access request example --message 'Please approve runs for my study.'
-```
-
-The owner/co-admin inspects and decides the actual returned request ID:
-
-```sh
-enumeray access requests example
-enumeray access decide example REQUEST_ID approved
-```
-
-Use `rejected` to decline; the requester may use `withdrawn` on their own request.
 For a private invitation:
 
 ```sh
@@ -853,7 +801,7 @@ access, not model administration.
 
 Explicit `access block example USER_UUID --generation CURRENT_GENERATION` overrides run
 access; `access unblock` removes the block and creates an explicit run-access
-grant using a newly observed generation, including in request/invite mode.
+grant using a newly observed generation.
 
 ## Delegate administration and transfer ownership
 

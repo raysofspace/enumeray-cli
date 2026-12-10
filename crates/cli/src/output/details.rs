@@ -145,23 +145,6 @@ pub(super) fn render(output: &mut String, args: &Args, value: &Value) {
                 value.pointer("/report/limitations"),
             );
         }
-        Command::Model(Model::Setup(_)) => {
-            field(output, "Model setup", value.get("stage_label"));
-            fields(
-                output,
-                value,
-                &[
-                    ("Model", "/model_id"),
-                    ("Context", "/context_id"),
-                    ("Candidate", "/publication_id"),
-                    ("Run", "/run_id"),
-                    ("Who acts", "/owner"),
-                    ("Next action", "/next_action"),
-                    ("Resume", "/resume_command"),
-                    ("Activate", "/activation_command"),
-                ],
-            );
-        }
         Command::Model(Model::Release(_)) => {
             output.push_str("Release\n");
             fields(
@@ -866,13 +849,7 @@ fn model(output: &mut String, args: &Args, value: &Value, id: &str) {
         );
     } else if value["can_run"] == false {
         match value["access_mode"].as_str() {
-            Some("request") => {
-                output.push_str(
-                    "Request approval if appropriate; an explicit block may still prevent it.\n",
-                );
-                next(output, args, &["access", "request", id]);
-            }
-            Some("invite") => {
+            Some("request" | "invite") => {
                 output.push_str("Next: ask the model owner for a recipient-bound invitation.\n")
             }
             _ => output.push_str(

@@ -13,10 +13,7 @@ use enumeray_contracts::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    fs::{self, File},
-};
+use std::{collections::BTreeMap, fs::File};
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
@@ -316,67 +313,6 @@ fn bundle_evidence(saved: &AnalysisState, plan: &Plan) -> Value {
         add_identity(saved, &mut bundle);
     }
     bundle
-}
-
-pub(super) struct WizardEvidence {
-    pub inspection: Value,
-    pub bundle: Value,
-}
-
-/// Read the completed trial evidence without repairing its journal or redoing transfers.
-pub(super) fn wizard_evidence(
-    directory: &Directory,
-    saved: &AnalysisState,
-) -> Result<WizardEvidence, Error> {
-    let plan: Plan = directory.read("state/collection.json")?;
-    validate_plan(saved, &plan)?;
-    if !plan.complete || plan.outputs.values().any(|output| !output.verified) {
-        return Err(invalid(
-            "Trial collection is incomplete. Resume the same collection.",
-        ));
-    }
-    for (path, expected) in [
-        ("results/inspection.json", &plan.inspection),
-        ("results/provenance.json", &plan.provenance),
-        (
-            "results/effective-inputs.json",
-            &plan.inspection["effective_inputs"],
-        ),
-        (
-            "results/outputs.json",
-            &plan.inspection["result"]["outputs"],
-        ),
-    ] {
-        if &directory.read::<Value>(path)? != expected {
-            return Err(invalid(format!(
-                "Collected trial evidence conflicts at {path}. Preserve this directory and inspect its evidence.",
-            )));
-        }
-    }
-    let bundle: Value = directory.read("bundle.json")?;
-    if bundle != bundle_evidence(saved, &plan) {
-        return Err(invalid(
-            "Collected trial bundle conflicts with retained provenance. Preserve this directory and inspect its evidence.",
-        ));
-    }
-    // Collection has already verified each checksum. Check that the retained
-    // file is still present with its reported size without re-reading its bytes.
-    for output in plan.outputs.values() {
-        let path = directory.root.join(output_path(output, plan.named_files));
-        if plan.named_files {
-            super::state::private_dir(path.parent().expect("named artifact directory"))?;
-        }
-        config::require_private(&path)?;
-        if fs::symlink_metadata(&path)?.len() != output.size_bytes {
-            return Err(invalid(
-                "A collected trial file no longer has its verified size. Inspect the trial directory and run analysis collect to recheck it.",
-            ));
-        }
-    }
-    Ok(WizardEvidence {
-        inspection: plan.inspection,
-        bundle,
-    })
 }
 
 fn collection_summary(
