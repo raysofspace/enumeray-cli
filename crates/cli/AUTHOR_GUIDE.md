@@ -63,7 +63,9 @@ Shares created by this command stay private. Give the printed stable share ID
 and private invitation file to the signed-in recipient. From a workspace
 containing prepared inputs, they can run
 `enumeray submit SHARE --invite-file PATH --wait`. Enumeray collects the output
-into the run folder beside the inputs it used.
+into the run folder beside the inputs it used. While serving, you can issue
+another private invitation from a separate terminal with
+`enumeray access invite SHARE --email colleague@example.org --output invite.json`.
 
 Keep the share process running to accept new runs. Ctrl+C and an expired
 connection lease close admission. Rerunning `enumeray share .` from the same

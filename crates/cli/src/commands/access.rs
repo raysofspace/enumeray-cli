@@ -73,7 +73,7 @@ pub(crate) fn access(
         } => {
             let _output_lock = require_new_output(output)?;
             let recovery = "Inspect access invitations for this model before explicitly issuing another invitation; an earlier invitation may still be active.";
-            let value = typed_mutate::<InvitationReceipt, _>(
+            let mut value = typed_mutate::<InvitationReceipt, _>(
                 client,
                 Method::POST,
                 &["models", model, "invitations"],
@@ -83,6 +83,12 @@ pub(crate) fn access(
                 },
             )
             .map_err(|error| secret_request_error(error, "Invitation creation", recovery))?;
+            if value["model_id"] != model.as_str() {
+                return Err(Error::Invalid(
+                    "Service returned an invitation for a different share.".into(),
+                ));
+            }
+            value["api_url"] = json!(client.base_url());
             save_secret_output(output, &value, "Invitation creation", recovery)?;
             Ok(
                 json!({"saved_to":output,"invitation_id":value.get("id"),"expires_at":value.get("expires_at")}),
