@@ -135,15 +135,10 @@ class UnifiedPackageTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('Standalone guide\n')
         (api / 'crates/cli/examples').mkdir(exist_ok=True)
-        for example in ('scalar_model', 'collections'):
-            (api / 'examples' / example).mkdir(parents=True, exist_ok=True)
-            (api / 'examples' / example / 'test_fixture.py').write_text('import unittest\n')
-        shutil.copytree(Path(__file__).resolve().parents[1] / 'examples/http-contract',
-                        api / 'examples/http-contract', dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-        shutil.copytree(Path(__file__).resolve().parents[1] / 'examples/scientific',
-                        api / 'examples/scientific', dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        source = Path(__file__).resolve().parents[1]
+        for project in packaging.example_bundle.STANDALONE_PROJECTS:
+            shutil.copytree(source / project, api / project, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         (api / 'scripts/verify-example-bundle.py').write_text('Standalone verifier\n')
         target_directory = target_directory or api / 'target'
         binary = target_directory / 'test-target/release/enumeray'
@@ -181,6 +176,10 @@ class UnifiedPackageTests(unittest.TestCase):
                                and not m.name.startswith(prefix + '/examples/')]
                 self.assertEqual([Path(m.name).name for m in executables], ['enumeray'])
                 self.assertTrue(tar.getmember(prefix + '/examples/scientific/wrapper.py').mode & 0o111)
+                for project in ('meter-check', 'slurm-share'):
+                    self.assertTrue(tar.getmember(f'{prefix}/examples/{project}/publication.json').isfile())
+                for hook in ('run', 'status', 'cancel'):
+                    self.assertTrue(tar.getmember(f'{prefix}/examples/slurm-share/{hook}').mode & 0o111)
                 compatibility = json.load(tar.extractfile(prefix + '/compatibility.json'))
                 self.assertEqual(compatibility['capabilities'], ['cli', 'connector', 'compute_runner'])
                 self.assertFalse(compatibility['requires_database'])
