@@ -1,0 +1,6 @@
+#!/usr/bin/python3
+import sys
+from pathlib import Path
+from slurm import submit
+
+submit(Path(sys.argv[1]), Path(sys.argv[2]))

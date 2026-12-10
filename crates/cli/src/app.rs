@@ -52,6 +52,14 @@ fn execute_value(args: &Args) -> Result<Value, Error> {
         Command::Artifact(command) => commands::artifact(&client, command),
         Command::Collection(command) => crate::collections::execute(&client, command),
         Command::Analysis(_) => unreachable!("analysis dispatch"),
+        Command::Share(_)
+        | Command::Describe(_)
+        | Command::Init(_)
+        | Command::Submit(_)
+        | Command::Status(_)
+        | Command::Logs(_)
+        | Command::Cancel(_)
+        | Command::Collect(_) => unreachable!("workspace dispatch"),
         Command::Api {
             method,
             path,
@@ -102,6 +110,37 @@ impl From<serde_json::Error> for Failure {
 }
 
 pub(crate) fn execute(args: &Args) -> Result<Completion, Failure> {
+    if let Command::Share(options) = &args.command {
+        return crate::model_share::execute_simple(args, options);
+    }
+    if matches!(
+        &args.command,
+        Command::Describe(_)
+            | Command::Init(_)
+            | Command::Submit(_)
+            | Command::Status(_)
+            | Command::Logs(_)
+            | Command::Cancel(_)
+            | Command::Collect(_)
+    ) {
+        let path = args
+            .config
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(config::default_path)?;
+        let profiles = config::load(&path)?;
+        let client = config::client(args, &profiles)?;
+        return match &args.command {
+            Command::Describe(options) => crate::workspace::describe(args, &client, options),
+            Command::Init(options) => crate::workspace::init(args, &client, options),
+            Command::Submit(options) => crate::workspace::submit(args, &client, options),
+            Command::Status(options) => crate::workspace::status(args, &client, options),
+            Command::Logs(options) => crate::workspace::logs(args, &client, options),
+            Command::Cancel(options) => crate::workspace::cancel(args, &client, options),
+            Command::Collect(options) => crate::workspace::collect(args, &client, options),
+            _ => unreachable!("workspace dispatch"),
+        };
+    }
     if let Command::Model(Model::Share(options)) = &args.command {
         return crate::model_share::execute(args, options);
     }

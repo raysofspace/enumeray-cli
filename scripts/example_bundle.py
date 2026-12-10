@@ -21,8 +21,10 @@ GUIDES = {
 PROJECTS = ("examples/scalar_model", "examples/collections",
             "starter-kit/python-json", "starter-kit/python-files",
             "starter-kit/executable-json", "starter-kit/executable-files",
-            "examples/http-contract", "examples/scientific")
-STANDALONE_PROJECTS = ("examples/scalar_model", "examples/collections", "examples/http-contract", "examples/scientific")
+            "examples/http-contract", "examples/meter-check", "examples/slurm-share",
+            "examples/scientific")
+STANDALONE_PROJECTS = ("examples/scalar_model", "examples/collections", "examples/http-contract",
+                       "examples/meter-check", "examples/slurm-share", "examples/scientific")
 
 def bundle_guide(source, destination, repository, guide_names, revision=None):
     """Keep packaged guides navigable without their original checkout layout."""

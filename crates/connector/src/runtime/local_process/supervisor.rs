@@ -17,16 +17,21 @@ use enumeray_contracts::{
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::{Completion, Job, MAX_RESULT_BYTES, Result, failure, read_private, write_record};
+use super::{
+    Completion, Job, MAX_RESULT_BYTES, Result, failure, file_workspace, read_private, write_record,
+};
+use enumeray_contracts::assignments::results::ResultOutcome;
 
 const WORKSPACE_BYTES: u64 = 1024 * 1024;
 // "$@" preserves the approved argv exactly. The guard remains alive after the
 // wrapper exits so group cleanup never targets a PID that may have been reused.
 const GUARD: &str = r#"
 umask 077
+exit_file="$1"
+shift
 "$@"
 status=$?
-printf '%s\n' "$status" > .wrapper-exit
+printf '%s\n' "$status" > "$exit_file"
 while :; do sleep 3600; done
 "#;
 
@@ -48,6 +53,9 @@ pub(super) fn execute(workspace: &Path, job: &Job) -> Result<Completion> {
         policy,
     )?;
     let slurm = job.assignment["requirements"]["driver"] == "slurm";
+    let filesystem = file_workspace::contract(&job.assignment)
+        .map_err(|error| error.before_wrapper(crate::launch::FailureStage::WorkerValidation))?;
+    let external = filesystem.as_ref().is_some_and(file_workspace::external);
     if !slurm
         && super::user_cancellation(directory, job.launch_intent_id)
             .map_err(|error| error.before_wrapper(crate::launch::FailureStage::WorkerPreparation))?
@@ -110,8 +118,7 @@ pub(super) fn execute(workspace: &Path, job: &Job) -> Result<Completion> {
     };
     command
         .args(["-c", &guard, "enumeray-process-guard"])
-        .args(&job.installation.argv)
-        .args(["--request", "request.json", "--result", "result.json"])
+        .arg(workspace.join(".wrapper-exit"))
         .current_dir(workspace)
         .envs(&job.installation.environment)
         .env("HOME", workspace)
@@ -121,6 +128,22 @@ pub(super) fn execute(workspace: &Path, job: &Job) -> Result<Completion> {
         .stderr(Stdio::piped());
     if !slurm {
         command.env("PATH", "/usr/bin:/bin");
+    }
+    if let Some(contract) = &filesystem {
+        let argv = file_workspace::entrypoint(contract, job)
+            .map_err(|error| error.before_wrapper(crate::launch::FailureStage::WorkerValidation))?;
+        command
+            .args(argv)
+            .arg(workspace.join("inputs"))
+            .arg(workspace.join("outputs"));
+        file_workspace::configure(&mut command, workspace, job);
+    } else {
+        command.args(&job.installation.argv).args([
+            "--request",
+            "request.json",
+            "--result",
+            "result.json",
+        ]);
     }
     #[cfg(unix)]
     {
@@ -182,7 +205,10 @@ pub(super) fn execute(workspace: &Path, job: &Job) -> Result<Completion> {
                 "local wrapper guard exited unexpectedly; execution remains unresolved",
             ));
         }
-        if job.scratch.is_some() && super::user_cancellation(directory, job.launch_intent_id)? {
+        if !external
+            && job.scratch.is_some()
+            && super::user_cancellation(directory, job.launch_intent_id)?
+        {
             cancelled = true;
             break;
         }
@@ -217,6 +243,7 @@ pub(super) fn execute(workspace: &Path, job: &Job) -> Result<Completion> {
         }
         // Preserve the legacy ordering between completion, quota failure and cancellation.
         if !slurm
+            && !external
             && job.scratch.is_none()
             && super::user_cancellation(directory, job.launch_intent_id)?
         {
@@ -264,8 +291,29 @@ pub(super) fn execute(workspace: &Path, job: &Job) -> Result<Completion> {
             .map_err(|_| failure("local output capture thread failed"))?
             .map_err(|_| failure("local output pipes could not be drained"))?;
     }
-    let _ = crate::capture::collect_named(directory, &job.assignment, &raw_policy, !slurm);
-    if cancelled {
+    let _ =
+        crate::capture::collect_named(directory, &job.assignment, &raw_policy, !slurm && !external);
+    if let Some(contract) = &filesystem {
+        if external {
+            write_record(
+                directory,
+                "external-reconcile.json",
+                &json!({"intent": job.launch_intent_id}),
+            )?;
+            return finish_external(contract, workspace, job, directory);
+        }
+        if cancelled {
+            return file_workspace::finish(
+                workspace,
+                job,
+                ResultOutcome::Cancelled,
+                Some((
+                    "user_cancelled",
+                    "User cancellation confirmed after execution stopped.",
+                )),
+            );
+        }
+    } else if cancelled {
         return super::cancelled_completion(&job.assignment);
     }
     if termination_failure.is_none()
@@ -281,6 +329,23 @@ pub(super) fn execute(workspace: &Path, job: &Job) -> Result<Completion> {
             "workspace_limit",
             "Local wrapper workspace exceeded its supported limits.".into(),
         ));
+    }
+    if filesystem.is_some() {
+        let error = termination_failure
+            .as_ref()
+            .map(|(code, message)| (*code, message.as_str()));
+        let error = error.or_else(|| {
+            (wrapper_exit != Some(0)).then_some((
+                "wrapper_exit",
+                "The filesystem entrypoint exited unsuccessfully.",
+            ))
+        });
+        let outcome = if error.is_some() {
+            ResultOutcome::Failed
+        } else {
+            ResultOutcome::Succeeded
+        };
+        return file_workspace::finish(workspace, job, outcome, error);
     }
     let mut report = if let Some((code, message)) = termination_failure {
         failed_report(job, code, &message)
@@ -330,6 +395,33 @@ pub(super) fn execute(workspace: &Path, job: &Job) -> Result<Completion> {
             .map_err(|_| failure("invalid local completion time"))?,
         report: super::super::records::TerminalReport::decode(report)?,
     })
+}
+
+pub(super) fn finish_external(
+    contract: &file_workspace::Contract,
+    workspace: &Path,
+    job: &Job,
+    directory: &Path,
+) -> Result<Completion> {
+    let mut outcome = file_workspace::wait_external(contract, workspace, job, directory)?;
+    let error = match outcome {
+        ResultOutcome::Succeeded => None,
+        ResultOutcome::Failed => Some(("wrapper_exit", "The external execution failed.")),
+        ResultOutcome::Cancelled if super::user_cancellation(directory, job.launch_intent_id)? => {
+            Some((
+                "user_cancelled",
+                "The external execution stopped with a cancelled outcome.",
+            ))
+        }
+        ResultOutcome::Cancelled => {
+            outcome = ResultOutcome::Failed;
+            Some((
+                "external_cancelled",
+                "The external scheduler stopped execution outside Enumeray.",
+            ))
+        }
+    };
+    file_workspace::finish(workspace, job, outcome, error)
 }
 
 fn spawn_guard(command: &mut Command) -> Result<std::process::Child> {

@@ -9,7 +9,15 @@ use std::fmt::Write;
 pub(crate) fn render(args: &Args, value: &Value) -> String {
     if matches!(
         args.command,
-        Command::Api { .. } | Command::Compatibility(_)
+        Command::Api { .. }
+            | Command::Compatibility(_)
+            | Command::Describe(_)
+            | Command::Init(_)
+            | Command::Submit(_)
+            | Command::Status(_)
+            | Command::Logs(_)
+            | Command::Cancel(_)
+            | Command::Collect(_)
     ) {
         return serde_json::to_string_pretty(value).expect("JSON value");
     }

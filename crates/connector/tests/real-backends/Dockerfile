@@ -51,6 +51,8 @@ COPY crates/connector/tests/real-backends/rejected.sbatch /opt/enumeray/file-mod
 COPY crates/connector/tests/real-backends/worker-preparation-failure.sbatch /opt/enumeray/file-model-v1/worker-preparation-failure.sbatch
 COPY examples/artifact-input.json examples/artifact-output.json /opt/enumeray/examples/
 COPY crates/cli/examples/host-setup-linux.json /opt/enumeray/examples/host-setup-linux.json
+COPY examples/slurm-share /opt/enumeray/slurm-share
+COPY crates/connector/tests/real-backends/share-slurm.py /usr/local/bin/acceptance-share-slurm.py
 COPY crates/connector/tests/real-backends/start.sh /usr/local/bin/acceptance-start
 COPY crates/connector/tests/real-backends/host-setup-check.py /usr/local/bin/host-setup-check.py
 COPY crates/connector/tests/real-backends/wait-ready.sh /usr/local/bin/acceptance-wait-ready

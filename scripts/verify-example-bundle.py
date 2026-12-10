@@ -17,7 +17,8 @@ import tempfile
 PROJECTS = ('examples/scalar_model', 'examples/collections',
             'starter-kit/python-json', 'starter-kit/python-files',
             'starter-kit/executable-json', 'starter-kit/executable-files',
-            'examples/http-contract', 'examples/scientific')
+            'examples/http-contract', 'examples/meter-check', 'examples/slurm-share',
+            'examples/scientific')
 HTTP_PROJECT = 'examples/http-contract'
 
 

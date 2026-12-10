@@ -14,6 +14,7 @@ use enumeray_client::{
         RetentionBoundary,
     },
 };
+use enumeray_contracts::logs::LogSource;
 use serde_json::{Value, json};
 use std::{
     io::{Write, stdout},
@@ -126,6 +127,48 @@ pub(crate) fn follow_run(
     )
 }
 
+pub(crate) fn follow_workspace(
+    args: &Args,
+    client: &EnumerayClient,
+    id: String,
+    stream: Option<LogSource>,
+) -> Result<Completion, Failure> {
+    execute_observation(
+        args,
+        client,
+        &Run::Logs {
+            id,
+            page: PageArgs::default(),
+            follow: true,
+            interval: None,
+            deadline: None,
+            state: None,
+            allow_gaps: true,
+        },
+        stream,
+        true,
+    )
+}
+
+pub(crate) fn watch_workspace(
+    args: &Args,
+    client: &EnumerayClient,
+    id: String,
+) -> Result<Completion, Failure> {
+    execute_observation(
+        args,
+        client,
+        &Run::Wait {
+            id,
+            interval: 2,
+            deadline: 3600,
+            check_outcome: false,
+        },
+        None,
+        true,
+    )
+}
+
 fn observation_stopped(args: &Args, reason: &str) -> Error {
     let action = match &args.command {
         Command::Analysis(Analysis::Wait { directory, .. } | Analysis::Logs { directory, .. }) => {
@@ -153,6 +196,16 @@ fn execute_command(
     args: &Args,
     client: &EnumerayClient,
     command: &Run,
+) -> Result<Completion, Failure> {
+    execute_observation(args, client, command, None, false)
+}
+
+fn execute_observation(
+    args: &Args,
+    client: &EnumerayClient,
+    command: &Run,
+    stream: Option<LogSource>,
+    workspace: bool,
 ) -> Result<Completion, Failure> {
     let (seconds, deadline_exit) = match command {
         Run::Wait {
@@ -208,7 +261,10 @@ fn execute_command(
                 let command = resolved.as_ref().map_or(command, |(_, bound, _)| bound);
                 let target = resolved.as_ref().map(|(target, _, _)| target);
                 let result = match command {
-                    Run::Wait { id, interval, check_outcome, .. } => wait(&reader, id, *interval, *check_outcome, until, target).await,
+                    Run::Wait { id, interval, check_outcome, .. } => wait(
+                        &reader, id, *interval, *check_outcome, until, target,
+                        workspace && args.json,
+                    ).await,
                     Run::Logs { id, interval, state, allow_gaps, .. } => {
                         let user = if let Some((_, _, user)) = &resolved { *user }
                             else if state.is_some() { reader.me().await?.user_id }
@@ -222,7 +278,9 @@ fn execute_command(
                                 error => error,
                             })?;
                         resume_cursor = checkpoint.cursor().map(str::to_owned);
-                        let mut sink = FollowOutput { writer: stdout(), json: args.json, checkpoint, allow_gaps: *allow_gaps, position: 0 };
+                        let mut sink = FollowOutput { writer: stdout(), json: args.json, checkpoint, allow_gaps: *allow_gaps,
+                            position: 0, stream,
+                        };
                         sink.position = sink.checkpoint.position();
                         let result = follow(&reader, id, interval.unwrap_or(2), &mut sink, until, &mut resume_cursor, target).await;
                         resume_cursor = sink.checkpoint.cursor().map(str::to_owned);
@@ -253,7 +311,7 @@ fn execute_command(
             if matches!(&failure.error, Error::Api { status: 401 | 403, .. }) {
                 eprintln!("Read authorization is unavailable. Check scopes and current authority; renew the same account with auth refresh/login or replace its scoped token, then resume observation without submitting another run.");
             }
-            if matches!(command, Run::Logs { .. }) {
+            if matches!(command, Run::Logs { .. }) && !workspace {
                 eprintln!("Resume observation: {}", output::follow_resume(args, resume_cursor.as_deref()));
             } else if let Command::Analysis(Analysis::Wait { directory, .. }) = &args.command {
                 eprintln!("Inspect analysis: {}", analysis_status(args, directory));
@@ -288,7 +346,7 @@ fn terminal(value: &Value) -> Result<bool, Error> {
 struct Progress(Option<Value>);
 
 impl Progress {
-    fn observe(&mut self, id: &str, value: &Value) {
+    fn changed(&mut self, value: &Value) -> bool {
         let fingerprint = json!([
             value["state"],
             value["phase"],
@@ -297,13 +355,20 @@ impl Progress {
             value["execution_control"],
             value["cancellation"]
         ]);
-        if self.0.as_ref() != Some(&fingerprint) {
+        if self.0.as_ref() == Some(&fingerprint) {
+            return false;
+        }
+        self.0 = Some(fingerprint);
+        true
+    }
+
+    fn observe(&mut self, id: &str, value: &Value) {
+        if self.changed(value) {
             eprintln!(
                 "Run {}:\n{}",
                 output::safe_text(id, false),
                 output::observation(value).trim_end()
             );
-            self.0 = Some(fingerprint);
         }
     }
 }
@@ -315,6 +380,7 @@ async fn wait(
     check: bool,
     until: Instant,
     target: Option<&crate::analysis::ObservationTarget>,
+    json_lines: bool,
 ) -> Result<Completion, Failure> {
     let mut progress = Progress::default();
     loop {
@@ -323,7 +389,15 @@ async fn wait(
             target.validate(&value)?;
         }
         let terminal = terminal(&value)?;
-        progress.observe(id, &value);
+        if json_lines {
+            if progress.changed(&value) {
+                let mut out = stdout().lock();
+                writeln!(out, "{}", json!({"event": "run", "data": value}))?;
+                out.flush()?;
+            }
+        } else {
+            progress.observe(id, &value);
+        }
         if terminal {
             let exit = if check {
                 match state(&value)? {
@@ -335,7 +409,7 @@ async fn wait(
                 0
             };
             return Ok(Completion {
-                value: Some(value),
+                value: (!json_lines).then_some(value),
                 exit,
             });
         }
@@ -350,6 +424,7 @@ struct FollowOutput<W: Write> {
     checkpoint: Checkpoint,
     allow_gaps: bool,
     position: i64,
+    stream: Option<LogSource>,
 }
 
 impl<W: Write> FollowOutput<W> {
@@ -379,7 +454,9 @@ impl<W: Write> FollowOutput<W> {
             return Ok(());
         }
         let position = entry.position;
-        self.event("log", cursor, serde_json::to_value(entry)?)?;
+        if crate::workspace::matches_log_stream(self.stream, entry.source) {
+            self.event("log", cursor, serde_json::to_value(entry)?)?;
+        }
         // Paged history supplies a cursor only after the whole page has been processed.
         if let Some(cursor) = cursor {
             self.checkpoint.advance(Some(cursor), position)?;
@@ -703,6 +780,7 @@ mod tests {
             checkpoint,
             allow_gaps: false,
             position: 0,
+            stream: None,
         };
         let entry: LogEntry = serde_json::from_value(json!({"position":1,"assignment_id":uuid::Uuid::nil(),"source":"stdout",
             "epoch":1,"sequence":1,"offset":0,"byte_length":1,"text":"x","gap":null,"source_reset":false,"received_at":"now"})).unwrap();

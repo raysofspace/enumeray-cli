@@ -364,7 +364,11 @@ pub fn validate_history(entry: &PreparedAssignment) -> Result<()> {
                 return Err(invalid());
             }
         }
-        let expected_events = if cancelled || scheduler || startup {
+        let diagnostic_only =
+            (cancelled && execution.files.is_empty() && execution.collections.is_empty())
+                || scheduler
+                || startup;
+        let expected_events = if diagnostic_only {
             1 + usize::from(entry.live_event.is_some())
         } else {
             2
@@ -389,8 +393,7 @@ pub fn validate_history(entry: &PreparedAssignment) -> Result<()> {
             &execution.collections,
         )?;
         for (sequence, event) in execution.events.iter().enumerate() {
-            let diagnostic_event =
-                (cancelled || scheduler || startup) && sequence + 1 == execution.events.len();
+            let diagnostic_event = diagnostic_only && sequence + 1 == execution.events.len();
             let expected_phase = if diagnostic_event {
                 None
             } else {
@@ -437,7 +440,16 @@ pub fn validate_history(entry: &PreparedAssignment) -> Result<()> {
             {
                 return Err(invalid());
             }
-            if delivery["outcome"] == "succeeded" {
+            let expired = entry
+                .transfers
+                .as_ref()
+                .is_some_and(|state| state.expires_at.is_some())
+                && crate::numeric::equivalent(&expired_report(&execution.report), delivery);
+            if expired {
+                // A delivery timeout only changes whether outputs are retained.
+            } else if delivery["outcome"] == execution.report["outcome"]
+                && delivery["failure"] == execution.report["failure"]
+            {
                 let mut expected = (*execution.report).clone();
                 for name in execution.files.keys() {
                     let reference = delivery["files"][name].clone();
@@ -462,16 +474,7 @@ pub fn validate_history(entry: &PreparedAssignment) -> Result<()> {
                 if !crate::numeric::equivalent(&expected, delivery) {
                     return Err(invalid());
                 }
-            } else if delivery["outcome"] != "failed"
-                || delivery["failure"]["code"] != "output_retention_expired"
-                || ["outputs", "files", "optional_output_failures"]
-                    .iter()
-                    .any(|field| delivery[*field].as_object().is_none_or(|v| !v.is_empty()))
-                || entry
-                    .transfers
-                    .as_ref()
-                    .is_none_or(|s| s.expires_at.is_none())
-            {
+            } else {
                 return Err(invalid());
             }
         }
@@ -891,7 +894,9 @@ pub fn execute_at(
             }
         };
         let mut events = Vec::new();
-        if job.report["outcome"] == "cancelled"
+        if (job.report["outcome"] == "cancelled"
+            && job.files.is_empty()
+            && job.collections.is_empty())
             || job.scheduler_evidence.is_some()
             || job.startup_evidence.is_some()
         {
@@ -1041,32 +1046,31 @@ pub fn execute_at(
         if !(execution.files.is_empty() && execution.collections.is_empty())
             && execution.delivery_report.is_none()
         {
-            let report = if state.published.len()
-                == execution.files.len() + execution.collections.len()
-            {
-                let mut report = (*execution.report).clone();
-                for (name, reference) in &state.published {
-                    report["outputs"][name] = reference.clone();
-                    let kind = if execution.collections.contains_key(name) {
-                        "collections"
-                    } else {
-                        "files"
-                    };
-                    if kind == "collections" && report.get(kind).is_none() {
-                        report[kind] = json!({});
+            let report =
+                if state.published.len() == execution.files.len() + execution.collections.len() {
+                    let mut report = (*execution.report).clone();
+                    for (name, reference) in &state.published {
+                        report["outputs"][name] = reference.clone();
+                        let kind = if execution.collections.contains_key(name) {
+                            "collections"
+                        } else {
+                            "files"
+                        };
+                        if kind == "collections" && report.get(kind).is_none() {
+                            report[kind] = json!({});
+                        }
+                        report[kind][name] = reference.clone();
                     }
-                    report[kind][name] = reference.clone();
-                }
-                report
-            } else if state
-                .expires_at
-                .is_some_and(|deadline| OffsetDateTime::now_utc().unix_timestamp() >= deadline)
-            {
-                json!({"attempt_id":assignment["attempt_id"],"outcome":"failed","execution_terminated":true,"outputs":{},"files":{},"optional_output_failures":{},"failure":{"code":"output_retention_expired","message":"Finalized output publication exceeded its configured retention deadline."}})
-            } else {
-                return Err(failure("output publication awaiting transfer worker")
-                    .with_kind(super::ErrorKind::Waiting));
-            };
+                    report
+                } else if state
+                    .expires_at
+                    .is_some_and(|deadline| OffsetDateTime::now_utc().unix_timestamp() >= deadline)
+                {
+                    expired_report(&execution.report)
+                } else {
+                    return Err(failure("output publication awaiting transfer worker")
+                        .with_kind(super::ErrorKind::Waiting));
+                };
             journal.data.prepared_assignments[index]
                 .record_publication_report(TerminalReport::decode(report)?)?;
             journal.save()?;
@@ -1136,6 +1140,25 @@ pub fn execute_at(
         json!({"status": "completed", "assignment_id": assignment.decoded().assignment_id, "run_id": assignment.decoded().run_id,
         "attempt_id": assignment.decoded().attempt_id, "launch_intent_id": intent, "result_receipt": receipt}),
     )
+}
+
+fn expired_report(report: &Value) -> Value {
+    let mut delivered = report.clone();
+    for field in ["outputs", "files", "optional_output_failures"] {
+        delivered[field] = json!({});
+    }
+    delivered
+        .as_object_mut()
+        .expect("terminal report")
+        .remove("collections");
+    if delivered["outcome"] == "succeeded" {
+        delivered["outcome"] = json!("failed");
+        delivered["failure"] = json!({
+            "code":"output_retention_expired",
+            "message":"Finalized output publication exceeded its configured retention deadline.",
+        });
+    }
+    delivered
 }
 
 fn acknowledged_result(report: &Value, receipt: &TerminalReceipt) -> Result<TerminalResult> {

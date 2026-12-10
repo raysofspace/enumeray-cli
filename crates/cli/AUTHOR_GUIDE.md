@@ -30,40 +30,62 @@ resuming that work.
 
 ## Share a trusted local model
 
-Sign in to Enumeray and run this from a working process model project with
-`publication.json`, such as a starter created by `model init` on macOS or Linux.
-The command derives its own context and release path from the local project.
+Sign in to Enumeray and run the command from your project directory on macOS
+or Linux. Start with the [meter readings example](https://doc.enumeray.com/start/share-a-tool/).
 
 ```sh
-enumeray model share .
+enumeray share . --invite-email colleague@example.org
 ```
 
-Confirm the release and access policy once. The command stages an immutable
-copy, prepares a dedicated connector and starts it in this terminal. It validates
-the installation without submitting a run. The wrapper runs under your regular
-OS account and can access your files and credentials. You can read the data
-staged on your computer. The submitter and model administrators can inspect the
-retained run inputs, outputs and logs through Enumeray. Share only code you trust.
+The project's `publication.json` declares the entrypoint, source paths, public
+parameters, input files, and outputs. Enumeray stages those source paths in an
+immutable release and invokes the entrypoint with the input and output directory
+paths. The meter example uses `run.py` and declares Python 3.12. Install that
+runtime on the execution host. For an interpreter outside the standard install
+locations, set `ENUMERAY_SHARE_PYTHON` to its absolute executable path before
+running `share`. Enumeray checks the interpreter version during startup. Omit
+`runtime` for a compiled binary or script with an executable entrypoint.
 
-The command prints a stable catalogue model ID with a generated suffix. Give
-this ID to colleagues. Your wrapper still receives the ID from your project.
-Shares start invite-only and unlisted. To save a private invitation in the same
-command, use `--invite-email colleague@example.org` or `--invite-user USER_UUID`.
-Give the printed invitation file to the recipient privately. The recipient
-signs in and [accepts the invitation](#choose-visibility-and-access-explicitly)
-before running the model. Use `--open` at first activation to make the model
-listed and runnable by signed-in Enumeray users.
+Keep editable caller files in the caller's `inputs/` directory. They can put
+parameter values in `inputs/parameters.json`; Enumeray stages effective values,
+including defaults, in the execution workspace. If `publication.json` declares
+a `smoke_test` directory, `share` runs the enclosed fixture against the staged
+candidate and compares the resulting files with `expected/` before activation.
 
-Keep this terminal open to accept new runs. Press Ctrl+C to stop admission.
-Admission also closes when the connector loses contact and its lease expires.
-Accepted runs retain their execution destination and resume through the same
-connector. Rerun `enumeray model share .` from the same project and account to
-resume. Changes to the project create a new staged release and require a fresh
-activation confirmation. The catalogue model ID and access policy carry over.
-Keep the private state under `$XDG_STATE_HOME/enumeray/model-shares` or
-`~/.local/state/enumeray/model-shares` for recovery.
+Share only code you trust. It runs under your regular OS account on this computer,
+with access to the files and credentials available to that account. The share
+worker claims jobs over outbound HTTPS. The compute host needs no incoming
+connection. You can inspect files staged on your computer. The submitter and
+model administrators can inspect retained run inputs, outputs, and logs through
+Enumeray.
 
-For long-running managed infrastructure, use [guided model setup](#use-guided-model-setup).
+Give the printed stable share ID and private invitation file to the signed-in
+recipient. From a workspace containing prepared inputs, they can run
+`enumeray submit SHARE --invite-file PATH --wait`. Enumeray collects the output
+into the run folder beside the inputs it used.
+
+Keep the share process running to accept new runs. Ctrl+C and an expired
+connection lease close admission. Rerunning `enumeray share .` from the same
+project and account restores the same share ID and recovers accepted work.
+Changes to the pinned source create a new version while accepted runs retain
+their original version. Keep the private state under
+`$XDG_STATE_HOME/enumeray/model-shares` or `~/.local/state/enumeray/model-shares`
+for recovery.
+
+For work that continues after the entrypoint exits, you can declare `hooks.status`
+and optional `hooks.cancel` and `hooks.fetch` scripts. Include the executable hooks
+in `source`. The `examples/slurm-share/README.md` project documents the scheduler
+handoff. Send external job logs to `logs/stdout` and `logs/stderr` under the run
+directory. `enumeray logs RUN --follow` shows those records under the
+`model.external_stdout` and `model.external_stderr` source names.
+The `--stream stdout` and `--stream stderr` filters include the corresponding
+external source alongside the entrypoint's own stream.
+
+If you previously opened or listed a share through `enumeray model share .`,
+use `enumeray access set-policy` to make it invite-only and unlisted before
+resuming it with `enumeray share`. The legacy workflow remains available for
+projects built with `model init`. For operator-managed compute, use
+[guided model setup](#use-guided-model-setup).
 
 ## Use guided model setup
 

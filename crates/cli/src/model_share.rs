@@ -1,5 +1,8 @@
 //! Own the author checkpoint and foreground lifetime of one locally shared model.
 
+mod compact;
+mod smoke;
+
 use crate::{
     app::{Completion, Failure},
     args::{Args, Connector, ModelShare},
@@ -17,13 +20,15 @@ use enumeray_contracts::{
     management::{
         AccessMode, ConnectorEnrollmentFile, ContextMetadata, InvitationReceipt, ManagedModel,
         PublicationActivation, PublicationCreate, PublicationRegistration, ShareBootstrap,
-        ShareInvitation, ShareInvitationReceipt, ShareRegistration, Visibility,
+        ShareInvitation, ShareInvitationReceipt, SharePublicationCreate, ShareRegistration,
+        Visibility,
     },
     models::ParsedPublication,
     numeric::equivalent,
 };
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -63,6 +68,16 @@ struct State {
 struct Release {
     id: String,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    python_path: Option<String>,
+}
+
+impl Release {
+    fn matches(&self, snapshot: &ShareSnapshot, source: &ParsedPublication) -> bool {
+        self.sha256 == snapshot.sha256
+            && self.python_path.as_ref()
+                == source.execution.environment.get("ENUMERAY_SHARE_PYTHON")
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +86,8 @@ struct PendingRelease {
     release: Release,
     expected_current: Option<String>,
     open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,8 +235,33 @@ fn save(root: &Path, state: &State) -> Result<(), Error> {
     config::write_private(&root.join("share.json"), state, true)
 }
 
-fn selected_recipient(options: &ModelShare) -> Result<Option<Recipient>, Error> {
-    if let Some(address) = &options.invite_email {
+#[derive(clap::Args)]
+pub(crate) struct ShareOptions {
+    /// Project directory containing publication.json.
+    #[arg(default_value = ".")]
+    project: PathBuf,
+    /// Set the display name for this share.
+    #[arg(long)]
+    name: Option<String>,
+    /// Save a private invitation for the account with this verified email.
+    #[arg(long, visible_alias = "with", conflicts_with = "invite_user")]
+    invite_email: Option<String>,
+    /// Save a private invitation for this Enumeray account UUID.
+    #[arg(long)]
+    invite_user: Option<Uuid>,
+}
+
+struct PublishOptions<'a> {
+    project: &'a Path,
+    open: bool,
+    name: Option<&'a str>,
+    invite_email: Option<&'a str>,
+    invite_user: Option<Uuid>,
+    simple: bool,
+}
+
+fn selected_recipient(options: &PublishOptions<'_>) -> Result<Option<Recipient>, Error> {
+    if let Some(address) = options.invite_email {
         let address = address.trim().to_lowercase();
         if address.len() > 320 || !address.contains('@') || address.chars().any(char::is_control) {
             return Err(invalid("Supply a valid invitation email address."));
@@ -478,15 +520,27 @@ fn check_running(service: &ShareServiceHandle, until: Option<Instant>) -> Result
     Ok(())
 }
 
+struct ActivationContext<'a> {
+    args: &'a Args,
+    root: &'a Path,
+    service: &'a ShareServiceHandle,
+    simple: bool,
+}
+
 fn activate(
     client: &EnumerayClient,
     registration: &ShareRegistration,
     pending: &PendingRelease,
-    mut source: ParsedPublication,
-    snapshot: &ShareSnapshot,
-    service: &ShareServiceHandle,
+    staged: StagedShare,
+    context: ActivationContext<'_>,
     until: Instant,
 ) -> Result<(), Failure> {
+    let StagedShare {
+        mut source,
+        snapshot,
+        smoke_test,
+    } = staged;
+    let service = context.service;
     source.execution.context_id = Some(registration.context_id.clone());
     source.execution.release_path = Some(path_text(&snapshot.path)?.into());
     source.execution.snapshot_sha256 = Some(snapshot.sha256.clone());
@@ -496,12 +550,29 @@ fn activate(
     let model = registration.model_id.as_str();
     let id = candidate.id.as_str();
     check_running(service, Some(until))?;
-    let reply: PublicationRegistration = client.request(
-        Method::POST,
-        &resource_path(&["models", model, "publications"])?,
-        Some(&candidate),
-        None,
-    )?;
+    let reply: PublicationRegistration = if context.simple {
+        client.request(
+            Method::PUT,
+            &resource_path(&[
+                "model-shares",
+                &registration.share_id.to_string(),
+                "publications",
+                id,
+            ])?,
+            Some(&SharePublicationCreate {
+                definition: candidate.definition.clone(),
+                descriptor: candidate.descriptor.clone(),
+            }),
+            None,
+        )?
+    } else {
+        client.request(
+            Method::POST,
+            &resource_path(&["models", model, "publications"])?,
+            Some(&candidate),
+            None,
+        )?
+    };
     if reply.id != id
         || !matches!(
             reply.status.as_str(),
@@ -518,22 +589,55 @@ fn activate(
         verify_candidate(registration, &candidate, &publication)?;
         match publication.status.as_str() {
             "ready" if service.is_online() => {
-                if publication.validation_evidence.as_ref()
-                    .and_then(|evidence| evidence.verified_digests.get(".")) != Some(&snapshot.sha256) {
-                    return Err(invalid("Connector validation omitted the staged release digest.").into());
+                if publication
+                    .validation_evidence
+                    .as_ref()
+                    .and_then(|evidence| evidence.verified_digests.get("."))
+                    != Some(&snapshot.sha256)
+                {
+                    return Err(
+                        invalid("Connector validation omitted the staged release digest.").into(),
+                    );
                 }
                 break;
             }
             "ready" | "validating" => thread::sleep(POLL_INTERVAL),
-            "failed" => return Err(invalid("Connector validation failed for the staged release. Check the connector diagnostics, then share a corrected version.").into()),
-            _ => return Err(invalid("The selected share publication is in an unexpected state.").into()),
+            "failed" => {
+                let message = publication.validation_message.as_deref().map_or_else(
+                    || "Check the connector diagnostics, then share a corrected version.".into(),
+                    |message| safe_text(message, false),
+                );
+                return Err(invalid(format!(
+                    "Connector validation failed for the staged release. {message}"
+                ))
+                .into());
+            }
+            _ => {
+                return Err(
+                    invalid("The selected share publication is in an unexpected state.").into(),
+                );
+            }
         }
+    }
+    check_running(service, Some(until))?;
+    if let Some(smoke_test) = smoke_test {
+        smoke::verify(
+            context.args,
+            client,
+            &candidate,
+            model,
+            &snapshot.path.join(smoke_test),
+            context.root,
+            || check_running(service, Some(until)),
+        )?;
     }
     check_running(service, Some(until))?;
     let request = PublicationActivation {
         publication_delegation_id: None,
         expected_current_publication_id: pending.expected_current.clone(),
-        share_open_access: pending.open.then_some(true),
+        share_open_access: (!context.simple && pending.open).then_some(true),
+        share_display_name: pending.display_name.clone(),
+        share_expected_generation: None,
     };
     let receipt = client
         .management()
@@ -579,6 +683,7 @@ fn invitation_file(
     uid: u32,
     model: &str,
     saved: &SavedInvitation,
+    simple: bool,
 ) -> Result<PathBuf, Error> {
     let id = saved.id.to_string();
     let directory = root.join("invitations");
@@ -586,11 +691,24 @@ fn invitation_file(
     let path = directory.join(format!("{id}.json"));
     if path.try_exists()? {
         config::require_private(&path)?;
-        let receipt: InvitationReceipt = config::read_json(&path)?;
-        if receipt.id != saved.id || receipt.model_id != model || receipt.token != saved.token {
+        let mut document: serde_json::Value = config::read_json(&path)?;
+        let origin = document
+            .as_object_mut()
+            .and_then(|object| object.remove("api_url"));
+        let receipt: InvitationReceipt = serde_json::from_value(document)?;
+        if receipt.id != saved.id
+            || receipt.model_id != model
+            || receipt.token != saved.token
+            || origin
+                .as_ref()
+                .is_some_and(|origin| origin != client.base_url())
+        {
             return Err(invalid(
                 "The private invitation file differs from the saved share invitation.",
             ));
+        }
+        if simple && origin.is_none() {
+            write_invitation(&path, &receipt, Some(client.base_url()), true)?;
         }
         return Ok(path);
     }
@@ -613,7 +731,7 @@ fn invitation_file(
             "Service returned an inconsistent share invitation receipt.",
         ));
     }
-    config::write_private(
+    write_invitation(
         &path,
         &InvitationReceipt {
             id: saved.id,
@@ -621,9 +739,23 @@ fn invitation_file(
             token: saved.token.clone(),
             expires_at: receipt.expires_at,
         },
+        simple.then(|| client.base_url()),
         false,
     )?;
     Ok(path)
+}
+
+fn write_invitation(
+    path: &Path,
+    receipt: &InvitationReceipt,
+    origin: Option<&str>,
+    replace: bool,
+) -> Result<(), Error> {
+    let mut document = serde_json::to_value(receipt)?;
+    if let Some(origin) = origin {
+        document["api_url"] = json!(origin);
+    }
+    config::write_private(path, &document, replace)
 }
 
 fn invitations(
@@ -631,12 +763,13 @@ fn invitations(
     root: &Path,
     state: &mut State,
     model: &str,
+    simple: bool,
 ) -> Vec<PathBuf> {
     let share = state.share_id.to_string();
     let mut paths = Vec::new();
     let mut changed = false;
     for saved in state.invitations.iter_mut().filter(|saved| !saved.declined) {
-        match invitation_file(client, root, &share, state.uid, model, saved) {
+        match invitation_file(client, root, &share, state.uid, model, saved, simple) {
             Ok(path) => paths.push(path),
             Err(error) => {
                 saved.declined = matches!(
@@ -670,27 +803,38 @@ fn invitations(
     paths
 }
 
+struct StagedShare {
+    source: ParsedPublication,
+    snapshot: ShareSnapshot,
+    smoke_test: Option<String>,
+}
+
 fn serve(
     client: &EnumerayClient,
     root: &Path,
     state: &mut State,
-    source: ParsedPublication,
-    snapshot: &ShareSnapshot,
+    staged: StagedShare,
     service: &ShareServiceHandle,
+    args: &Args,
+    options: &PublishOptions<'_>,
 ) -> Result<(), Failure> {
     let until = Instant::now() + READINESS_LIMIT;
     let client = client.with_deadline(until);
     let registration = state.registration.as_ref().expect("registered share");
     if let Some(pending) = &state.pending
-        && pending.release.sha256 == snapshot.sha256
+        && pending.release.matches(&staged.snapshot, &staged.source)
     {
         activate(
             &client,
             registration,
             pending,
-            source,
-            snapshot,
-            service,
+            staged,
+            ActivationContext {
+                args,
+                root,
+                service,
+                simple: options.simple,
+            },
             until,
         )?;
         state.current = state.pending.take().map(|pending| pending.release);
@@ -699,6 +843,9 @@ fn serve(
     let model = loop {
         check_running(service, Some(until))?;
         let model = model(&client, state)?.expect("registered share");
+        if options.simple {
+            require_private_policy(&model)?;
+        }
         if model.current_publication_id.as_deref()
             != state.current.as_ref().map(|current| current.id.as_str())
         {
@@ -719,9 +866,33 @@ fn serve(
             }
         }
     };
-    let invitations = invitations(&client, root, state, &model.model_id);
+    if let Some(name) = options.name
+        && name != model.name
+    {
+        rename(&client, &model, name)?;
+    }
+    let invitations = invitations(&client, root, state, &model.model_id, options.simple);
     check_running(service, None)?;
     let mut output = io::stdout().lock();
+    if args.json {
+        writeln!(
+            output,
+            "{}",
+            json!({
+                "event": "share_online",
+                "share": model.model_id,
+                "model_id": model.model_id,
+                "publication_id": model.current_publication_id,
+                "api_url": client.base_url(),
+                "online": true,
+                "access": model.access_mode,
+                "visibility": model.visibility,
+                "invitation_files": invitations,
+            })
+        )?;
+        output.flush()?;
+        return Ok(());
+    }
     writeln!(output, "Model ID: {}", safe_text(&model.model_id, false))?;
     writeln!(output, "Online: yes")?;
     writeln!(
@@ -741,13 +912,173 @@ fn serve(
     Ok(())
 }
 
+fn require_private_policy(model: &ManagedModel) -> Result<(), Error> {
+    if model.access_mode != AccessMode::Invite || model.visibility != Visibility::Unlisted {
+        return Err(invalid(
+            "Top-level share requires invite-only, unlisted access. Change the existing share policy with enumeray access set-policy before resuming.",
+        ));
+    }
+    Ok(())
+}
+
+fn rename(client: &EnumerayClient, model: &ManagedModel, name: &str) -> Result<(), Error> {
+    let publication = model
+        .current_publication_id
+        .as_deref()
+        .ok_or_else(|| invalid("The selected share has no current publication."))?;
+    let receipt = client.management().activate_publication(
+        &model.model_id,
+        publication,
+        &PublicationActivation {
+            publication_delegation_id: None,
+            expected_current_publication_id: Some(publication.into()),
+            share_open_access: None,
+            share_display_name: Some(name.into()),
+            share_expected_generation: Some(model.generation),
+        },
+    )?;
+    if receipt.id != publication || receipt.status != "published" {
+        return Err(invalid(
+            "Service returned an inconsistent share rename receipt.",
+        ));
+    }
+    Ok(())
+}
+
+fn stage_project(
+    project: &Path,
+    releases: &Path,
+    model_id: Option<&str>,
+    options: &PublishOptions<'_>,
+) -> Result<StagedShare, Error> {
+    if options.simple {
+        let (original, document) = compact::read_document(&project.join("publication.json"))?;
+        if document.get("schema_version").is_some() {
+            let manifest = compact::Compact::parse(document)?;
+            let snapshot =
+                enumeray_connector::stage_share_sources(project, releases, &manifest.sources()?)
+                    .map_err(invalid)?;
+            let path = snapshot.path.join("publication.json");
+            if compact::read_document(&path)?.0 != original {
+                return Err(invalid(
+                    "publication.json changed while sharing. Repeat with the intended inputs.",
+                ));
+            }
+            manifest.check_installation(&snapshot.path)?;
+            let smoke_test = manifest.smoke_test().map(str::to_owned);
+            let mut source = manifest.normalize(
+                model_id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| compact::project_id(project)),
+                options.name,
+            )?;
+            if source.definition.input_schema["x-enumeray-file-workspace"]
+                .get("python")
+                .is_some()
+                && let Some(path) = env::var_os("ENUMERAY_SHARE_PYTHON")
+            {
+                let path = PathBuf::from(path);
+                if !path.is_absolute() {
+                    return Err(invalid(
+                        "ENUMERAY_SHARE_PYTHON must be an absolute interpreter path.",
+                    ));
+                }
+                source
+                    .execution
+                    .environment
+                    .insert("ENUMERAY_SHARE_PYTHON".into(), path_text(&path)?.into());
+            }
+            source
+                .validate()
+                .map_err(|error| invalid(error.to_string()))?;
+            return Ok(StagedShare {
+                source,
+                snapshot,
+                smoke_test,
+            });
+        }
+    }
+    let snapshot = enumeray_connector::stage_share_snapshot(project, releases).map_err(invalid)?;
+    let (_, mut source) = manifest::publication_source(&snapshot.path.join("publication.json"))?;
+    if let Some(name) = options.name {
+        source.model.name = name.into();
+        source
+            .validate()
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    if source.execution.slurm_script.is_some() || source.execution.snapshot_sha256.is_some() {
+        return Err(invalid(
+            "Model share requires a process declaration without a Slurm script or a custom snapshot digest.",
+        ));
+    }
+    let entrypoint = snapshot.path.join(&source.execution.entrypoint[0]);
+    let metadata = fs::symlink_metadata(entrypoint)
+        .map_err(|_| invalid("The project entrypoint is missing from the staged release."))?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(invalid(
+            "The staged project entrypoint must be a regular executable file.",
+        ));
+    }
+    Ok(StagedShare {
+        source,
+        snapshot,
+        smoke_test: None,
+    })
+}
+
 pub(crate) fn execute(args: &Args, options: &ModelShare) -> Result<Completion, Failure> {
     if args.json || !io::stdin().is_terminal() {
         return Err(invalid("Run model share in an interactive terminal.").into());
     }
+    execute_share(
+        args,
+        &PublishOptions {
+            project: &options.project,
+            open: options.open,
+            name: None,
+            invite_email: options.invite_email.as_deref(),
+            invite_user: options.invite_user,
+            simple: false,
+        },
+    )
+}
+
+pub(crate) fn execute_simple(args: &Args, options: &ShareOptions) -> Result<Completion, Failure> {
+    execute_share(
+        args,
+        &PublishOptions {
+            project: &options.project,
+            open: false,
+            name: options.name.as_deref(),
+            invite_email: options.invite_email.as_deref(),
+            invite_user: options.invite_user,
+            simple: true,
+        },
+    )
+}
+
+fn project_directory(directory: Option<&Path>, project: &Path) -> Result<PathBuf, Error> {
+    let project = if let Some(directory) = directory {
+        let directory = directory
+            .canonicalize()
+            .map_err(|_| invalid("The -C directory must already exist."))?;
+        if !directory.is_dir() {
+            return Err(invalid("The -C path must be a directory."));
+        }
+        directory.join(project).canonicalize()?
+    } else {
+        project.canonicalize()?
+    };
+    if !project.is_dir() {
+        return Err(invalid("The share project must be a directory."));
+    }
+    Ok(project)
+}
+
+fn execute_share(args: &Args, options: &PublishOptions<'_>) -> Result<Completion, Failure> {
     let recipient = selected_recipient(options)?;
     let (uid, account) = os_account()?;
-    let project = options.project.canonicalize()?;
+    let project = project_directory(args.directory.as_deref(), options.project)?;
     let profile = args
         .config
         .clone()
@@ -762,31 +1093,39 @@ pub(crate) fn execute(args: &Args, options: &ModelShare) -> Result<Completion, F
     )?;
     let releases = root.join("releases");
     private_directory(&releases, uid)?;
-    let snapshot =
-        enumeray_connector::stage_share_snapshot(&project, &releases).map_err(invalid)?;
-    let (_, source) = manifest::publication_source(&snapshot.path.join("publication.json"))?;
-    if source.execution.slurm_script.is_some() || source.execution.snapshot_sha256.is_some() {
-        return Err(invalid("Model share requires a process declaration without a Slurm script or a custom snapshot digest.").into());
-    }
-    let entrypoint = snapshot.path.join(&source.execution.entrypoint[0]);
-    let metadata = fs::symlink_metadata(entrypoint)
-        .map_err(|_| invalid("The project entrypoint is missing from the staged release."))?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-        return Err(
-            invalid("The staged project entrypoint must be a regular executable file.").into(),
-        );
-    }
-    let mut state = if root.join("share.json").try_exists()? {
-        config::require_private(&root.join("share.json"))?;
-        let state: State = config::read_json(&root.join("share.json"))?;
+    let saved = root.join("share.json");
+    let existing: Option<State> = if saved.try_exists()? {
+        config::require_private(&saved)?;
+        let state: State = config::read_json(&saved)?;
         if state.schema_version != 1
             || state.project != project
             || state.origin != client.base_url()
             || state.user_id != user_id
             || state.uid != uid
-            || state.bootstrap.model.id != source.model.id
         {
-            return Err(invalid("This project already has a share bound to another service, account, or declared model ID. Restore its original settings to resume.").into());
+            return Err(invalid("This project already has a share bound to another service or account. Restore its original settings to resume.").into());
+        }
+        Some(state)
+    } else {
+        None
+    };
+    let staged = stage_project(
+        &project,
+        &releases,
+        existing
+            .as_ref()
+            .map(|state| state.bootstrap.model.id.as_str()),
+        options,
+    )?;
+    let StagedShare {
+        source, snapshot, ..
+    } = &staged;
+    let mut state = if let Some(state) = existing {
+        if state.bootstrap.model.id != source.model.id {
+            return Err(invalid(
+                "The project's declared model ID changed. Restore it to resume the share.",
+            )
+            .into());
         }
         state
     } else {
@@ -797,7 +1136,7 @@ pub(crate) fn execute(args: &Args, options: &ModelShare) -> Result<Completion, F
             user_id,
             uid,
             share_id: Uuid::new_v4(),
-            bootstrap: bootstrap(&source, &root)?,
+            bootstrap: bootstrap(source, &root)?,
             registration: None,
             current: None,
             pending: None,
@@ -807,6 +1146,11 @@ pub(crate) fn execute(args: &Args, options: &ModelShare) -> Result<Completion, F
     };
     let observed = model(&client, &state)?;
     reconcile_current(&root, &mut state, observed.as_ref())?;
+    if options.simple
+        && let Some(model) = observed.as_ref()
+    {
+        require_private_policy(model)?;
+    }
     if state.current.is_some()
         && options.open
         && observed
@@ -818,16 +1162,19 @@ pub(crate) fn execute(args: &Args, options: &ModelShare) -> Result<Completion, F
     let restart = state
         .current
         .as_ref()
-        .is_some_and(|release| release.sha256 == snapshot.sha256);
+        .is_some_and(|release| release.matches(snapshot, source));
     let approved = state.pending.as_ref().is_some_and(|pending| {
-        pending.release.sha256 == snapshot.sha256
+        pending.release.matches(snapshot, source)
+            && (!options.simple || !pending.open)
             && pending.expected_current.as_ref()
                 == state.current.as_ref().map(|release| &release.id)
             && (!options.open || pending.open || state.current.is_some())
     });
     if !restart && !approved {
         let initial_open = state.current.is_none() && options.open;
-        if !confirm(
+        if options.simple {
+            eprintln!("{DISCLOSURE}");
+        } else if !confirm(
             &state,
             observed.as_ref(),
             &account,
@@ -847,9 +1194,15 @@ pub(crate) fn execute(args: &Args, options: &ModelShare) -> Result<Completion, F
             release: Release {
                 id: format!("pub-{}", Uuid::new_v4()),
                 sha256: snapshot.sha256.clone(),
+                python_path: source
+                    .execution
+                    .environment
+                    .get("ENUMERAY_SHARE_PYTHON")
+                    .cloned(),
             },
             expected_current: state.current.as_ref().map(|release| release.id.clone()),
             open: initial_open,
+            display_name: options.simple.then(|| source.model.name.clone()),
         });
     }
     retain_invitation(&mut state, recipient.as_ref())?;
@@ -868,15 +1221,65 @@ pub(crate) fn execute(args: &Args, options: &ModelShare) -> Result<Completion, F
         allow_insecure_http: false,
     })
     .map_err(invalid)?;
-    let result = serve(&client, &root, &mut state, source, &snapshot, &service);
+    let result = serve(&client, &root, &mut state, staged, &service, args, options);
+    let stopped_during_startup = result.is_err() && service.is_finished();
     if result.is_err() {
         service.request_stop();
     }
     let shutdown = service.wait();
+    if stopped_during_startup && let Err(error) = &shutdown {
+        return Err(invalid(format!(
+            "The foreground connector stopped before the share was ready. {}",
+            safe_text(error, false)
+        ))
+        .into());
+    }
     result?;
     shutdown.map_err(invalid)?;
+    if args.json {
+        let registration = state.registration.as_ref().expect("registered share");
+        let mut output = io::stdout().lock();
+        writeln!(
+            output,
+            "{}",
+            json!({
+                "event": "share_offline",
+                "share": registration.model_id,
+                "model_id": registration.model_id,
+                "online": false,
+            })
+        )?;
+        output.flush()?;
+    }
     Ok(Completion {
         value: None,
         exit: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_resolves_projects_from_the_selected_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("workspace");
+        let project = base.join("project");
+        fs::create_dir_all(&project).unwrap();
+
+        assert_eq!(
+            project_directory(Some(&project), Path::new(".")).unwrap(),
+            project.canonicalize().unwrap()
+        );
+        assert_eq!(
+            project_directory(Some(&base), Path::new("project")).unwrap(),
+            project.canonicalize().unwrap()
+        );
+        assert_eq!(
+            project_directory(Some(&project), &base).unwrap(),
+            base.canonicalize().unwrap()
+        );
+        assert!(project_directory(Some(&base.join("missing")), &project).is_err());
+    }
 }

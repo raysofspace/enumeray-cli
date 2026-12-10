@@ -5,9 +5,12 @@ use std::path::PathBuf;
 #[command(
     name = "enumeray",
     version,
-    about = "Model execution and connector management"
+    about = "Share private tools, submit runs, and collect results"
 )]
 pub struct Args {
+    /// Resolve project or workspace paths from this existing directory.
+    #[arg(short = 'C', global = true, value_name = "DIR")]
+    pub directory: Option<PathBuf>,
     /// Pin the API origin for this command. Defaults to the profile origin or https://api.enumeray.com. Saved credentials are bound to their origin. Connector host commands use separate settings.
     #[arg(long, global = true)]
     pub api: Option<String>,
@@ -29,6 +32,22 @@ pub struct Args {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Publish an immutable tool version and serve it over an outbound connection.
+    Share(crate::model_share::ShareOptions),
+    /// Inspect a share's public inputs, outputs, and availability.
+    Describe(crate::workspace::Describe),
+    /// Prepare a local workspace with input templates.
+    Init(crate::workspace::Init),
+    /// Submit the workspace inputs or resume an interrupted submission.
+    Submit(crate::workspace::Submit),
+    /// List or watch runs in this workspace.
+    Status(crate::workspace::Status),
+    /// Read or follow the retained logs for a run.
+    Logs(crate::workspace::Logs),
+    /// Request cancellation of a run.
+    Cancel(crate::workspace::Cancel),
+    /// Download the verified results of a run.
+    Collect(crate::workspace::Collect),
     /// Inspect installed build identity and compare an explicitly selected component set.
     #[command(subcommand)]
     Compatibility(Compatibility),
@@ -44,22 +63,22 @@ pub enum Command {
     #[command(subcommand)]
     Connector(Connector),
     /// Create author projects and manage model publications, ownership and history.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     Model(Model),
     /// Manage model access policies, invitations, requests and per-user blocks.
     #[command(subcommand)]
     Access(Access),
     /// Inspect accepted run history, diagnostics and lifecycle by ID; execute through analysis directories.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     Run(Run),
     /// Upload, inspect and download individual verified files.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     Artifact(Artifact),
     /// Upload, inspect and selectively download immutable file collections.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     Collection(Collection),
     /// Keep one analysis's inputs, retry identities, run and verified results together.
-    #[command(subcommand)]
+    #[command(subcommand, hide = true)]
     Analysis(Analysis),
     /// Send an HTTP request to the selected Enumeray API.
     Api {

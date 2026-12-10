@@ -388,6 +388,40 @@ pub(crate) fn prepare_workspace(
     }
     Ok(result)
 }
+pub(crate) fn prepare_filesystem_inputs(
+    directory: &Path,
+    input_root: &Path,
+    assignment: &Value,
+) -> Result<()> {
+    let definition = serde_json::from_value(assignment["definition"].clone()).map_err(bad)?;
+    for (name, id, _) in references(&definition, &assignment["inputs"]).map_err(bad)? {
+        if !valid_path(&name) || name.contains('/') || name.eq_ignore_ascii_case("parameters.json")
+        {
+            return Err(bad("filesystem slot"));
+        }
+        let root = input_root.join(name);
+        local_process::create_private_directory(&root)?;
+        let members: Vec<PinnedMember> = read(&input_manifest(directory, id))?;
+        for entry in &members {
+            let source = directory.join("inputs").join(entry.artifact_id.to_string());
+            crate::artifacts::verify_file(
+                &source,
+                entry.member.size_bytes,
+                &entry.member.checksum_sha256,
+            )?;
+            let target = root.join(&entry.member.path);
+            private_tree(target.parent().ok_or_else(|| bad("parent"))?)?;
+            copy_member(&source, &target, &entry.member)?;
+            crate::artifacts::verify_file(
+                &target,
+                entry.member.size_bytes,
+                &entry.member.checksum_sha256,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn measure(workspace: &Path, assignment: &Value) -> Result<BTreeMap<String, Measured>> {
     let result: Value = parse_document(
         &fs::read(workspace.join("result.json")).map_err(bad)?,
@@ -765,12 +799,6 @@ pub(crate) fn validate_measured(
         return Ok(());
     }
     let definition = serde_json::from_value(assignment["definition"].clone()).map_err(bad)?;
-    if report["outcome"] != "succeeded" {
-        if !collections.is_empty() {
-            return Err(bad("failed outputs"));
-        }
-        return Ok(());
-    }
     let bytes = serde_json::to_vec(report).map_err(bad)?;
     let parsed = enumeray_contracts::assignments::results::parse_request(&bytes).map_err(bad)?;
     enumeray_contracts::assignments::results::validate_outputs(&definition, &parsed)

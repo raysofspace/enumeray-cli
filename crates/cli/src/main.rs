@@ -18,6 +18,7 @@ mod session;
 mod setup;
 mod starter;
 mod transfers;
+mod workspace;
 
 use args::Args;
 use clap::{CommandFactory, Parser, Subcommand};

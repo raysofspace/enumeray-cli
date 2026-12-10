@@ -1,6 +1,8 @@
 //! Trusted local installations behind the same durable assignment boundary.
 //! A separate supervisor retains the child and its evidence if the connector dies.
 
+#[path = "local_process/file_workspace.rs"]
+pub(crate) mod file_workspace;
 #[path = "local_process/scratch.rs"]
 mod scratch;
 #[path = "local_process/supervisor.rs"]
@@ -272,6 +274,7 @@ pub(crate) fn validate_installation(installation: &Installation, assignment: &Va
             .ok_or_else(|| failure("staged share release path is absent"))?;
         crate::share_snapshot::verify(Path::new(release), expected)?;
     }
+    file_workspace::contract(assignment)?;
     let request_bytes = serde_json::to_vec(&request_value(assignment, Uuid::nil()))
         .map_err(|_| failure("cannot encode local wrapper request"))?;
     models::parse_inputs(&request_bytes)
@@ -445,6 +448,32 @@ pub(crate) fn read_completion(
     Ok(Some(completion))
 }
 
+pub(crate) fn external_reconcilable(
+    directory: &Path,
+    intent: Uuid,
+    assignment: &Value,
+) -> Result<bool> {
+    let path = directory.join("external-reconcile.json");
+    if !path
+        .try_exists()
+        .map_err(|_| failure("cannot inspect external launch evidence"))?
+    {
+        return Ok(false);
+    }
+    let marker: WorkerMarker = read_record(&path)?;
+    if marker.intent != intent
+        || !wrapper_started(directory, intent)?
+        || !file_workspace::contract(assignment)?
+            .as_ref()
+            .is_some_and(file_workspace::external)
+    {
+        return Err(failure(
+            "external reconciliation marker conflicts with the original launch",
+        ));
+    }
+    Ok(true)
+}
+
 /// Hidden supervisor entry point. A permanent start marker forbids its replay.
 pub fn worker(directory: &Path) -> Result<()> {
     journal::check_private_path(directory, true)?;
@@ -478,6 +507,16 @@ pub fn worker(directory: &Path) -> Result<()> {
         .map_err(|_| failure("cannot open local supervisor ownership"))?;
     lock.try_lock()
         .map_err(|_| failure("local supervisor already owns this launch"))?;
+    if !directory.join("completion.json").exists()
+        && external_reconcilable(directory, job.launch_intent_id, &job.assignment)?
+    {
+        let contract = file_workspace::contract(&job.assignment)?
+            .ok_or_else(|| failure("external launch lost its filesystem contract"))?;
+        validate_installation(&job.installation, &job.assignment)?;
+        let completion =
+            supervisor::finish_external(&contract, &directory.join("workspace"), &job, directory)?;
+        return write_record(directory, "completion.json", &completion);
+    }
     if directory.join("worker-attempt.json").exists()
         || directory.join("startup-failure.json").exists()
         || directory.join("completion.json").exists()
@@ -518,17 +557,25 @@ pub fn worker(directory: &Path) -> Result<()> {
     let workspace = directory.join("workspace");
     let preparation = (|| -> Result<()> {
         create_private_directory(&workspace)?;
-        crate::artifacts::copy_inputs(
-            &directory.join("inputs"),
-            &workspace.join("inputs"),
-            &job.assignment,
-        )?;
+        let filesystem = file_workspace::contract(&job.assignment)?.is_some();
+        if filesystem {
+            file_workspace::stage(directory, &workspace, &job.assignment)?;
+        } else {
+            crate::artifacts::copy_inputs(
+                &directory.join("inputs"),
+                &workspace.join("inputs"),
+                &job.assignment,
+            )?;
+        }
         if let Some(policy) = &job.scratch {
             create_private_directory(&workspace.join(".enumeray"))?;
             create_private_directory(&workspace.join(".enumeray/tmp"))?;
             if policy.cache == enumeray_contracts::execution::ProcessCache::PerRun {
                 create_private_directory(&workspace.join(".enumeray/cache"))?;
             }
+        }
+        if filesystem {
+            return Ok(());
         }
         let mut request = request(&job);
         let collections =
@@ -1082,6 +1129,114 @@ mod tests {
             completion.report["failure"]
         );
         assert_eq!(completion.report["outputs"]["doubled"], 4);
+    }
+
+    fn filesystem_job(scratch: &Scratch, code: &str, status: Option<&str>) -> Job {
+        use std::os::unix::fs::PermissionsExt;
+        let mut job = scratch.job(None);
+        let source = scratch.0.join("file-source");
+        let releases = scratch.0.join("file-releases");
+        create_private_directory(&source).unwrap();
+        create_private_directory(&releases).unwrap();
+        let executable = source.join("run");
+        fs::write(&executable, code).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        if let Some(status) = status {
+            let path = source.join("status");
+            fs::write(&path, status).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let snapshot = crate::stage_share_snapshot(&source, &releases).unwrap();
+        let runtime = "enumeray-filesystem:executable";
+        job.installation.installation.runtime_identity = runtime.into();
+        job.installation.argv = vec![snapshot.path.join("run").to_str().unwrap().into()];
+        job.assignment["descriptor"]["installation"]["runtime_identity"] = json!(runtime);
+        job.assignment["descriptor"]["release_path"] = json!(snapshot.path);
+        job.assignment["descriptor"]["snapshot_sha256"] = json!(snapshot.sha256);
+        job.assignment["descriptor"]["entrypoint"] = json!(["run"]);
+        job.assignment["definition"]["runtime_identity"] = json!(runtime);
+        let mut schema = serde_json::to_value(
+            enumeray_contracts::models::parse_publication(include_bytes!(
+                "../../../../examples/artifact-input.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap()["definition"]["input_schema"]
+            .clone();
+        schema["x-enumeray-file-workspace"] = json!({"version":1});
+        if status.is_some() {
+            schema["x-enumeray-file-workspace"]["hooks"] = json!({"status":"status"});
+        }
+        let artifact = Uuid::new_v4();
+        job.assignment["inputs"] = json!({"dataset":{"artifact_id":artifact}});
+        job.assignment["definition"]["input_schema"] = schema;
+        job.assignment["definition"]["output_schema"] = json!({
+            "type":"object","additionalProperties":false,"required":["answer.txt"],
+            "properties":{"answer.txt":{"type":"object","additionalProperties":false,
+                "required":["artifact_id"],"properties":{"artifact_id":{"type":"string"}},
+                "x-enumeray-file":{"media_types":["text/plain"],"max_bytes":4096}}}
+        });
+        create_private_directory(&scratch.0.join("local-jobs")).unwrap();
+        let directory = job_directory(&scratch.0, job.launch_intent_id);
+        create_private_directory(&directory).unwrap();
+        create_private_directory(&directory.join("inputs")).unwrap();
+        fs::write(directory.join("inputs").join(artifact.to_string()), b"42\n").unwrap();
+        job
+    }
+
+    #[test]
+    fn filesystem_entrypoint_retains_verified_files_on_failure() {
+        let scratch = Scratch::new();
+        let job = filesystem_job(
+            &scratch,
+            r#"#!/bin/sh
+set -eu
+test "$PWD" -ef "$TOOL_RUN_DIR/work"
+test "$(cat "$1/parameters.json")" = '{}'
+cp "$1/dataset" "$2/answer.txt"
+printf 'scratch\n' > "$2/undeclared.txt"
+exit 5
+"#,
+            None,
+        );
+        let completion = scratch.run(&job);
+        assert_eq!(completion.report["outcome"], "failed");
+        assert_eq!(completion.report["failure"]["code"], "wrapper_exit");
+        assert_eq!(completion.files.len(), 1);
+        assert_eq!(completion.files["answer.txt"].path, "outputs/answer.txt");
+        assert_eq!(completion.files["answer.txt"].size_bytes, 3);
+    }
+
+    #[test]
+    fn external_reconciliation_observes_without_launching_again() {
+        let scratch = Scratch::new();
+        let job = filesystem_job(
+            &scratch,
+            r#"#!/bin/sh
+set -eu
+echo launch >> launches
+cp "$1/dataset" "$2/answer.txt"
+exit 5
+"#,
+            Some(
+                r#"#!/bin/sh
+printf '%s\n' '{"state":"succeeded"}'
+"#,
+            ),
+        );
+        let completion = scratch.run(&job);
+        assert_eq!(completion.report["outcome"], "succeeded");
+        let directory = job_directory(&scratch.0, job.launch_intent_id);
+        fs::remove_file(directory.join("completion.json")).unwrap();
+        worker(&directory).unwrap();
+        let recovered = recover(&scratch.0, job.launch_intent_id, &job.assignment)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.report["outcome"], "succeeded");
+        assert_eq!(
+            fs::read(directory.join("workspace/work/launches")).unwrap(),
+            b"launch\n"
+        );
     }
 
     #[test]

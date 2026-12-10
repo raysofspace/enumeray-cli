@@ -212,6 +212,14 @@ fn validate(directory: &Path, validation: ValidationRequest) -> Result<Value> {
         executable.to_string_lossy().into_owned(),
         crate::artifacts::file_digest(&executable)?.1,
     )]);
+    if let Some(version) = local_process::file_workspace::python_runtime(&descriptor)? {
+        let interpreter =
+            local_process::file_workspace::resolve_python(version, &descriptor.environment)?;
+        digests.insert(
+            interpreter.to_string_lossy().into_owned(),
+            crate::artifacts::file_digest(&interpreter)?.1,
+        );
+    }
     if let Some(script) = &descriptor.slurm_script {
         let script = Path::new(&descriptor.release_path).join(script);
         digests.insert(
@@ -595,6 +603,9 @@ fn request_cancel(
             });
         }
     };
+    if !local_process::file_workspace::can_cancel(&job.assignment)? {
+        return Ok(CancellationOutcome::Unsupported);
+    }
     let driver = crate::drivers::resolve(&job.execution.driver);
     let capabilities = driver.capabilities();
     if !match scope {
@@ -810,6 +821,10 @@ fn status(directory: &Path, job: &ComputeJob) -> Result<Value> {
                 let completion = evidence.completion(&job.assignment)?;
                 local_process::write_record(directory, "completion.json", &completion)?;
                 return completion_response(directory, completion);
+            }
+            if local_process::external_reconcilable(directory, job.intent, &job.assignment)? {
+                local_process::spawn_worker(directory)?;
+                return Ok(json!({"status":"running","started": true}));
             }
             return Err(failure(
                 "local supervisor stopped without confirmed completion; preserve launch evidence",

@@ -13,8 +13,8 @@ pub use input::validate_value as validate_input_value;
 pub use input::{InputError, MAX_INPUT_BYTES, parse_inputs, validate_inputs};
 pub use input_diagnostics::{InputRule, InputViolation, ValidationDetails};
 pub use publication::{
-    ParsedPublication, PublicationExecution, parse_publication, validate_publication,
-    validate_publication_definition, validate_publication_protocol,
+    ParsedPublication, PublicationExecution, parse_author_document, parse_publication,
+    validate_publication, validate_publication_definition, validate_publication_protocol,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

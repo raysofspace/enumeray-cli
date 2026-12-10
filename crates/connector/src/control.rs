@@ -485,6 +485,9 @@ pub(crate) fn prepare_configuration(
                 let pinned: BTreeMap<String, String> =
                     serde_json::from_value(value["installation"]["file_digests"].clone())
                         .map_err(|_| failure("validated installation lacks digest evidence"))?;
+                let mut host_python =
+                    crate::local_process::file_workspace::python_runtime(&binding.descriptor)?
+                        .is_some();
                 for (path, digest) in pinned {
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(digest)
@@ -495,13 +498,25 @@ pub(crate) fn prepare_configuration(
                         return Err(failure("validated installation digest is not SHA256"));
                     }
                     let path = if binding.descriptor.snapshot_sha256.is_some() {
-                        Path::new(&path)
+                        let relative = Path::new(&path)
                             .strip_prefix(&binding.descriptor.release_path)
                             .ok()
                             .and_then(Path::to_str)
-                            .filter(|relative| !relative.is_empty())
-                            .ok_or_else(|| failure("share validation path is outside the release"))?
-                            .to_owned()
+                            .filter(|relative| !relative.is_empty());
+                        match relative {
+                            Some(relative) => relative.to_owned(),
+                            None if host_python && Path::new(&path).is_absolute() => {
+                                // Keep the verified interpreter in the local installation record.
+                                // Only immutable release files belong in the service receipt.
+                                host_python = false;
+                                continue;
+                            }
+                            None => {
+                                return Err(failure(
+                                    "share validation path is outside the release",
+                                ));
+                            }
+                        }
                     } else {
                         path
                     };
@@ -1083,6 +1098,9 @@ pub(crate) fn check_release(
             ));
         }
         validate_slurm_script(&script)?;
+    }
+    if crate::local_process::file_workspace::python_runtime(descriptor)?.is_some() {
+        return Ok(());
     }
     #[cfg(unix)]
     {

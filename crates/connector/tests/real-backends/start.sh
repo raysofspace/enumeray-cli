@@ -95,4 +95,5 @@ wait_ready 180 'an idle Slurm node' slurm_node_ready
 sinfo
 # Consumers may supply their own scenario after the driver environment is ready.
 if [ "$#" -gt 0 ]; then exec "$@"; fi
+sudo -u model /usr/bin/python3 /usr/local/bin/acceptance-share-slurm.py /opt/enumeray/slurm-share
 sudo -u enumeray env ENUMERAY_REAL_BACKENDS=1 /usr/local/bin/driver-tests compute::tests::real_ssh_and_slurm --ignored --exact --nocapture --test-threads=1

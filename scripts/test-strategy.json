@@ -227,6 +227,26 @@
           "unittest",
           "discover",
           "-s",
+          "examples/meter-check",
+          "-p",
+          "test_*.py"
+        ],
+        [
+          "python3",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
+          "examples/slurm-share",
+          "-p",
+          "test_*.py"
+        ],
+        [
+          "python3",
+          "-m",
+          "unittest",
+          "discover",
+          "-s",
           "examples/scientific",
           "-p",
           "test_runtime.py"
@@ -393,6 +413,8 @@
     "scripts/test_qualify_homebrew.py": "python",
     "scripts/qualify-homebrew.py": "homebrew-native",
     "scripts/test_example_bundle.py": "python",
+    "examples/meter-check/test_meter.py": "python",
+    "examples/slurm-share/test_slurm_project.py": "python",
     "crates/cli/starter-kit/test_protocol.py": "client-cli",
     "examples/scalar_model/test_protocol.py": "python",
     "examples/collections/test_protocol.py": "python",

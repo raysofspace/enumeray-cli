@@ -97,6 +97,9 @@ class ExampleBundleTests(unittest.TestCase):
                 ' def test_local_import(self):\n  self.assertEqual(value.ANSWER, 42)\n')
         shutil.copytree(Path(__file__).resolve().parents[1] / 'examples/http-contract',
                         root / 'examples/http-contract', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        for name in ('meter-check', 'slurm-share'):
+            shutil.copytree(Path(__file__).resolve().parents[1] / 'examples' / name,
+                            root / 'examples' / name, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         shutil.copytree(Path(__file__).resolve().parents[1] / 'examples/scientific',
                         root / 'examples/scientific', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         (root / 'examples/http-contract/README.md').write_text(

@@ -90,6 +90,8 @@ pub(crate) fn model(client: &EnumerayClient, command: &Model) -> Result<Value, E
                 publication_delegation_id: None,
                 expected_current_publication_id: expected_current.clone(),
                 share_open_access: None,
+                share_display_name: None,
+                share_expected_generation: None,
             },
         ),
         Model::Runs { id, page } => {

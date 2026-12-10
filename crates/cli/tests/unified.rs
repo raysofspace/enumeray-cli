@@ -51,6 +51,28 @@ fn one_help_tree_and_version_work_without_profiles() {
     assert!(help.contains("compute-runner"));
     assert!(!help.contains("local-worker"));
     assert!(!help.contains("transfer-worker"));
+    let commands = help
+        .lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .collect::<Vec<_>>();
+    for command in [
+        "share", "describe", "init", "submit", "status", "logs", "cancel", "collect", "auth",
+        "access",
+    ] {
+        assert!(commands.contains(&command), "missing {command}");
+    }
+    for command in ["model", "run", "artifact", "collection", "analysis"] {
+        assert!(!commands.contains(&command), "exposed legacy {command}");
+        let legacy = isolated(root.path())
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        assert!(legacy.status.success(), "unavailable legacy {command}");
+        no_secret(&legacy);
+    }
     let output = isolated(root.path())
         .args(["connector", "--help"])
         .output()

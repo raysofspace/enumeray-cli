@@ -1,0 +1,7 @@
+#!/usr/bin/python3
+import json
+import sys
+from pathlib import Path
+from slurm import status
+
+print(json.dumps({"state": status(Path(sys.argv[1]))}))

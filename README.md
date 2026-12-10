@@ -1,12 +1,18 @@
 # Enumeray CLI
 
-Enumeray makes installed scientific models available through a self-service CLI
-and HTTP API. This repository owns the independent `enumeray` executable, typed
-HTTP client, outbound connector, compute runner and shared wire contracts.
+Enumeray shares programs as private, remotely runnable tools. This repository
+owns the `enumeray` executable, typed HTTP client, outbound connector, compute
+runner and shared wire contracts.
 
 One executable supports model users, model authors and connector owners.
 It connects to the Enumeray API at https://api.enumeray.com by default. Sign in
 with `enumeray auth login`.
+From a project with `publication.json`, run `enumeray share . --invite-email
+colleague@example.org`. Give the recipient the share ID and private invitation
+file. They prepare `inputs/` and run `enumeray submit SHARE --invite-file
+invitation.json --wait` to collect the results in a timestamped run folder.
+The [meter readings check](examples/meter-check/README.md) walks through both sides.
+
 The HUXt solar-wind, REBOUND orbit, SWMM stormwater, LAMMPS liquid-diffusion
 and Meep photonic-crystal filter demos run on compute provided by Enumeray,
 so you can try an analysis without setting up a connector.
@@ -18,6 +24,7 @@ or running API.
 | Your goal | Start here |
 | --- | --- |
 | Install and sign in | [Installation guide](crates/cli/INSTALL.md) |
+| Share or run a private tool | [Meter readings example](examples/meter-check/README.md) |
 | Run a demo model | [First-run walkthrough](https://doc.enumeray.com/start/first-run/) |
 | Submit and collect a reviewed analysis | [Analysis guide](crates/cli/ANALYSIS_GUIDE.md) |
 | Integrate with structured CLI output | [CLI JSON contracts and transcripts](crates/cli/CLI_AUTOMATION.md) |

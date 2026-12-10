@@ -78,15 +78,19 @@ fn version_one() -> u32 {
     1
 }
 
-/// Parse bounded editable source, rejecting legacy formats and validating scientific contracts.
-/// Missing context/release path describes a local draft; supplied installation values are checked.
-pub fn parse_publication(bytes: &[u8]) -> Result<ParsedPublication, ModelValidationError> {
+/// Decode bounded author JSON without discarding duplicate or reserved keys.
+pub fn parse_author_document(bytes: &[u8]) -> Result<Value, ModelValidationError> {
     if bytes.len() > MAX_IMPORT_BYTES {
         return Err(ModelValidationError::ImportTooLarge);
     }
     validation::preflight_json(bytes)?;
-    let document: Value =
-        serde_json::from_slice(bytes).map_err(|_| ModelValidationError::InvalidDocument)?;
+    serde_json::from_slice(bytes).map_err(|_| ModelValidationError::InvalidDocument)
+}
+
+/// Parse bounded editable source, rejecting legacy formats and validating scientific contracts.
+/// Missing context/release path describes a local draft; supplied installation values are checked.
+pub fn parse_publication(bytes: &[u8]) -> Result<ParsedPublication, ModelValidationError> {
+    let document = parse_author_document(bytes)?;
     if document.as_object().is_some_and(|fields| {
         [
             "definition",

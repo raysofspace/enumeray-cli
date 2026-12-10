@@ -422,6 +422,14 @@ pub struct PublicationCreate {
     pub descriptor: InstallationSpec,
 }
 
+/// A dedicated share resolves its execution destination from its stable share identity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharePublicationCreate {
+    pub definition: ScientificDefinition,
+    pub descriptor: InstallationSpec,
+}
+
 #[cfg(test)]
 mod publication_contract_tests {
     use super::PublicationCreate;
@@ -453,6 +461,12 @@ pub struct PublicationActivation {
     /// First-share access selection. Subsequent activations retain the saved policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_open_access: Option<bool>,
+    /// Dedicated-share display name. Does not change the model or publication identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_display_name: Option<String>,
+    /// Required when changing the display name of the already-current publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_expected_generation: Option<i64>,
 }
 
 /// Release one publication's retained installation configuration without revocation.

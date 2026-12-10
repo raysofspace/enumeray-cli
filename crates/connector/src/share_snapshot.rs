@@ -5,6 +5,7 @@ use rustix::fs::{self as rfs, Dir, FileType, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     ffi::{CString, OsStr},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -12,7 +13,7 @@ use std::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -30,11 +31,73 @@ pub fn stage_share_snapshot(
     stage(project, releases).map_err(|error| error.to_string())
 }
 
+/// Build a release from an explicit set of source files or directories.
+pub fn stage_share_sources(
+    project: &Path,
+    releases: &Path,
+    paths: &[PathBuf],
+) -> std::result::Result<ShareSnapshot, String> {
+    let source = Selection::from_paths(paths).map_err(|error| error.to_string())?;
+    stage_selected(project, releases, &source).map_err(|error| error.to_string())
+}
+
 pub fn verify_share_snapshot(path: &Path, expected: &str) -> std::result::Result<(), String> {
     verify(path, expected).map_err(|error| error.to_string())
 }
 
+enum Selection {
+    All,
+    Paths(BTreeMap<CString, Selection>),
+}
+
+impl Selection {
+    fn from_paths(paths: &[PathBuf]) -> Result<Self> {
+        fn insert(selection: &mut Selection, names: &[CString]) {
+            if let Some((name, rest)) = names.split_first() {
+                if let Selection::Paths(children) = selection {
+                    insert(
+                        children
+                            .entry(name.clone())
+                            .or_insert_with(|| Selection::Paths(BTreeMap::new())),
+                        rest,
+                    );
+                }
+            } else {
+                *selection = Selection::All;
+            }
+        }
+
+        let mut selection = Self::Paths(BTreeMap::new());
+        for path in paths {
+            let names = path
+                .components()
+                .map(|component| {
+                    let Component::Normal(name) = component else {
+                        return Err(failure("share sources must use project-relative paths"));
+                    };
+                    if excluded(name.as_bytes()) {
+                        return Err(failure(
+                            "share sources cannot include private or generated files",
+                        ));
+                    }
+                    CString::new(name.as_bytes())
+                        .map_err(|_| failure("share source path contains a null byte"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if names.is_empty() || names.len() > 128 {
+                return Err(failure("invalid share source path"));
+            }
+            insert(&mut selection, &names);
+        }
+        Ok(selection)
+    }
+}
+
 fn stage(project: &Path, releases: &Path) -> Result<ShareSnapshot> {
+    stage_selected(project, releases, &Selection::All)
+}
+
+fn stage_selected(project: &Path, releases: &Path, selection: &Selection) -> Result<ShareSnapshot> {
     crate::journal::check_private_path(releases, true)?;
     let project = fs::canonicalize(project).map_err(|_| failure("cannot resolve share project"))?;
     let releases =
@@ -48,7 +111,7 @@ fn stage(project: &Path, releases: &Path) -> Result<ShareSnapshot> {
     private_directory(&temporary)?;
     let mut retain_temporary = false;
     let staged = (|| {
-        let sha256 = tree_digest(&project, Some(&temporary))?;
+        let sha256 = tree_digest(&project, Some(&temporary), selection)?;
         let target = releases.join(&sha256);
         let path = publish_staged(
             &root,
@@ -146,7 +209,7 @@ fn retained_release(target: &Path, sha256: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn verify(path: &Path, expected: &str) -> Result<()> {
-    if tree_digest(path, None)? != expected {
+    if tree_digest(path, None, &Selection::All)? != expected {
         return Err(failure(
             "staged share release no longer matches its SHA-256 digest",
         ));
@@ -171,15 +234,21 @@ fn private_directory(path: &Path) -> Result<()> {
         .map_err(|_| failure("cannot create private share staging directory"))
 }
 
-fn tree_digest(root: &Path, destination: Option<&Path>) -> Result<String> {
+fn tree_digest(root: &Path, destination: Option<&Path>, selection: &Selection) -> Result<String> {
     let root = open_directory(root)?;
     let mut tree = Sha256::new();
     tree.update(b"enumeray-share-snapshot-v1\0");
-    visit(&root, destination, &mut tree, 0)?;
+    visit(&root, destination, &mut tree, 0, selection)?;
     Ok(format!("{:x}", tree.finalize()))
 }
 
-fn visit(source: &File, destination: Option<&Path>, tree: &mut Sha256, depth: usize) -> Result<()> {
+fn visit(
+    source: &File,
+    destination: Option<&Path>,
+    tree: &mut Sha256,
+    depth: usize,
+    selection: &Selection,
+) -> Result<()> {
     if depth > 128 {
         return Err(failure(
             "share snapshot directory nesting exceeds 128 levels",
@@ -196,21 +265,29 @@ fn visit(source: &File, destination: Option<&Path>, tree: &mut Sha256, depth: us
     {
         return Err(failure("staged share directory has unexpected permissions"));
     }
-    let mut entries =
-        Dir::read_from(source).map_err(|_| failure("cannot read share snapshot directory"))?;
-    let mut names: Vec<CString> = Vec::new();
-    while let Some(entry) = entries.read() {
-        let entry = entry.map_err(|_| failure("cannot read share snapshot entry"))?;
-        let name = entry.file_name();
-        let bytes = name.to_bytes();
-        if bytes == b"." || bytes == b".." || destination.is_some() && excluded(bytes) {
-            continue;
+    let names = match selection {
+        Selection::Paths(children) => children.keys().cloned().collect(),
+        Selection::All => {
+            let mut entries = Dir::read_from(source)
+                .map_err(|_| failure("cannot read share snapshot directory"))?;
+            let mut names = Vec::new();
+            while let Some(entry) = entries.read() {
+                let entry = entry.map_err(|_| failure("cannot read share snapshot entry"))?;
+                let name = entry.file_name();
+                let bytes = name.to_bytes();
+                if bytes != b"." && bytes != b".." && (destination.is_none() || !excluded(bytes)) {
+                    names.push(name.to_owned());
+                }
+            }
+            names.sort_by(|left, right| left.to_bytes().cmp(right.to_bytes()));
+            names
         }
-        names.push(name.to_owned());
-    }
-    names.sort_by(|left, right| left.to_bytes().cmp(right.to_bytes()));
-
+    };
     for name in names {
+        let selection = match selection {
+            Selection::All => &Selection::All,
+            Selection::Paths(children) => &children[&name],
+        };
         let bytes = name.to_bytes();
         tree.update((bytes.len() as u64).to_be_bytes());
         tree.update(bytes);
@@ -231,9 +308,12 @@ fn visit(source: &File, destination: Option<&Path>, tree: &mut Sha256, depth: us
                 if let Some(target) = &target {
                     private_directory(target)?;
                 }
-                visit(&child, target.as_deref(), tree, depth + 1)?;
+                visit(&child, target.as_deref(), tree, depth + 1, selection)?;
             }
             FileType::RegularFile => {
+                if matches!(selection, Selection::Paths(_)) {
+                    return Err(failure("share source file cannot contain a selected path"));
+                }
                 tree.update(b"f");
                 let file = rfs::openat(
                     source,
@@ -369,6 +449,38 @@ mod tests {
     }
 
     #[test]
+    fn selected_sources_pin_only_declared_paths_and_reject_symlinks() {
+        let workspace = Workspace::new();
+        let project = workspace.0.join("project");
+        let releases = workspace.0.join("releases");
+        private_directory(&project).unwrap();
+        private_directory(&releases).unwrap();
+        private_directory(&project.join("src")).unwrap();
+        fs::write(project.join("publication.json"), b"manifest").unwrap();
+        fs::write(project.join("src/wrapper"), b"wrapper").unwrap();
+        fs::write(project.join("src/private"), b"private").unwrap();
+        std::os::unix::fs::symlink("src/wrapper", project.join("shortcut")).unwrap();
+
+        let paths = ["publication.json".into(), "src/wrapper".into()];
+        let snapshot = stage_share_sources(&project, &releases, &paths).unwrap();
+        verify(&snapshot.path, &snapshot.sha256).unwrap();
+        assert_eq!(
+            fs::read(snapshot.path.join("src/wrapper")).unwrap(),
+            b"wrapper"
+        );
+        assert!(!snapshot.path.join("src/private").exists());
+        fs::write(project.join("src/private"), b"irrelevant change").unwrap();
+        assert_eq!(
+            stage_share_sources(&project, &releases, &paths)
+                .unwrap()
+                .sha256,
+            snapshot.sha256
+        );
+        assert!(stage_share_sources(&project, &releases, &["shortcut".into()]).is_err());
+        assert!(stage_share_sources(&project, &releases, &["src/wrapper/child".into()]).is_err());
+    }
+
+    #[test]
     fn stages_reuses_and_pins_the_complete_tree() {
         let workspace = Workspace::new();
         let project = workspace.0.join("project");
@@ -428,7 +540,7 @@ mod tests {
         let root = open_directory(&releases).unwrap();
         let staged = releases.join(format!("{STAGED_PREFIX}{}", Uuid::new_v4()));
         private_directory(&staged).unwrap();
-        let digest = tree_digest(&project, Some(&staged)).unwrap();
+        let digest = tree_digest(&project, Some(&staged), &Selection::All).unwrap();
         let target = releases.join(&digest);
         let installed =
             publish_staged(&root, &staged, &target, &digest, Err(Errno::NOTSUP)).unwrap();

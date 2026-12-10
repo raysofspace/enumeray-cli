@@ -49,7 +49,9 @@ pub use host_setup::{apply_host_configuration, configuration_digest, prepare_dev
 pub use service::{
     Options as RunOptions, ShareServiceHandle, ShareServiceOptions, start_share_service,
 };
-pub use share_snapshot::{ShareSnapshot, stage_share_snapshot, verify_share_snapshot};
+pub use share_snapshot::{
+    ShareSnapshot, stage_share_snapshot, stage_share_sources, verify_share_snapshot,
+};
 
 /// Build the same reviewable plan used by the credential-free generation command.
 /// This pure entry point applies no accounts, files, services or enrollments.

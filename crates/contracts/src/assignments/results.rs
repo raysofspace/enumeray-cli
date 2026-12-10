@@ -50,7 +50,7 @@ pub struct ResultRequest {
     /// Required true: execution has definitely stopped (or never started).
     /// Lost contact or an uncertain submission acknowledgement cannot assert this.
     pub execution_terminated: bool,
-    /// Schema-valid output values, including declared file artifact references.
+    /// Schema-valid success outputs, or only verified file and collection references on failure or cancellation.
     pub outputs: Value,
     /// Declared file names mapped to {artifact_id}, matching outputs exactly.
     /// Each artifact must be verified, ready and produced by this assignment.
@@ -105,13 +105,12 @@ pub fn parse_request(bytes: &[u8]) -> Result<ResultRequest, ResultValidationErro
 impl ResultRequest {
     pub fn validate(&self) -> Result<(), ResultValidationError> {
         let invalid = || ResultValidationError::InvalidRequest;
-        let empty = |value: &Value| value.as_object().is_some_and(|object| object.is_empty());
+        let outputs = self.outputs.as_object().ok_or_else(invalid)?;
+        let files = self.files.as_object().ok_or_else(invalid)?;
         if self.attempt_id.is_nil()
             || !self.execution_terminated
-            || !self.outputs.is_object()
-            || self.files.as_object().is_none_or(|files| files.len() > 64)
             || self.optional_output_failures.len() > 64
-            || self.files.as_object().map_or(0, |f| f.len()) + self.collections.len() > 64
+            || files.len() + self.collections.len() > 64
             || self
                 .collections
                 .values()
@@ -121,14 +120,16 @@ impl ResultRequest {
                 self.outcome,
                 ResultOutcome::Failed | ResultOutcome::Cancelled
             ) && (self.failure.is_none()
-                || !empty(&self.outputs)
-                || !empty(&self.files)
-                || !self.collections.is_empty()
-                || !self.optional_output_failures.is_empty()))
+                || !self.optional_output_failures.is_empty()
+                || outputs.len() != files.len() + self.collections.len()
+                || files
+                    .iter()
+                    .chain(&self.collections)
+                    .any(|(name, reference)| outputs.get(name) != Some(reference))))
         {
             return Err(invalid());
         }
-        for (name, file) in self.files.as_object().ok_or_else(invalid)? {
+        for (name, file) in files {
             if name.is_empty() || name.len() > 128 || file_reference(file).is_none() {
                 return Err(invalid());
             }
@@ -216,10 +217,12 @@ pub fn validate_outputs(
     definition: &ScientificDefinition,
     request: &ResultRequest,
 ) -> Result<Vec<OutputReference>, OutputValidationError> {
-    let validator =
-        models::compile_outputs(definition).map_err(|_| OutputValidationError::InvalidContract)?;
-    if !validator.is_valid(&request.outputs) {
-        return Err(OutputValidationError::InvalidOutputs);
+    if request.outcome == ResultOutcome::Succeeded {
+        let validator = models::compile_outputs(definition)
+            .map_err(|_| OutputValidationError::InvalidContract)?;
+        if !validator.is_valid(&request.outputs) {
+            return Err(OutputValidationError::InvalidOutputs);
+        }
     }
     let properties = definition
         .output_schema
