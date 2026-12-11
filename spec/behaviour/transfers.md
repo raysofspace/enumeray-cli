@@ -1,0 +1,41 @@
+# File handling and verified transfers
+
+A transfer is an internal step of submission, execution or collection. Both sides use the same inventory, verification and conflict rules. [Paths and entries](../interfaces/inputs-outputs.md#paths) define the filesystem grammar. [HTTP transfer protocol](../interfaces/api.md#transfer-protocol) defines framing, authorization, part limits and range responses.
+
+## Freeze before sending
+
+1. Open a trusted source root with no-follow traversal. Reject a root overlapping the destination, other run directories or control state. Enumerate all entries including hidden names, explicit directory records and zero-byte files. Verify declared slots, parent consistency, path portability, uniqueness and limits. Never walk into links, mounts, special files, credential directories or siblings outside selected roots.
+2. Open each regular file by handle. Stream into private temporary storage, counting bytes and computing SHA-256. Compare source device, inode, size and modification/change metadata before and after each read, and check membership and identity again at the end of traversal. Fail on detected changes. The consistency guarantee is the installed snapshot. An author needing a transactionally consistent multi-file source must quiesce its writers or supply a filesystem snapshot.
+3. Save effective canonical parameters and a sorted inventory. A directory has no blob or checksum. A zero-byte file has the SHA-256 of empty bytes. Preserve exact file contents, including line endings, binary zeros and trailing whitespace. Ownership, timestamps, extended attributes and executable permissions never transfer with user data.
+4. Flush files and directories and publish the frozen bundle atomically with the retry key. Mutable hard links back to input files are forbidden. A copy-on-write clone is allowed only with proven independent bytes. An interrupted pre-freeze attempt has uploaded nothing. Revalidate frozen bytes on recovery. Report tampering and preserve evidence.
+5. The first possible upload starts here. Read only the installed tree for this identity. The next edit to the source belongs to a later submission. Persist the complete request with verified blob references before its first POST. [Record format](../interfaces/workspace.md#durable-record)
+
+## Upload and attach
+
+| Checkpoint | Private journal and recovery rule |
+| --- | --- |
+| Reserve | Record purpose, principal, share/version or assignment, relative name, size, whole digest and reservation key before the request. Replay that key after a lost response. Persist upload and blob IDs on receipt. |
+| Parts | Record part number, offset, length, digest and acknowledgement. Stream with bounded buffers. Parallel writes may arrive out of order. Inspect the authoritative part list after interruption and reuse only exact verified matches. |
+| Seal | Submit completion after the exact part set exists. A timeout may leave verification in progress. Inspect state and wait. Treat an object store multipart ETag as opaque. Verify the whole byte stream independently. |
+| Attach | Only a verified, unexpired object in the same authorization context may appear in an accepted request or finalized result. Attach the inventory atomically. An upload success alone grants no read capability. |
+| Expiry | Reconcile a possible acceptance or result commit first. Otherwise restore a required expired blob ID using identical frozen bytes, length, purpose, principal and digest. A new upload key never implies a new run key. |
+
+Enforce the protocol caps on entry count, file length and total declared length before reserving or allocating storage. Sum with checked arithmetic, including duplicate content at different paths. Cap in-flight part buffers and open handles. Enforce site storage budgets on reservations as well as finalized data. A quota error must preserve the previous accepted state and identify the exceeded limit without leaking other users' usage.
+
+## Worker staging and publication
+
+Verify the entire assigned input tree and recreate effective `parameters.json` before making the workspace visible. Create directories in parent-first order. Stage downloads and journals outside the data roots. No hidden control files may appear in program inputs or exports.
+
+After confirmed termination and any fetch, take a stable private snapshot of eligible outputs. Keep safe, independent declared entries even after failure or cancellation. Preserve explicit empty directories, including nested ones. An unreadable, unsafe or missing required entry makes the set incomplete. Report the affected path to the owner. Never include a path outside the declarations. Temporary storage or network failure leaves finalization pending while the retained bytes are retried. Commit one immutable manifest, with empty `entries` when appropriate.
+
+## Download, collect and export
+
+1. Validate the entire manifest before touching user paths. Reject links and duplicate, case-folding or file/directory conflicts in both the manifest and destination. Preflight existing files by size and **whole SHA-256**. Accept exact matches. Report a different existing file, including `run.json` in an export, without overwriting it. Preserve unrelated paths. No persistent progress markers inside returned directories.
+2. Journal the expected digest, size, blob ID, target root identity, temporary file identity and durable verified byte ranges outside user data. Use a user-private temporary file on the destination filesystem. Sync bytes before advancing the journal. Keep a digest for every checkpointed range. After a crash rehash saved ranges, discard untrusted ranges and request only missing bytes. A malformed range, changed digest or unexpected full reply cannot be appended to a prefix.
+3. Require the exact full size and SHA-256, including for an existing file or resumed transfer. On mismatch quarantine or discard temporary bytes, report an integrity error and leave visible data untouched. Recheck destination parents by open handle and install atomically without replacement. If another writer won, accept only an independently reverified identical file. Sync the parent directory.
+4. Recreate every directory entry and verify the resulting expected tree. A partial failure preserves already verified files and the outstanding journal. Mark the canonical record verified only after every entry is materialized. `--output` selects a distinct, non-overlapping root. Export from the verified bundle under the same rules and install the receipt last. An export failure does not invalidate canonical data.
+5. Serialize concurrent collectors per run and destination. Advisory locks supplement exclusive file installation. A repeated collection rehashes existing files and never launches work. A conflicting local edit must be moved aside by its owner. No collection or export deletes remote bytes.
+
+## Boundary cases
+
+Test sizes 0, 1, one part minus one byte, exactly one part, one part plus one byte, the maximum representable file and the next byte. Use synthetic metadata for upper limits. Exercise actual multi-part streaming near the first boundary, truncated and corrupted ranges, duplicate writes, delayed object visibility, an interrupted final rename and a directory whose only descendants are empty. [Acceptance suite](../verification/acceptance.md)

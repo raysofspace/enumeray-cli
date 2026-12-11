@@ -24,6 +24,7 @@ or running API.
 | Prepare, test and publish a model | [Author guide](crates/cli/AUTHOR_GUIDE.md) and [examples](crates/cli/examples/README.md) |
 | Connect approved compute and verify readiness | [Guided setup](crates/cli/SETUP_GUIDE.md) and [connector guide](crates/connector/README.md) |
 | Extend a driver or connection | [Extension guide](crates/connector/EXTENDING.md) |
+| Develop Enumeray 2 | [Product specification](spec/README.md) and [feature catalogue](spec/FEATURES.md) |
 | Develop and verify the public workspace | [Contributor guide](CONTRIBUTING.md) |
 | Follow role-based service guidance | [Web documentation](https://doc.enumeray.com/) |
 

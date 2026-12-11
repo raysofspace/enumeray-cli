@@ -4,6 +4,15 @@ This public workspace is the canonical source for the unified executable,
 client, connector and contracts. Update source here; service integrations consume
 a pinned revision. User and connector workflows start in the [README](README.md).
 
+## Developing Enumeray 2
+
+The [specification](spec/README.md) is the primary product artefact. Follow the
+[specification-first workflow](spec/README.md#specification-first-development)
+for implementation, automated tests, the documentation website and the landing
+page. Start with the [feature catalogue](spec/FEATURES.md). Use the linked
+contract to decide expected behaviour and the acceptance case to design tests.
+Describe any change to that behaviour in the contract before coding it.
+
 ## Feature development
 
 Feature branches and PRs are the default. An explicit user request to work on

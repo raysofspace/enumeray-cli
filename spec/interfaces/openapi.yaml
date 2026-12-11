@@ -1,0 +1,1269 @@
+openapi: 3.1.0
+info:
+  title: Enumeray 2 HTTP API
+  version: 2.0.0
+  description: Design contract. Paths are relative to the configured origin. See api.md for validation, replay,
+    transition and error rules.
+servers:
+  - url: /api/v2
+paths:
+  /me:
+    get:
+      operationId: getAccount
+      summary: Resolve the signed-in account
+      tags: [Identity]
+      x-user-scopes: []
+      security:
+        - {User: []}
+      responses:
+        '200':
+          description: Verified account and effective Enumeray scopes.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Account'}
+        default: {$ref: '#/components/responses/Failure'}
+  /shares/{share}:
+    parameters:
+      - {$ref: '#/components/parameters/Share'}
+    put:
+      operationId: reserveShare
+      summary: Reserve or recover a private share
+      tags: [Sharing]
+      description: Choose 128 random bits once and persist the reference before sending. Only the original owner
+        may recover it.
+      x-user-scopes: ['shares:manage']
+      security:
+        - {User: []}
+      responses:
+        '200':
+          description: Reservation for this owner. An existing share is unchanged.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReservedShare'}
+        default: {$ref: '#/components/responses/Failure'}
+    get:
+      operationId: describeShare
+      summary: Read a published contract
+      tags: [Sharing]
+      description: Owner or current grantee only. An inactive revision always reports online false.
+      x-user-scopes: ['shares:read']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/SelectedVersion'}
+      responses:
+        '200':
+          description: Authorized version and current availability.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Description'}
+        default: {$ref: '#/components/responses/Failure'}
+  /shares/{share}/versions:
+    parameters:
+      - {$ref: '#/components/parameters/Share'}
+    post:
+      operationId: registerVersion
+      summary: Register a candidate and reserve its trial
+      tags: [Sharing]
+      description: Replay the original key to recover a registered trial for the share lifetime. A deliberate new
+        trial for the same digest supersedes the earlier proof.
+      x-user-scopes: ['shares:manage']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Candidate'}
+      responses:
+        '201':
+          description: Registration receipt. The same release digest identifies the same immutable version.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Version'}
+        default: {$ref: '#/components/responses/Failure'}
+  /shares/{share}/versions/{version_id}/activate:
+    parameters:
+      - {$ref: '#/components/parameters/Share'}
+      - {$ref: '#/components/parameters/Version'}
+    post:
+      operationId: activateVersion
+      summary: Atomically activate the candidate and name
+      tags: [Sharing]
+      description: Require the matching ready lease, expected active version and, when declared, a passing trial.
+        A stale precondition returns 409.
+      x-user-scopes: ['shares:manage']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Activation'}
+      responses:
+        '200':
+          description: Published contract at commit.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Description'}
+        default: {$ref: '#/components/responses/Failure'}
+  /shares/{share}/invitations:
+    parameters:
+      - {$ref: '#/components/parameters/Share'}
+    post:
+      operationId: inviteRecipient
+      summary: Issue a recipient-bound invitation
+      tags: [Access]
+      description: Rotate pending invitations for this recipient. An existing grant returns 409.
+      x-user-scopes: ['shares:manage']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Recipient'}
+      responses:
+        '201':
+          description: Private handoff file. Store locally with owner-only permissions.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Invitation'}
+        default: {$ref: '#/components/responses/Failure'}
+  /shares/{share}/redeem:
+    parameters:
+      - {$ref: '#/components/parameters/Share'}
+    post:
+      operationId: redeemInvitation
+      summary: Redeem as the verified recipient
+      tags: [Access]
+      description: The same account can safely recover a lost successful reply while the grant is live.
+      x-user-scopes: ['shares:read']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Redemption'}
+      responses:
+        '200':
+          description: The bound account has access.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Access'}
+        default: {$ref: '#/components/responses/Failure'}
+  /shares/{share}/access:
+    parameters:
+      - {$ref: '#/components/parameters/Share'}
+    get:
+      operationId: listAccess
+      summary: List live grants and pending invitations
+      tags: [Access]
+      x-user-scopes: ['shares:manage']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Cursor'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Recipients in normalized mailbox order.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AccessPage'}
+        default: {$ref: '#/components/responses/Failure'}
+  /shares/{share}/revoke:
+    parameters:
+      - {$ref: '#/components/parameters/Share'}
+    post:
+      operationId: revokeRecipient
+      summary: Invalidate outstanding invitations and the grant
+      tags: [Access]
+      x-user-scopes: ['shares:manage']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Recipient'}
+      responses:
+        '200':
+          description: Revoked or already absent.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Access'}
+        default: {$ref: '#/components/responses/Failure'}
+  /shares/{share}/workers:
+    parameters:
+      - {$ref: '#/components/parameters/Share'}
+    post:
+      operationId: issueWorkerCredential
+      summary: Issue a token for the bound worker
+      tags: [Workers]
+      description: Every issuance authenticates the owner. Reissuing for the same worker does not claim work, transfer
+        the binding or extend the lease.
+      x-user-scopes: ['shares:manage']
+      security:
+        - {User: []}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WorkerBinding'}
+      responses:
+        '201':
+          description: Secret bearer for this share.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkerCredential'}
+        default: {$ref: '#/components/responses/Failure'}
+  /worker/lease:
+    put:
+      operationId: renewLease
+      summary: Acquire, renew or change readiness
+      tags: [Workers]
+      description: Renew every 20 seconds. An expired or released lease ID cannot be revived.
+      security:
+        - {Worker: []}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LeaseRequest'}
+      responses:
+        '200':
+          description: Lease valid for 60 seconds from commit.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Lease'}
+        default: {$ref: '#/components/responses/Failure'}
+    delete:
+      operationId: releaseLease
+      summary: Close admission for this generation
+      tags: [Workers]
+      security:
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/Lease'}
+      responses:
+        '204':
+          description: Released or already closed. Accepted runs remain pinned.
+        default: {$ref: '#/components/responses/Failure'}
+  /worker/assignments:
+    get:
+      operationId: listAssignments
+      summary: Recover every unfinished assignment
+      tags: [Workers]
+      security:
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/Lease'}
+        - {$ref: '#/components/parameters/Cursor'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: Snapshot ordered by acceptance time and run ID. Includes terminal work awaiting logs or results.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AssignmentPage'}
+        default: {$ref: '#/components/responses/Failure'}
+  /worker/claim:
+    post:
+      operationId: claimAssignment
+      summary: Claim one pinned queued run
+      tags: [Workers]
+      description: Requires a ready lease. A keyed retry never claims another run.
+      security:
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/Lease'}
+        - {$ref: '#/components/parameters/Key'}
+        - {$ref: '#/components/parameters/Wait'}
+      responses:
+        '200':
+          description: A durable assignment, returned before launching any process.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Assignment'}
+        '204':
+          description: Nothing available by the deadline. Generate a fresh key for the next poll.
+        default: {$ref: '#/components/responses/Failure'}
+  /worker/assignments/{run_id}:
+    parameters:
+      - {$ref: '#/components/parameters/Run'}
+    get:
+      operationId: inspectAssignment
+      summary: Read current assignment and cancellation
+      tags: [Workers]
+      security:
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/Lease'}
+      responses:
+        '200':
+          description: Current worker observation including the next log offset and execution revision.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Assignment'}
+        default: {$ref: '#/components/responses/Failure'}
+  /worker/assignments/{run_id}/execution:
+    parameters:
+      - {$ref: '#/components/parameters/Run'}
+    put:
+      operationId: reportExecution
+      summary: Publish one ordered execution observation
+      tags: [Workers]
+      security:
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/Lease'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExecutionReport'}
+      responses:
+        '200':
+          description: Current assignment after accepting or replaying the observation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Assignment'}
+        default: {$ref: '#/components/responses/Failure'}
+  /worker/assignments/{run_id}/logs:
+    parameters:
+      - {$ref: '#/components/parameters/Run'}
+    put:
+      operationId: appendLogs
+      summary: Append records or close both streams
+      tags: [Workers]
+      security:
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/Lease'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LogBatch'}
+      responses:
+        '200':
+          description: Durable cumulative log acknowledgement.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LogAck'}
+        default: {$ref: '#/components/responses/Failure'}
+  /worker/assignments/{run_id}/result:
+    parameters:
+      - {$ref: '#/components/parameters/Run'}
+    put:
+      operationId: finalizeResult
+      summary: Finalize verified files for a terminal assignment
+      tags: [Workers]
+      security:
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/Lease'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Result'}
+      responses:
+        '200':
+          description: Immutable result, including retained partial files.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Result'}
+        default: {$ref: '#/components/responses/Failure'}
+  /runs:
+    post:
+      operationId: submitRun
+      summary: Accept or replay a version-pinned invocation
+      tags: [Runs]
+      description: Under one transaction recheck the grant, active version, ready worker lease, effective values
+        and immutable file links. Consult accepted keys before fresh admission.
+      x-user-scopes: ['runs:write']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Submission'}
+      responses:
+        '201':
+          description: Original queued receipt on first commit and every retained exact replay.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Receipt'}
+        default: {$ref: '#/components/responses/Failure'}
+  /runs/{run_id}:
+    parameters:
+      - {$ref: '#/components/parameters/Run'}
+    get:
+      operationId: getRun
+      summary: Inspect one submitted run
+      tags: [Runs]
+      x-user-scopes: ['runs:read']
+      security:
+        - {User: []}
+      responses:
+        '200':
+          description: Current state for the submitter. A null result is still pending.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Run'}
+        default: {$ref: '#/components/responses/Failure'}
+  /runs/{run_id}/cancel:
+    parameters:
+      - {$ref: '#/components/parameters/Run'}
+    post:
+      operationId: requestCancellation
+      summary: Record cancellation or return an existing outcome
+      tags: [Runs]
+      description: Submitter only. The first request durably marks the run. Repeating is intrinsically safe.
+      x-user-scopes: ['runs:write']
+      security:
+        - {User: []}
+      responses:
+        '200':
+          description: Current run. Execution can still finish normally.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Run'}
+        default: {$ref: '#/components/responses/Failure'}
+  /runs/{run_id}/logs:
+    parameters:
+      - {$ref: '#/components/parameters/Run'}
+    get:
+      operationId: readLogs
+      summary: Replay or long-poll retained logs
+      tags: [Runs]
+      x-user-scopes: ['runs:read']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Cursor'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Stream'}
+        - {$ref: '#/components/parameters/Wait'}
+      responses:
+        '200':
+          description: Ordered records, a resumable cursor and closure state.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LogPage'}
+        default: {$ref: '#/components/responses/Failure'}
+  /uploads:
+    post:
+      operationId: reserveUpload
+      summary: Reserve one upload in an authorized context
+      tags: [Files]
+      description: Users stage share inputs. Assigned workers stage results. No public object listing exists.
+      x-user-scopes: ['runs:write']
+      security:
+        - {User: []}
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/WorkerLease'}
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UploadRequest'}
+      responses:
+        '201':
+          description: Upload and blob identities plus immutable verification metadata.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Upload'}
+        default: {$ref: '#/components/responses/Failure'}
+  /uploads/{upload_id}:
+    parameters:
+      - {$ref: '#/components/parameters/Upload'}
+    get:
+      operationId: inspectUpload
+      summary: Recover the committed parts of this upload
+      tags: [Files]
+      x-user-scopes: ['runs:write']
+      security:
+        - {User: []}
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/WorkerLease'}
+      responses:
+        '200':
+          description: Current state of the authorized reservation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Upload'}
+        default: {$ref: '#/components/responses/Failure'}
+  /uploads/{upload_id}/parts/{part}:
+    parameters:
+      - {$ref: '#/components/parameters/Upload'}
+      - {$ref: '#/components/parameters/Part'}
+    put:
+      operationId: writePart
+      summary: Write or replay a numbered part
+      tags: [Files]
+      description: One-based. Supply exactly 16 MiB except for a shorter final part. A conflicting repeat fails.
+      x-user-scopes: ['runs:write']
+      security:
+        - {User: []}
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/WorkerLease'}
+        - {$ref: '#/components/parameters/PartDigest'}
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: {type: string, format: binary}
+      responses:
+        '200':
+          description: Durable part receipt.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Part'}
+        default: {$ref: '#/components/responses/Failure'}
+  /uploads/{upload_id}/complete:
+    parameters:
+      - {$ref: '#/components/parameters/Upload'}
+    post:
+      operationId: completeUpload
+      summary: Seal all parts and verify the full object
+      tags: [Files]
+      description: Intrinsically idempotent. Inspect the reservation after 202 or a lost reply.
+      x-user-scopes: ['runs:write']
+      security:
+        - {User: []}
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/WorkerLease'}
+      responses:
+        '200':
+          description: Verified upload. Check the original size and digest.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Upload'}
+        '202':
+          description: Verification in progress. Poll the reservation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Upload'}
+        default: {$ref: '#/components/responses/Failure'}
+  /blobs/{blob_id}:
+    parameters:
+      - {$ref: '#/components/parameters/Blob'}
+    get:
+      operationId: readBlob
+      summary: Read an authorized immutable file or one byte range
+      tags: [Files]
+      description: Submitters read only their own retained result files. Workers read inputs only for their own
+        unfinished assignments.
+      x-user-scopes: ['runs:read']
+      security:
+        - {User: []}
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/WorkerLease'}
+        - {$ref: '#/components/parameters/ByteRange'}
+      responses:
+        '200':
+          description: Complete verified object.
+          headers:
+            Content-Length:
+              required: true
+              schema: {type: integer, minimum: 0, maximum: 167772160000}
+            Accept-Ranges:
+              required: true
+              schema: {type: string, const: bytes}
+            X-Blob-SHA256:
+              required: true
+              schema: {$ref: '#/components/schemas/Digest'}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '206':
+          description: Requested inclusive byte range.
+          headers:
+            Content-Length:
+              required: true
+              schema: {type: integer, minimum: 0, maximum: 167772160000}
+            Accept-Ranges:
+              required: true
+              schema: {type: string, const: bytes}
+            X-Blob-SHA256:
+              required: true
+              schema: {$ref: '#/components/schemas/Digest'}
+            Content-Range:
+              required: true
+              schema: {type: string, pattern: '^bytes [0-9]+-[0-9]+/[0-9]+$'}
+          content:
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        default: {$ref: '#/components/responses/Failure'}
+components:
+  securitySchemes:
+    User:
+      type: http
+      scheme: bearer
+      description: OIDC access token with the operation’s x-user-scopes. The issuer, audience and device client
+        are configured per deployment.
+    Worker:
+      type: http
+      scheme: bearer
+      description: Short-lived enumeray-worker bearer. Bound to a single worker and share.
+  parameters:
+    Share:
+      name: share
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/ShareRef'}
+    Version:
+      name: version_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/Id'}
+    Run:
+      name: run_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/Id'}
+    Upload:
+      name: upload_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/Id'}
+    Blob:
+      name: blob_id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/Id'}
+    Part:
+      name: part
+      in: path
+      required: true
+      schema: {type: integer, minimum: 1, maximum: 10000}
+    Key:
+      name: Idempotency-Key
+      required: true
+      schema: {$ref: '#/components/schemas/Id'}
+      description: A fresh key per logical mutation. Reuse for the exact retry.
+      in: header
+    Lease:
+      name: X-Lease-Id
+      required: true
+      schema: {$ref: '#/components/schemas/Id'}
+      description: Current generation of this worker binding.
+      in: header
+    WorkerLease:
+      name: X-Lease-Id
+      required: false
+      schema: {$ref: '#/components/schemas/Id'}
+      description: Required for worker credentials. A user must omit this header.
+      in: header
+    PartDigest:
+      name: X-Part-SHA256
+      required: true
+      schema: {$ref: '#/components/schemas/Digest'}
+      description: SHA-256 of this byte range.
+      in: header
+    ByteRange:
+      name: Range
+      required: false
+      schema: {type: string, pattern: '^bytes=[0-9]+-[0-9]*$'}
+      description: One inclusive byte range. Omit for a full read.
+      in: header
+    Cursor:
+      name: cursor
+      required: false
+      schema: {type: string, minLength: 1, maxLength: 2048}
+      description: Opaque continuation bound to caller, resource and filters. Omit for the first page.
+      in: query
+    Limit:
+      name: limit
+      required: false
+      schema: {type: integer, minimum: 1, maximum: 100, default: 100}
+      description: Maximum number of items on this page.
+      in: query
+    SelectedVersion:
+      name: version_id
+      required: false
+      schema: {$ref: '#/components/schemas/Id'}
+      description: Omit for the active version. A historical publication remains read only.
+      in: query
+    Stream:
+      name: stream
+      required: false
+      schema: {type: string, enum: [all, stdout, stderr], default: all}
+      description: Select streams without changing global offsets.
+      in: query
+    Wait:
+      name: wait
+      required: false
+      schema: {type: integer, minimum: 0, maximum: 25, default: 0}
+      description: Maximum long-poll duration in seconds.
+      in: query
+  responses:
+    Failure:
+      description: Error status and stable machine code follow the HTTP API error table. A 429 or 503 includes Retry-After
+        in seconds.
+      headers:
+        Retry-After:
+          schema: {type: integer, minimum: 1, maximum: 3600}
+        WWW-Authenticate:
+          description: Bearer challenge on 401.
+          schema: {type: string}
+        Allow:
+          description: Permitted methods on 405.
+          schema: {type: string}
+        Content-Range:
+          description: Unsatisfied byte range on 416.
+          schema: {type: string, pattern: '^bytes \*/[0-9]+$'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    Id: {type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'}
+    ShareRef: {type: string, pattern: '^sh_[0-9a-f]{32}$'}
+    Digest:
+      description: SHA-256 of the exact bytes, lower-case hexadecimal.
+      type: string
+      pattern: ^[0-9a-f]{64}$
+    Timestamp:
+      description: UTC RFC 3339 instant.
+      type: string
+      format: date-time
+      pattern: Z$
+    Path: {$ref: ./schemas/publication.schema.json#/$defs/path}
+    Email:
+      description: ASCII mailbox. The client trims outer spaces and tabs before validation. Fold ASCII case before
+        matching.
+      type: string
+      format: email
+      minLength: 3
+      maxLength: 254
+      pattern: ^[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+)*@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$
+    Error:
+      description: Path is an optional JSON Pointer into the submitted body.
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message, retryable, request_id]
+          properties:
+            code: {$ref: '#/components/schemas/ErrorCode'}
+            message: {type: string, minLength: 1, maxLength: 2048}
+            retryable: {type: boolean}
+            request_id: {$ref: '#/components/schemas/Id'}
+            path: {type: string, maxLength: 2048}
+      examples:
+        - error:
+            code: share_offline
+            message: The worker lease expired.
+            retryable: true
+            request_id: 550e8400-e29b-41d4-a716-446655440030
+    Account:
+      type: object
+      additionalProperties: false
+      required: [user_id, email, scopes]
+      properties:
+        user_id: {$ref: '#/components/schemas/Id'}
+        email: {$ref: '#/components/schemas/Email'}
+        scopes:
+          type: array
+          minItems: 1
+          maxItems: 4
+          items: {type: string, enum: ['shares:manage', 'shares:read', 'runs:write', 'runs:read']}
+          uniqueItems: true
+    ReservedShare:
+      description: Owner state. Both IDs are null on a new reservation.
+      type: object
+      additionalProperties: false
+      required: [share, active_version_id, worker_id]
+      properties:
+        share: {$ref: '#/components/schemas/ShareRef'}
+        active_version_id:
+          oneOf:
+            - {$ref: '#/components/schemas/Id'}
+            - {type: 'null'}
+        worker_id:
+          oneOf:
+            - {$ref: '#/components/schemas/Id'}
+            - {type: 'null'}
+    Description:
+      description: Read-only public projection for an authorized principal. Description defaults to an empty string.
+      type: object
+      additionalProperties: false
+      required: [share, name, version_id, online, description, inputs, outputs, can_cancel]
+      properties:
+        share: {$ref: '#/components/schemas/ShareRef'}
+        name: {$ref: ./schemas/publication.schema.json#/$defs/label}
+        version_id: {$ref: '#/components/schemas/Id'}
+        online: {type: boolean}
+        description: {type: string, maxLength: 4096}
+        inputs: {$ref: ./schemas/publication.schema.json#/$defs/inputs}
+        outputs: {$ref: ./schemas/publication.schema.json#/$defs/outputs}
+        can_cancel: {type: boolean}
+    Candidate:
+      description: Only the contract and the release fingerprint cross the wire. The owner retains source and smoke
+        fixtures.
+      type: object
+      additionalProperties: false
+      required: [digest, smoke_test, description, inputs, outputs, can_cancel]
+      properties:
+        digest: {$ref: '#/components/schemas/Digest'}
+        smoke_test: {type: boolean}
+        description: {type: string, maxLength: 4096}
+        inputs: {$ref: ./schemas/publication.schema.json#/$defs/inputs}
+        outputs: {$ref: ./schemas/publication.schema.json#/$defs/outputs}
+        can_cancel: {type: boolean}
+    Version:
+      description: The registration reserves a durable trial ID if a trial is required.
+      type: object
+      additionalProperties: false
+      required: [share, version_id, digest, trial_id]
+      properties:
+        share: {$ref: '#/components/schemas/ShareRef'}
+        version_id: {$ref: '#/components/schemas/Id'}
+        digest: {$ref: '#/components/schemas/Digest'}
+        trial_id:
+          oneOf:
+            - {$ref: '#/components/schemas/Id'}
+            - {type: 'null'}
+    Activation:
+      description: Compare expected_version_id with the active version. Use null for first activation. Trial is
+        null exactly when the candidate omits smoke_test.
+      type: object
+      additionalProperties: false
+      required: [expected_version_id, worker_id, lease_id, name, trial]
+      properties:
+        expected_version_id:
+          oneOf:
+            - {$ref: '#/components/schemas/Id'}
+            - {type: 'null'}
+        worker_id: {$ref: '#/components/schemas/Id'}
+        lease_id: {$ref: '#/components/schemas/Id'}
+        name: {$ref: ./schemas/publication.schema.json#/$defs/label}
+        trial:
+          oneOf:
+            - {$ref: '#/components/schemas/TrialPass'}
+            - {type: 'null'}
+    TrialPass:
+      description: The owner attests that the exact staged candidate passed the byte comparison.
+      type: object
+      additionalProperties: false
+      required: [trial_id, digest, outcome]
+      properties:
+        trial_id: {$ref: '#/components/schemas/Id'}
+        digest: {$ref: '#/components/schemas/Digest'}
+        outcome: {const: passed, type: string}
+    Recipient:
+      type: object
+      additionalProperties: false
+      required: [email]
+      properties:
+        email: {$ref: '#/components/schemas/Email'}
+    Invitation:
+      description: Private file contents. Never log the body or include it in CLI output.
+      type: object
+      additionalProperties: false
+      required: [schema_version, service, share, email, token, expires_at]
+      properties:
+        schema_version: {type: integer, const: 1}
+        service: {type: string, format: uri, pattern: '^https://[^/?#@]+$'}
+        share: {$ref: '#/components/schemas/ShareRef'}
+        email: {$ref: '#/components/schemas/Email'}
+        token: {type: string, minLength: 43, maxLength: 43, pattern: '^[A-Za-z0-9_-]{43}$'}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+    Redemption:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token: {type: string, minLength: 43, maxLength: 43, pattern: '^[A-Za-z0-9_-]{43}$'}
+    Access:
+      description: Expiration is non-null only for a pending invitation. A grant is bound to the verified user ID.
+      type: object
+      additionalProperties: false
+      required: [email, state, expires_at]
+      properties:
+        email: {$ref: '#/components/schemas/Email'}
+        state: {type: string, enum: [invited, granted, revoked]}
+        expires_at:
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+    AccessPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          minItems: 0
+          maxItems: 100
+          items: {$ref: '#/components/schemas/Access'}
+        next_cursor: {type: [string, 'null'], minLength: 1, maxLength: 2048}
+    WorkerBinding:
+      description: The first authenticated owner request binds this share to the durable host-local worker ID.
+      type: object
+      additionalProperties: false
+      required: [worker_id]
+      properties:
+        worker_id: {$ref: '#/components/schemas/Id'}
+    WorkerCredential:
+      description: Sensitive bearer credential scoped to this worker and share for 15 minutes.
+      type: object
+      additionalProperties: false
+      required: [worker_id, share, access_token, expires_at]
+      properties:
+        worker_id: {$ref: '#/components/schemas/Id'}
+        share: {$ref: '#/components/schemas/ShareRef'}
+        access_token: {type: string, minLength: 32, maxLength: 8192}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+    LeaseRequest:
+      description: Persist a fresh UUID before acquiring. Repeat the same ID to renew. Begin with ready false.
+      type: object
+      additionalProperties: false
+      required: [lease_id, ready]
+      properties:
+        lease_id: {$ref: '#/components/schemas/Id'}
+        ready: {type: boolean}
+    Lease:
+      type: object
+      additionalProperties: false
+      required: [lease_id, ready, expires_at]
+      properties:
+        lease_id: {$ref: '#/components/schemas/Id'}
+        ready: {type: boolean}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+    File:
+      type: object
+      additionalProperties: false
+      required: [kind, path, size, sha256, blob_id]
+      properties:
+        kind: {type: string, const: file}
+        path: {$ref: '#/components/schemas/Path'}
+        size: {type: integer, minimum: 0, maximum: 167772160000}
+        sha256: {$ref: '#/components/schemas/Digest'}
+        blob_id: {$ref: '#/components/schemas/Id'}
+    Directory:
+      type: object
+      additionalProperties: false
+      required: [kind, path]
+      properties:
+        kind: {type: string, const: directory}
+        path: {$ref: '#/components/schemas/Path'}
+    Entry:
+      description: A directory entry carries no object. Include every directory, including empty directories.
+      oneOf:
+        - {$ref: '#/components/schemas/Directory'}
+        - {$ref: '#/components/schemas/File'}
+    Entries:
+      description: Unique normalized paths, sorted by UTF-8 byte order. Include parent directories, omit the unnamed
+        root.
+      type: array
+      minItems: 0
+      maxItems: 10000
+      items: {$ref: '#/components/schemas/Entry'}
+    Parameters:
+      description: The selected version further closes the set of keys and constrains each value.
+      type: object
+      maxProperties: 256
+      propertyNames: {type: string, pattern: '^[A-Za-z_][A-Za-z0-9_]{0,63}$'}
+      additionalProperties: {type: [string, number, boolean]}
+    Submission:
+      description: The service validates the effective parameters and verified input inventory against the active
+        version.
+      type: object
+      additionalProperties: false
+      required: [share, version_id, parameters, entries]
+      properties:
+        share: {$ref: '#/components/schemas/ShareRef'}
+        version_id: {$ref: '#/components/schemas/Id'}
+        parameters: {$ref: '#/components/schemas/Parameters'}
+        entries: {$ref: '#/components/schemas/Entries'}
+      examples:
+        - share: sh_92d03b4f20fc4b2396c3b319d255f1b3
+          version_id: 550e8400-e29b-41d4-a716-446655440001
+          parameters:
+            max_kwh: 120
+          entries:
+            - kind: file
+              path: readings.csv
+              size: 39
+              sha256: 21d8c2440182161b8094b3584ce7e49ce486858d84d38f088f246bf168e8137e
+              blob_id: 550e8400-e29b-41d4-a716-446655440002
+    Receipt:
+      description: Immutable acceptance response. Replay always returns this initial representation.
+      type: object
+      additionalProperties: false
+      required: [run_id, share, version_id, state, accepted_at]
+      properties:
+        run_id: {$ref: '#/components/schemas/Id'}
+        share: {$ref: '#/components/schemas/ShareRef'}
+        version_id: {$ref: '#/components/schemas/Id'}
+        state: {type: string, const: queued}
+        accepted_at: {$ref: '#/components/schemas/Timestamp'}
+      examples:
+        - run_id: 550e8400-e29b-41d4-a716-446655440003
+          share: sh_92d03b4f20fc4b2396c3b319d255f1b3
+          version_id: 550e8400-e29b-41d4-a716-446655440001
+          state: queued
+          accepted_at: '2026-12-11T09:00:05Z'
+    Result:
+      description: A final, immutable result manifest. Failed and cancelled runs have complete false, even when
+        empty.
+      type: object
+      additionalProperties: false
+      required: [complete, entries]
+      properties:
+        complete: {type: boolean}
+        entries: {$ref: '#/components/schemas/Entries'}
+    Run:
+      description: Execution state, cancellation, log closure and finalization are independent observations.
+      type: object
+      additionalProperties: false
+      required: [run_id, share, version_id, state, cancellation, accepted_at, started_at, finished_at, logs_closed,
+        result]
+      properties:
+        run_id: {$ref: '#/components/schemas/Id'}
+        share: {$ref: '#/components/schemas/ShareRef'}
+        version_id: {$ref: '#/components/schemas/Id'}
+        state: {type: string, enum: [queued, running, unknown, succeeded, failed, cancelled]}
+        cancellation: {type: string, enum: [none, requested, unsupported, confirmed, superseded]}
+        accepted_at: {$ref: '#/components/schemas/Timestamp'}
+        started_at:
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+        finished_at:
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+        logs_closed: {type: boolean}
+        result:
+          oneOf:
+            - {$ref: '#/components/schemas/Result'}
+            - {type: 'null'}
+      examples:
+        - run_id: 550e8400-e29b-41d4-a716-446655440003
+          share: sh_92d03b4f20fc4b2396c3b319d255f1b3
+          version_id: 550e8400-e29b-41d4-a716-446655440001
+          state: succeeded
+          accepted_at: '2026-12-11T09:00:05Z'
+          cancellation: none
+          started_at: '2026-12-11T09:00:07Z'
+          finished_at: '2026-12-11T09:00:08Z'
+          logs_closed: true
+          result:
+            complete: true
+            entries:
+              - kind: file
+                path: exceptions.csv
+                size: 22
+                sha256: 58ec5d3472615203c5b7a685782b1471d642bc8001223a61bd4526e5cf8a111f
+                blob_id: 550e8400-e29b-41d4-a716-446655440004
+    Assignment:
+      description: The worker verifies the version digest and reuses the assignment workspace. Revision orders execution
+        reports. Next offset orders log records.
+      type: object
+      additionalProperties: false
+      required: [assignment_id, run, submission, digest, revision, next_offset]
+      properties:
+        assignment_id: {$ref: '#/components/schemas/Id'}
+        run: {$ref: '#/components/schemas/Run'}
+        submission: {$ref: '#/components/schemas/Submission'}
+        digest: {$ref: '#/components/schemas/Digest'}
+        revision: {type: integer, minimum: 0, maximum: 9007199254740991}
+        next_offset: {type: integer, minimum: 0, maximum: 9007199254740991}
+    AssignmentPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          minItems: 0
+          maxItems: 100
+          items: {$ref: '#/components/schemas/Assignment'}
+        next_cursor: {type: [string, 'null'], minLength: 1, maxLength: 2048}
+    ExecutionReport:
+      description: Use the next consecutive execution revision. Only a terminal report carries a finish time.
+      type: object
+      additionalProperties: false
+      required: [revision, state, started_at, finished_at]
+      properties:
+        revision: {type: integer, minimum: 1, maximum: 9007199254740991}
+        state: {type: string, enum: [queued, running, unknown, succeeded, failed, cancelled]}
+        started_at:
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+        finished_at:
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+    LogRecord:
+      description: One to 65,536 bytes encoded as padded RFC 4648 base64. Offset counts records across both streams.
+      type: object
+      additionalProperties: false
+      required: [offset, stream, data]
+      properties:
+        offset: {type: integer, minimum: 0, maximum: 9007199254740991}
+        stream: {type: string, enum: [stdout, stderr]}
+        data: {type: string, contentEncoding: base64, minLength: 4, maxLength: 87384, pattern: '^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$'}
+    LogBatch:
+      description: A contiguous batch. Include truncated_at only with the verified limit marker. An empty batch
+        may close streams after termination.
+      type: object
+      additionalProperties: false
+      required: [items, close]
+      properties:
+        items:
+          type: array
+          minItems: 0
+          maxItems: 100
+          items: {$ref: '#/components/schemas/LogRecord'}
+        close: {type: boolean}
+        truncated_at: {type: integer, minimum: 0, maximum: 9007199254740991}
+    LogAck:
+      type: object
+      additionalProperties: false
+      required: [next_offset, closed, truncated_at]
+      properties:
+        next_offset: {type: integer, minimum: 0, maximum: 9007199254740991}
+        closed: {type: boolean}
+        truncated_at: {type: [integer, 'null'], minimum: 0, maximum: 9007199254740991}
+    LogPage:
+      description: The cursor always points beyond scanned records. Closed means no matching records remain and
+        both streams are sealed.
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor, snapshot_end, closed, truncated_at]
+      properties:
+        items:
+          type: array
+          minItems: 0
+          maxItems: 100
+          items: {$ref: '#/components/schemas/LogRecord'}
+        next_cursor: {type: string, minLength: 1, maxLength: 2048}
+        snapshot_end: {type: boolean}
+        closed: {type: boolean}
+        truncated_at: {type: [integer, 'null'], minimum: 0, maximum: 9007199254740991}
+    InputTarget:
+      type: object
+      additionalProperties: false
+      required: [kind, share, version_id]
+      properties:
+        kind: {type: string, const: input}
+        share: {$ref: '#/components/schemas/ShareRef'}
+        version_id: {$ref: '#/components/schemas/Id'}
+    OutputTarget:
+      type: object
+      additionalProperties: false
+      required: [kind, run_id, assignment_id]
+      properties:
+        kind: {type: string, const: output}
+        run_id: {$ref: '#/components/schemas/Id'}
+        assignment_id: {$ref: '#/components/schemas/Id'}
+    UploadRequest:
+      description: One verified object for a single authorized purpose. restore_blob_id reopens an expired, unattached
+        reservation.
+      type: object
+      additionalProperties: false
+      required: [target, size, sha256]
+      properties:
+        target:
+          oneOf:
+            - {$ref: '#/components/schemas/InputTarget'}
+            - {$ref: '#/components/schemas/OutputTarget'}
+        size: {type: integer, minimum: 0, maximum: 167772160000}
+        sha256: {$ref: '#/components/schemas/Digest'}
+        restore_blob_id: {$ref: '#/components/schemas/Id'}
+    Part:
+      type: object
+      additionalProperties: false
+      required: [part, size, sha256]
+      properties:
+        part: {type: integer, minimum: 1, maximum: 10000}
+        size: {type: integer, minimum: 1, maximum: 16777216}
+        sha256: {$ref: '#/components/schemas/Digest'}
+    Upload:
+      description: Sorted durable part receipts. The part size is in bytes. Verification must finish before attachment.
+      type: object
+      additionalProperties: false
+      required: [upload_id, blob_id, size, sha256, part_size, parts, state, expires_at]
+      properties:
+        upload_id: {$ref: '#/components/schemas/Id'}
+        blob_id: {$ref: '#/components/schemas/Id'}
+        size: {type: integer, minimum: 0, maximum: 167772160000}
+        sha256: {$ref: '#/components/schemas/Digest'}
+        part_size: {type: integer, const: 16777216}
+        parts:
+          type: array
+          minItems: 0
+          maxItems: 10000
+          items: {$ref: '#/components/schemas/Part'}
+        state: {type: string, enum: [open, verifying, verified]}
+        expires_at: {$ref: '#/components/schemas/Timestamp'}
+    ErrorCode:
+      type: string
+      enum:
+        - invalid_request
+        - invalid_cursor
+        - unauthenticated
+        - forbidden
+        - not_found
+        - method_not_allowed
+        - key_conflict
+        - in_progress
+        - share_conflict
+        - digest_conflict
+        - share_offline
+        - version_changed
+        - trial_required
+        - worker_bound
+        - stale_lease
+        - already_granted
+        - cancellation_unsupported
+        - invalid_transition
+        - revision_conflict
+        - log_conflict
+        - result_final
+        - part_conflict
+        - parts_missing
+        - blob_conflict
+        - cursor_expired
+        - key_expired
+        - upload_expired
+        - blob_expired
+        - run_expired
+        - limit_exceeded
+        - unsupported_media_type
+        - range_invalid
+        - validation_failed
+        - digest_mismatch
+        - rate_limited
+        - internal_error
+        - unavailable

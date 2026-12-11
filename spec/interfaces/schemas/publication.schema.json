@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Enumeray 2 publication.json, revision 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "name", "source", "entrypoint", "inputs", "outputs"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "name": { "$ref": "#/$defs/label" },
+    "description": { "type": "string", "maxLength": 4096 },
+    "source": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/path" }
+    },
+    "entrypoint": { "$ref": "#/$defs/path" },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["python"],
+      "properties": {
+        "python": { "type": "string", "pattern": "^3\\.[1-9][0-9]?$" }
+      }
+    },
+    "inputs": { "$ref": "#/$defs/inputs" },
+    "outputs": { "$ref": "#/$defs/outputs" },
+    "hooks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "$ref": "#/$defs/path" },
+        "cancel": { "$ref": "#/$defs/path" },
+        "fetch": { "$ref": "#/$defs/path" }
+      }
+    },
+    "smoke_test": { "$ref": "#/$defs/path" }
+  },
+  "$defs": {
+    "path": {
+      "description": "Portable relative path. Apply the UTF-8 byte, reserved-name, NFC and traversal checks in inputs-outputs.md as well.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^/\\\\:*?\"<>|\\u0000-\\u001f\\u007f-\\u009f]+(?:/[^/\\\\:*?\"<>|\\u0000-\\u001f\\u007f-\\u009f]+){0,31}$",
+      "not": { "pattern": "[. ](/|$)" }
+    },
+    "slotName": {
+      "$ref": "#/$defs/path",
+      "type": "string",
+      "maxLength": 255,
+      "not": { "pattern": "/" }
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "pattern": "\\S"
+    },
+    "inputs": {
+      "type": "object",
+      "required": ["parameters", "files"],
+      "additionalProperties": false,
+      "properties": {
+        "parameters": { "$ref": "parameters.schema.json" },
+        "files": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/slotName",
+            "not": { "const": "parameters.json" }
+          },
+          "additionalProperties": { "$ref": "#/$defs/inputSlot" }
+        }
+      }
+    },
+    "outputs": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/slotName" },
+      "additionalProperties": { "$ref": "#/$defs/outputSlot" }
+    },
+    "slotKind": { "enum": ["file", "directory"], "default": "file" },
+    "slotRequired": { "type": "boolean", "default": true },
+    "inputSlot": {
+      "type": "object",
+      "properties": {
+        "label": { "$ref": "#/$defs/label" },
+        "kind": { "$ref": "#/$defs/slotKind" },
+        "required": { "$ref": "#/$defs/slotRequired" },
+        "accept": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^\\.[A-Za-z0-9][A-Za-z0-9._+-]*$" }
+        }
+      },
+      "dependentSchemas": {
+        "accept": { "properties": { "kind": { "const": "file" } } }
+      },
+      "additionalProperties": false
+    },
+    "outputSlot": {
+      "type": "object",
+      "properties": {
+        "label": { "$ref": "#/$defs/label" },
+        "kind": { "$ref": "#/$defs/slotKind" },
+        "required": { "$ref": "#/$defs/slotRequired" },
+        "media_type": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$"
+        }
+      },
+      "dependentSchemas": {
+        "media_type": { "properties": { "kind": { "const": "file" } } }
+      },
+      "additionalProperties": false
+    }
+  }
+}

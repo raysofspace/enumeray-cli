@@ -306,7 +306,7 @@ fn guidance(kind: &ValidationErrorKind) -> (InputRule, &'static str) {
             Rule::UnevaluatedItems,
             "Remove array items not allowed by the publication schema.",
         ),
-        Error::Contains => (
+        Error::Contains | Error::MinContains { .. } | Error::MaxContains { .. } => (
             Rule::Contains,
             "Include array items meeting the contains rule in the publication schema.",
         ),
@@ -338,8 +338,7 @@ fn guidance(kind: &ValidationErrorKind) -> (InputRule, &'static str) {
         Error::FalseSchema
         | Error::Custom { .. }
         | Error::Referencing(_)
-        | Error::BacktrackLimitExceeded { .. }
-        | Error::RegexEngineFailure { .. } => (
+        | Error::BacktrackLimitExceeded { .. } => (
             Rule::Schema,
             "Check this input against the publication schema.",
         ),

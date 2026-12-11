@@ -1,0 +1,6 @@
+#!/usr/bin/python3
+import sys
+from pathlib import Path
+from slurm import cancel
+
+sys.exit(0 if cancel(Path(sys.argv[1])) else 1)

@@ -1,0 +1,210 @@
+# HTTP API and worker protocol
+
+The [OpenAPI 3.1 contract](openapi.yaml) defines every request, response, parameter, operation ID and security scheme. This document defines their behavioral constraints. All paths below are relative to the configured HTTPS origin plus `/api/v2`. A typical request is `GET https://enumeray.example.org/api/v2/me`. API revision 2 and publication format revision 1 are independent.
+
+## Wire conventions
+
+* Use `Authorization: Bearer …` over authenticated TLS. Reject credentials in URLs, cookies and multiple authorization headers. Never forward a bearer to another origin. Return `Cache-Control: no-store` on all responses. Redact authorization, invitation bodies, credentials, log bytes, parameters and file contents from transport diagnostics.
+* Bodies are UTF-8 `application/json` except byte parts and file reads, which use `application/octet-stream`. Reject duplicate keys, undeclared properties and query parameters, malformed or unsafe numbers, unsupported media and unexpected bodies. Limit each incoming JSON body to 32 MiB and the canonical effective parameter object to 1 MiB. Empty-body operations take zero bytes. A `204` has no response body.
+* Use the exact field names and lower-case IDs in the contract. Timestamps are UTC RFC 3339 strings ending in `Z`. Never infer execution order from UUIDs or client clocks. SHA-256 values are 64 lower-case hex digits. See [paths and inventories](inputs-outputs.md#paths) for rules beyond the schema.
+* Preserve status, structured error code, request ID and optional input pointer. Human messages can change. Return no storage URLs, host paths or secret material in errors. Apply the [retry rules](#replay-and-concurrent-mutations) to connection loss before interpreting it as failure.
+
+## Principals and scopes
+
+[Sign-in](configuration.md#session-protocol) uses the configured OIDC issuer. Device authorization, refresh and issuer revocation happen there. The service validates signature, issuer, service audience, time bounds, subject and active account on every user call. `GET /me` returns the account UUID, verified email and effective application scopes. All other user operations require the scopes named in `x-user-scopes` and the resource checks below. Each alternative in OpenAPI `security` is a separate authentication mechanism.
+
+| Principal | Scope | Authorized operations and resource boundary |
+| --- | --- | --- |
+| Owner | `shares:manage` | Reserve or recover the owner's share, register and activate its versions, manage recipients and issue its worker token. |
+| Owner or recipient | `shares:read` | Redeem a valid invitation as its intended recipient. Describe a published version only as owner or current grantee. |
+| Submitter | `runs:write` | Stage own inputs and submit to accessible shares. Request cancellation of one's own accepted runs. |
+| Submitter | `runs:read` | Inspect own runs and logs and read their retained output bytes. |
+| Bound worker | `Worker` scheme | Lease, claim and reconcile work for exactly one share. Read assigned inputs and upload logs and outputs under that assignment. |
+
+The worker uses a short-lived `enumeray-worker` audience credential, never the owner's bearer. A worker ID alone grants nothing. Worker tokens cannot access user or management operations. User tokens cannot call `/worker/*`. Shared file endpoints authorize the relevant user scope **or** a worker token and the active `X-Lease-Id`. Recheck resource ownership on each part, continuation and download. A share owner has no general HTTP access to recipients' run records. The author's machine necessarily sees the work it executes.
+
+## Publish and grant access
+
+| Method and path | Request and successful response | Required effect |
+| --- | --- | --- |
+| `PUT /shares/{share}` | Empty → `200 ReservedShare` | Reserve the locally generated random reference or return the owner's existing binding. Persist the reference before the first call. A collision with another owner returns `409 share_conflict`. |
+| `POST /shares/{share}/versions` | `Candidate` → `201 Version` | Validate the public contract and register the staged digest. Return the version and, when needed, a trial ID. |
+| `POST /shares/{share}/versions/{version_id}/activate` | `Activation` → `200 Description` | Atomically compare the active pointer, prove readiness and set the version and display name. |
+| `GET /shares/{share}` | Optional `version_id` → `200 Description` | Return the active or explicitly selected previously published contract. Hide unactivated candidates. Only the active version with a ready lease reports `online: true`. |
+| `POST /shares/{share}/invitations` | `Recipient` → `201 Invitation` | Issue a fresh private file for one address. |
+| `POST /shares/{share}/redeem` | `Redemption` → `200 Access` | Consume the token and grant access to the matching verified account. |
+| `GET /shares/{share}/access` | `cursor`, `limit` → `200 AccessPage` | List unexpired invitations and live grants by original normalized address. |
+| `POST /shares/{share}/revoke` | `Recipient` → `200 Access` | Revoke the grant and outstanding invitations by that address, including an already absent record. |
+
+### Candidate activation
+
+Send only `digest`, `smoke_test` (boolean), public `description`, `inputs`, `outputs` and `can_cancel`. Validate the [publication projection](publication.md), including semantic checks on defaults and slots. A digest already registered in this share must have the same contract or registration fails with `409 digest_conflict`. Reuse its version ID. Replaying a registration key returns the original trial ID. A deliberate new registration after a confirmed trial failure can allocate another trial ID. Only the current registration for that candidate can attest its trial. Never resolve an uncertain trial by allocating another ID.
+
+The owner compares [the staged smoke trial](publication.md#smoke-trial) locally. Supply `trial: null` when undeclared. Otherwise require `trial_id`, the same `digest` and `outcome: "passed"`. This is a trusted owner's attestation. No program, test data, scheduler command or trial result bytes enter this API. Check the owner, candidate, trial, `worker_id`, current ready `lease_id` and `expected_version_id` in one transaction. Use `null` as the expected ID for the first activation. Return `409 version_changed` for a stale pointer, `409 stale_lease` for a stale worker generation or `409 trial_required` for missing or superseded proof. Preserve the previous publication. A display-name override can activate the same version. Issue any requested invitation separately after success.
+
+### Invitations
+
+Before transmission the client strips outer ASCII spaces and tabs, validates one ASCII mailbox of at most 254 bytes, then lowercases both parts. The service validates and lowercases the mailbox independently. Compare the verified address by the same rule. Preserve plus tags and periods. A grant belongs to the account UUID. A later address change leaves the grant and original revocation key intact. Reject reassignment of an already granted address until the owner revokes it.
+
+Generate 32 cryptographically random bytes encoded as unpadded base64url. The private file contains exactly `schema_version` (1), normalized `service` origin, `share`, `email`, `token` and `expires_at`. It expires after seven days. A new invitation rotates its predecessor. Keep a token verifier and, for up to 24 hours, a separately encrypted replay envelope accessible only to the same authenticated issuer and operation key. Discard the envelope immediately on redemption, rotation, expiry or revocation. A fresh key can replace a lost pending file. The recipient checks service and share locally and submits only `{"token":"…"}` to the configured origin. Never place the secret in a CLI argument or URL.
+
+Redemption is atomic and single-use. After a lost reply the same account presenting the same consumed token while its grant is active can recover that grant. Another principal, a revoked grant or a rotated token cannot redeem it. Serialize revocation with activation of access and with fresh submissions. Revocation prevents new admission and new access to the interface. An authenticated submitter retains own accepted-run rights through retention.
+
+## Submit, inspect, cancel and follow
+
+| Method and path | Request and successful response | Semantics |
+| --- | --- | --- |
+| `POST /runs` | `Submission` → `201 Receipt` | Require a durable `Idempotency-Key`. A successful replay returns the original acceptance receipt. |
+| `GET /runs/{run_id}` | Empty → `200 Run` | Current outcome, cancellation, times, log closure and nullable final manifest. Poll this resource for collection. |
+| `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
+| `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
+
+Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease and verified object availability. Pin the version, worker, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed. The CLI lists workspace-local runs from saved records. This protocol has no cross-workspace run catalogue.
+
+A pre-assignment cancellation atomically excludes claim, sets `state: "cancelled"` and `cancellation: "confirmed"`, closes logs and finalizes `{"complete":false,"entries":[]}`. After assignment, record `requested` durably when cancellation is supported. Preserve `requested` through worker outages. Reports of cancellation set `confirmed`. A competing success or failure sets `superseded`. An assigned job without cancellation support reports `unsupported` and rejects cancellation with `409 cancellation_unsupported`. A repeated request for a terminal run returns its actual state. `none` means no recorded request or disposition.
+
+A missing start time remains `null`. A confirmed terminal state has `finished_at`. Once final, the execution outcome cannot change. A `null` result means the final inventory is pending, including after termination. A non-null empty result is final. A failed or cancelled run can retain verified partial files. A successful process can also have an incomplete result. A transport outage cannot establish that the job stopped.
+
+## Outbound worker
+
+All calls originate at the host. A signed-in owner obtains a worker credential. The worker presents that credential and its live `X-Lease-Id` for each assignment and transfer call. The lease acquisition body supplies its own ID. The service fences stale generations at commit, including long polls completing after lease expiry.
+
+| Method and path | Request and successful response | Semantics |
+| --- | --- | --- |
+| `POST /shares/{share}/workers` | `WorkerBinding` → `201 WorkerCredential` | Owner only. First call binds the worker UUID permanently to this share. Issue a 15-minute bearer. |
+| `PUT /worker/lease` | `LeaseRequest` → `200 Lease` | Establish a fresh generation, renew it or change readiness. |
+| `DELETE /worker/lease` | Empty → `204` | Close admission for this generation. Safe to repeat without affecting a successor. |
+| `GET /worker/assignments` | `cursor`, `limit` → `200 AssignmentPage` | Recover a stable snapshot of unfinished assignments, including terminal runs with open logs or a pending result. |
+| `POST /worker/claim` | Empty, optional `wait` → `200 Assignment` or `204` | Claim one pinned run or report no work. Use a fresh key for each new poll. |
+| `GET /worker/assignments/{run_id}` | Empty → `200 Assignment` | Check assignment identity, next revision and log position, current result and cancellation. |
+| `PUT /worker/assignments/{run_id}/execution` | `ExecutionReport` → `200 Assignment` | Record one ordered observation under the immutable assignment. |
+| `PUT /worker/assignments/{run_id}/logs` | `LogBatch` → `200 LogAck` | Append an ordered batch or seal both streams after termination. |
+| `PUT /worker/assignments/{run_id}/result` | `Result` → `200 Result` | Finalize a terminal run's complete or incomplete verified inventory. |
+
+### Lease and recovery sequence
+
+1. Hold the exclusive host lock. Load the saved worker binding. Issue or renew its credential as the authenticated owner. Losing this response permits another issuance for the same worker. Token renewal changes neither the assignment nor the lease. A different worker ID fails `409 worker_bound`. Loss of the owner's authority fences the worker.
+2. Persist a fresh random UUID as `lease_id`. Acquire with `ready: false`. At most one unexpired generation exists per worker. Renew the same generation every 20 seconds. A successful renewal sets expiry 60 seconds after server commit. Serialize renewals and readiness changes. A different live generation conflicts. A closed or expired ID can never be reused.
+3. Before becoming ready, page through all assigned work and reconcile it with the local journal and [execution evidence](execution.md). Include scheduler jobs and work pinned to older versions. Read or repair existing assignments while recovering. Hold new claims and admission. Recover release digests and quarantine uncertain launches. Reacquire from the beginning if the lease is lost.
+4. Set `ready: true` under the same lease only when reconciliation is complete. A ready lease allows admission for the currently active version and claims of accepted work pinned to this worker. Renew independently of long polls, execution and byte transfers. Releasing or losing the lease closes admission and fences future service writes. It never implicitly cancels jobs or reassigns them.
+5. On shutdown cease claiming, close the lease and preserve evidence. If release cannot reach the service, expiry supplies the bound. A restarted process uses a new generation after the prior one closes. A stale call returns `409 stale_lease`. Never rely on a client's clock or an old success response as launch permission.
+
+### Assignment and observation
+
+Claim serializes with pre-assignment cancellation. Select one eligible run in ascending `accepted_at, run_id` order and create one immutable `assignment_id`. Return that identity, the current `run`, immutable effective `submission`, release `digest`, execution `revision` and `next_offset`. Reinspect the assignment before acting on a recovered or repeated claim. The worker must check its binding, pinned digest and inputs, persist launch intent and reconcile any previous intent before deciding to launch. A lost claim or launcher reply grants no authority to launch twice.
+
+Start at revision zero. An execution report uses the next consecutive revision. Accept an identical repeat as a read of current state. Reject a gap, changed history, conflicting terminal report or backward transition without trusted recovery evidence. State `queued` can also describe an assigned scheduler job awaiting start. `unknown` can resolve to confirmed queued, running or terminal evidence. Leave `started_at` null when a start cannot be established. For state-only external completion, use the first authoritative terminal observation as `finished_at` when no trustworthy end time is available. Service-generated uncertainty after a lease loss does not consume a worker revision. Fresh evidence resolving that uncertainty must advance the revision, even if the state matches the last worker report.
+
+After the program and optional fetch complete, upload eligible outputs for this assignment. The service verifies the terminal observation, paths, ownership, file lengths, checksums and [completeness rules](inputs-outputs.md#inventory-and-finalization) before committing a result. Identical retries return the stored result. A conflicting replacement fails `409 result_final`. Publishing a result and closing logs may finish in either order. The worker can recover until both are committed.
+
+## Logs and pagination
+
+* `limit` is 1–100, default 100. Access and assignment listings snapshot their authorized rows on the first request. Return `next_cursor: null` at the end. Bind every opaque cursor to caller, resource, filters and worker generation where applicable. A list snapshot expires in 15 minutes. On `410 cursor_expired` restart the list and deduplicate by identity. Recheck authorization on each page. For assignment pages stop before the next item would exceed 16 MiB of serialized response data. Always return at least one item when available, even if it alone exceeds that soft target. An invalid or foreign cursor yields `400 invalid_cursor`.
+* Log `offset` starts at zero and increases by one per record across stdout and stderr. Encode 1–65,536 bytes per record as standard padded RFC 4648 base64. Up to 100 consecutive records fit a batch. Accept exact duplicate prefixes, reject gaps or changed data and append only the unseen suffix atomically. `next_offset` is the first uncommitted record. `close: true` seals both streams only after a terminal observation. It can accompany the last records or an empty batch. Repeat a lost close safely.
+* The combined log budget is 1 GiB of decoded payload. Reserve the final 30 bytes. If another byte would exceed the ordinary budget, split the data at the boundary, emit a final stderr record containing exactly `[enumeray: log limit reached]\n` with one LF, and set `truncated_at` in that batch to the marker's global offset. The service checks the limit and marker before committing the flag. Keep draining program pipes while discarding excess. Reject further appends beyond the marker. Closing remains explicit. Acknowledgements and pages report `truncated_at` as that offset or `null`. A program printing this text by itself sets no flag.
+* `GET /runs/{run_id}/logs` defaults to `stream=all` and `wait=0`. Capture a high-water offset at the first page. `next_cursor` identifies both the next scanned offset and this boundary, even for an empty page. A filter may skip offsets. Set `snapshot_end` after scanning to the boundary. Finite readers stop there. A following reader presents that cursor again to open the next bounded snapshot. `closed` means both streams are sealed and no later matching record remains. Log cursors live as long as their retained logs.
+* A poll with `wait=1` through `25` waits up to that many seconds for new matching logs, stream closure or a claimable run. Return an empty `200 LogPage` or `204` claim at timeout. Record each processed page's cursor only after consuming its records. On reconnect use the last consumed cursor and deduplicate offsets.
+
+## Transfer protocol
+
+| Method and path | Request and successful response | Semantics |
+| --- | --- | --- |
+| `POST /uploads` | `UploadRequest` → `201 Upload` | Reserve a blob and upload ID for an authorized target, size and digest. |
+| `GET /uploads/{upload_id}` | Empty → `200 Upload` | Read ordered verified part receipts, state and expiry for recovery. |
+| `PUT /uploads/{upload_id}/parts/{part}` | Octets and `X-Part-SHA256` → `200 Part` | Write one numbered part or verify the exact prior receipt. |
+| `POST /uploads/{upload_id}/complete` | Empty → `202 Upload` or `200 Upload` | Seal a complete set. Poll `GET` while verifying. Only `verified` is attachable. |
+| `GET /blobs/{blob_id}` | Optional `Range` → `200` or `206` octets | Deliver immutable input bytes to the assigned worker or finalized result bytes to the submitter. |
+
+1. Select an `input` target with `share, version_id` under an authorized submitter or an `output` target with `run_id, assignment_id` under the assigned worker. Scope each reservation to that principal and target. Verify access again before attachment. A matching checksum does not grant access to another caller's object.
+2. Use fixed 16 MiB parts, numbered 1–10,000. The final part contains exactly the remaining bytes. Empty files have zero parts and still require completion. Enforce at most 167,772,160,000 bytes per file, 10,000 entries including directories and 1 TiB per direction per run. Parts can arrive out of order. Verify each length and SHA-256 before acknowledging. Repeating identical bytes is safe. Conflicts return `409 part_conflict`.
+3. On completion reject missing parts, freeze the set and verify the full object size and SHA-256. A mismatch fails `422 digest_mismatch`, invalidates the corrupt payload and permits a fresh transfer against the same immutable reservation. Polling a failed verification returns that error. Repeat completion safely after any lost reply. Open transfers expire after 24 hours of inactivity. Only committed part writes extend that window. Verified unattached blobs expire seven days after verification. An attached object follows its run's retention.
+4. For an ambiguous submission, replay `POST /runs` first. A committed request wins even after the initial upload expiry. On `410 blob_expired` with no acceptance, reserve a new upload using a fresh transfer key and `restore_blob_id` for the retained reservation. Require the exact owner, target, size and digest. Reject an attached or mismatched reservation. Restore the original blob ID, verify the frozen bytes again and retry the unchanged run request. An expired upload ID alone does not establish run failure.
+5. For a full download require `200`. For `Range: bytes=START-END` or `bytes=START-` require `206`, inclusive `Content-Range` with full size, `Content-Length` and the expected full-file `X-Blob-SHA256`. Clip an oversized end to the final byte. Reject multiple ranges, invalid bounds and starts past the file with `416`. A zero-byte file uses a full read. Verify the reassembled file before installing. The [transfer specification](../behaviour/transfers.md) governs local snapshots, conflicts and resumable writes.
+
+Keep run bytes, outcome and log cursors for 30 days after the last service commit among terminal confirmation, result finalization and log closure. Unresolved work stays pinned. Expiry returns `410 run_expired` to its authorized principal and retains a permanent acceptance tombstone. Collection or cancellation alone never initiates deletion.
+
+## Replay and concurrent mutations
+
+The OpenAPI `Key` parameter marks operations requiring an `Idempotency-Key` UUID. Generate a random UUID per logical call and persist it before sending. Key scope is service, authenticated account or worker, and operation ID. Fingerprint the method, concrete target, query, principal and original body using RFC 8785 canonical JSON and HMAC-SHA-256 with a service-held key. Keep the key version needed to compare retained tombstones across rotation. Include a claim's lease ID. Transfer recovery on a replacement lease still addresses the original worker and assignment. Never include a bearer in a fingerprint or store invitation tokens in plaintext. For JSON-free calls use an explicit empty-body marker distinct from `{}`.
+
+Serialize contenders for the same key. Equal fingerprints observe one committed mutation and its original successful status and body. A concurrent call can receive `409 in_progress` to retry. A changed target, body or control field under a committed key returns `409 key_conflict`. Validation and availability failures leave no successful mutation. A definitive key conflict never justifies silently retrying with a different key.
+
+| Operation | Replay lifetime and recovery |
+| --- | --- |
+| `submitRun` | Preserve the key for the account's lifetime and keep a non-reusable tombstone on account deletion. While retained, authenticate the submitter and return the original `201` before checking current grant, version, lease or unattached upload expiry. After retention return `410 run_expired`. Never create a replacement run from that key. |
+| `registerVersion` | Keep the small receipt for the share's lifetime. Recover a lost trial ID with the original key, even after 24 hours. An old receipt cannot revive a superseded trial. Reuse an active digest's persisted matching passing proof for restart or rename. |
+| `inviteRecipient` and `redeemInvitation` | A valid replay must still represent the live invitation or grant. A consumed token can identify its original grant for as long as that grant is live. A consumed or revoked invitation cannot be reissued through replay. After the invitation replay window, rotate an outstanding invitation deliberately. Recover a still-live grant as its bound subject. |
+| `activateVersion` and `revokeRecipient` | Replay for 24 hours after commit. After expiry inspect the active pointer and name or access list. Reconcile before any fresh operation. |
+| `reserveUpload` and `claimAssignment` | Replay for 24 hours subject to current authorization and fencing. Recover from the saved upload ID or assigned-work listing before issuing another key. A cached claim can never authorize a second launch. |
+
+Unless given a longer lifetime above, discard protected reply bodies after 24 hours and preserve non-reusable key tombstones. An expired reply returns `410 key_expired`. Intentional retries after ambiguous failures retain the exact key. PUT operations use their resource identity, revision or offset. Lease renewals extend the same generation. Cancellation, upload completion and lease release are intrinsically repeatable. Worker credential issuance can safely mint a replacement.
+
+## Error contract
+
+Responses outside the success codes in OpenAPI carry `Error`, including an opaque `request_id` UUID. Apply checks in this order.
+
+1. Enforce transport, routing and body size limits, authenticate and check operation scope. Reject a malformed route or framing before reading an unbounded body.
+2. Check request syntax, cursor binding and key shape. Hide foreign private resources. For a valid submission key belonging to this authenticated principal, resolve the committed replay or key conflict **before** fresh-admission checks. Other replays still require current authorization and a valid worker generation when applicable.
+3. For fresh mutations check resource ownership or grant, current lease and version preconditions, then domain validation and blob attachments. Recheck mutable conditions under the commit lock. A lost connection before receiving a definitive response is ambiguous.
+
+| HTTP | Codes and meaning |
+| --- | --- |
+| 400 | `invalid_request` for malformed fields or missing headers, `invalid_cursor` for a mismatched continuation |
+| 401 | `unauthenticated` for a missing, invalid or expired bearer. Include `WWW-Authenticate: Bearer` |
+| 403 | `forbidden` for missing scope, disabled authority or an invalid invitation, including wrong recipient, expiration or revocation |
+| 404 | `not_found` for absent or inaccessible private resources, including unknown runs, unpublished versions and foreign blobs |
+| 405 | `method_not_allowed` with `Allow` listing supported methods |
+| 409 | `key_conflict`, `in_progress`, `share_conflict`, `digest_conflict`, `share_offline`, `version_changed`, `trial_required`, `worker_bound`, `stale_lease`, `already_granted`, `cancellation_unsupported`, `invalid_transition`, `revision_conflict`, `log_conflict`, `result_final`, `part_conflict`, `parts_missing` or `blob_conflict` for a failed state precondition |
+| 410 | `cursor_expired`, `key_expired`, `upload_expired`, `blob_expired` or `run_expired`, each requiring the specific recovery above |
+| 413 | `limit_exceeded` for a byte, entry or configured quota bound |
+| 415 | `unsupported_media_type` for incorrect content type or encoding |
+| 416 | `range_invalid` with `Content-Range: bytes */SIZE` |
+| 422 | `validation_failed` for invalid public declarations, parameters or paths, `digest_mismatch` for a failed integrity check |
+| 429 | `rate_limited` with integer `Retry-After` seconds |
+| 500, 503 | `internal_error` or `unavailable`. A `503` includes integer `Retry-After` seconds |
+
+`retryable` means the identical logical request can be retried after a transient fault, including `in_progress`, `share_offline`, quota throttling or a transient service failure. Honor `Retry-After` before retrying with exponential backoff and jitter. Refresh expired credentials once. For `stale_lease`, key or digest conflicts and other permanent errors stop the failing operation and reconcile its specific state. Never regenerate a run key automatically.
+
+## Meter exchange
+
+The [recorded example](../verification/meter-run.json) keeps these identities and bytes together. The [meter inputs](../examples/meter-readings/recipient/inputs/readings.csv) have 39 bytes with LF line endings. Assume `/uploads` has verified them for this submitter and version. The IDs are inert examples. Send `POST /api/v2/runs` with `Content-Type: application/json`, a valid bearer and `Idempotency-Key: 550e8400-e29b-41d4-a716-446655440012`.
+
+```json
+{
+  "share": "sh_92d03b4f20fc4b2396c3b319d255f1b3",
+  "version_id": "550e8400-e29b-41d4-a716-446655440001",
+  "parameters": {"max_kwh": 120},
+  "entries": [{
+    "kind": "file",
+    "path": "readings.csv",
+    "size": 39,
+    "sha256": "21d8c2440182161b8094b3584ce7e49ce486858d84d38f088f246bf168e8137e",
+    "blob_id": "550e8400-e29b-41d4-a716-446655440002"
+  }]
+}
+```
+
+The service returns `201` with the same receipt on exact replay.
+
+```json
+{
+  "run_id": "550e8400-e29b-41d4-a716-446655440003",
+  "share": "sh_92d03b4f20fc4b2396c3b319d255f1b3",
+  "version_id": "550e8400-e29b-41d4-a716-446655440001",
+  "state": "queued",
+  "accepted_at": "2026-12-11T09:00:05Z"
+}
+```
+
+Retrieve `GET /api/v2/runs/550e8400-e29b-41d4-a716-446655440003`. The OpenAPI `Run` example gives the matching final observation. Its only output blob has 22 bytes and SHA-256 `58ec5d3472615203c5b7a685782b1471d642bc8001223a61bd4526e5cf8a111f`. Reading `GET /api/v2/blobs/550e8400-e29b-41d4-a716-446655440004` returns the exact [expected CSV](../examples/meter-readings/expected/exceptions.csv). A new request for an offline share instead receives a `409` error such as
+
+```json
+{
+  "error": {
+    "code": "share_offline",
+    "message": "The worker lease expired.",
+    "retryable": true,
+    "request_id": "550e8400-e29b-41d4-a716-446655440030"
+  }
+}
+```

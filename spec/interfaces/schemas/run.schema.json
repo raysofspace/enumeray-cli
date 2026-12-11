@@ -1,0 +1,233 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Enumeray 2 recipient run record, revision 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "service",
+    "user_id",
+    "local_id",
+    "alias",
+    "created_at",
+    "share",
+    "version_id",
+    "phase",
+    "idempotency_key",
+    "parameters",
+    "inputs",
+    "request",
+    "receipt",
+    "observation",
+    "collection"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "service": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[^/?#@]+$"
+    },
+    "user_id": {
+      "$ref": "../openapi.yaml#/components/schemas/Id"
+    },
+    "local_id": {
+      "type": "string",
+      "pattern": "^r[a-z0-9]{3,15}$"
+    },
+    "alias": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "created_at": {
+      "$ref": "../openapi.yaml#/components/schemas/Timestamp"
+    },
+    "share": {
+      "$ref": "../openapi.yaml#/components/schemas/ShareRef"
+    },
+    "version_id": {
+      "$ref": "../openapi.yaml#/components/schemas/Id"
+    },
+    "phase": {
+      "type": "string",
+      "enum": [
+        "frozen",
+        "prepared",
+        "accepted"
+      ]
+    },
+    "idempotency_key": {
+      "$ref": "../openapi.yaml#/components/schemas/Id"
+    },
+    "parameters": {
+      "$ref": "../openapi.yaml#/components/schemas/Parameters"
+    },
+    "inputs": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/snapshotFile"
+          },
+          {
+            "$ref": "../openapi.yaml#/components/schemas/Directory"
+          }
+        ]
+      }
+    },
+    "request": {
+      "oneOf": [
+        {
+          "$ref": "../openapi.yaml#/components/schemas/Submission"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "receipt": {
+      "oneOf": [
+        {
+          "$ref": "../openapi.yaml#/components/schemas/Receipt"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "observation": {
+      "oneOf": [
+        {
+          "$ref": "../openapi.yaml#/components/schemas/Run"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "collection": {
+      "type": "string",
+      "enum": [
+        "absent",
+        "partial",
+        "verified"
+      ]
+    }
+  },
+  "$defs": {
+    "snapshotFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "path",
+        "size",
+        "sha256"
+      ],
+      "properties": {
+        "kind": {
+          "const": "file"
+        },
+        "path": {
+          "$ref": "../openapi.yaml#/components/schemas/Path"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 167772160000
+        },
+        "sha256": {
+          "$ref": "../openapi.yaml#/components/schemas/Digest"
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "phase": {
+          "const": "frozen"
+        },
+        "request": {
+          "type": "null"
+        },
+        "receipt": {
+          "type": "null"
+        },
+        "observation": {
+          "type": "null"
+        },
+        "collection": {
+          "const": "absent"
+        }
+      }
+    },
+    {
+      "properties": {
+        "phase": {
+          "const": "prepared"
+        },
+        "request": {
+          "type": "object"
+        },
+        "receipt": {
+          "type": "null"
+        },
+        "observation": {
+          "type": "null"
+        },
+        "collection": {
+          "const": "absent"
+        }
+      }
+    },
+    {
+      "properties": {
+        "phase": {
+          "const": "accepted"
+        },
+        "request": {
+          "type": "object"
+        },
+        "receipt": {
+          "type": "object"
+        }
+      }
+    }
+  ],
+  "if": {
+    "properties": {
+      "collection": {
+        "enum": [
+          "partial",
+          "verified"
+        ]
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "observation": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "object"
+          },
+          "state": {
+            "enum": [
+              "succeeded",
+              "failed",
+              "cancelled"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

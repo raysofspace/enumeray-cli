@@ -31,13 +31,23 @@ pub(crate) fn preflight_inputs(bytes: &[u8]) -> Result<(), ModelValidationError>
 
 fn preflight(bytes: &[u8], reject_duplicate_keys: bool) -> Result<(), ModelValidationError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    // RawValue now rejects a nested raw-value marker before decoded keys reach
+    // the visitor. Classify that data error here, before visitor errors are
+    // wrapped by Serde. Malformed JSON still fails as an invalid document.
+    let raw = <&RawValue>::deserialize(&mut deserializer).map_err(|error| {
+        if error.is_data() {
+            ModelValidationError::InvalidDefinition
+        } else {
+            ModelValidationError::InvalidDocument
+        }
+    })?;
     let mut violation = None;
     JsonPreflight {
         parent_depth: 0,
         reject_duplicate_keys,
         violation: &mut violation,
     }
-    .deserialize(&mut deserializer)
+    .check(raw)
     .map_err(|_| violation.unwrap_or(ModelValidationError::InvalidDocument))?;
     deserializer
         .end()
@@ -61,14 +71,20 @@ impl<'de> DeserializeSeed<'de> for JsonPreflight<'_> {
     where
         D: Deserializer<'de>,
     {
-        let raw = <&RawValue>::deserialize(deserializer)?;
+        self.check(<&RawValue>::deserialize(deserializer)?)
+            .map_err(de::Error::custom)
+    }
+}
+
+impl JsonPreflight<'_> {
+    fn check(self, raw: &RawValue) -> serde_json::Result<()> {
         let token = raw.get().as_bytes().first();
         if !matches!(token, Some(b'{' | b'[')) {
             return Ok(());
         }
         let depth = container_depth(self.parent_depth).map_err(|error| {
             *self.violation = Some(error);
-            <D::Error as de::Error>::custom("invalid publication")
+            <serde_json::Error as de::Error>::custom("invalid publication")
         })?;
         let mut deserializer = serde_json::Deserializer::from_str(raw.get());
         let visitor = JsonContainer {
@@ -80,7 +96,6 @@ impl<'de> DeserializeSeed<'de> for JsonPreflight<'_> {
             Some(b'{') => deserializer.deserialize_map(visitor),
             _ => deserializer.deserialize_seq(visitor),
         }
-        .map_err(de::Error::custom)
     }
 }
 

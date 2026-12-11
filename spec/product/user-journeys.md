@@ -1,0 +1,60 @@
+# User journeys
+
+The working examples live in [examples](../examples/README.md). Commands in this document describe the target CLI. Each person uses a separate account and local directory. Replace uppercase arguments with the actual values. Sign in once per account with `enumeray auth login` against the same service.
+
+## Offer a private tool
+
+1. The author runs the [meter program](../examples/meter-readings/author/publication.json) locally and confirms the fixture. They install any dependencies and give the worker a dedicated, writable state location.
+2. In `meter-readings/author/`, run `enumeray share . --with lee@example.org`. Enumeray stages only declared files, tests the candidate, activates it and prints a reference and private invitation path. Keep the process running.
+3. Send Lee the reference and the invitation file through a private channel. The file is a secret. If creation fails after activation, use `enumeray access invite SHARE lee@example.org` in another terminal. Inspect the active version before retrying.
+4. An unrelated account trying the reference or file receives no interface or run access. The owner can inspect `enumeray access list SHARE` and revoke a pending or accepted invitation with `enumeray access revoke SHARE lee@example.org`.
+
+## Run with existing inputs
+
+Lee has `inputs/readings.csv` and `inputs/parameters.json` in the [recipient directory](../examples/meter-readings/recipient/inputs/parameters.json). With the invitation stored outside the input tree, Lee runs
+
+```sh
+enumeray submit SHARE --invite-file PATH --wait
+```
+
+The CLI redeems the invitation, describes the active version, validates and freezes the inputs, uploads, submits, waits and collects. Read the reported run directory. At `max_kwh = 120` the report has header `meter_id,kwh` and exactly one data row, `M-02,143`. Compare with the [expected file](../examples/meter-readings/expected/exceptions.csv). Lee can remove the invitation file after successful redemption. `enumeray submit --wait` creates a second run using the saved share.
+
+## Start with an empty workspace
+
+Lee can instead redeem the invitation first, inspect capabilities and scaffold the workspace.
+
+```sh
+enumeray access accept --invite-file PATH
+enumeray describe SHARE
+enumeray init SHARE experiment
+```
+
+Fill the reported inputs in `experiment/inputs/`. The meter example requires the CSV. The default threshold of 100 selects M-02 and M-03. `enumeray -C experiment submit --set max_kwh=120 --wait` overrides it for one run. Repeating `init` preserves Lee's edits.
+
+## Follow two long jobs
+
+```sh
+enumeray submit --name baseline
+enumeray submit --name comparison --set max_kwh=120
+enumeray status
+enumeray logs baseline --follow
+enumeray cancel comparison --wait
+enumeray collect comparison --wait
+enumeray collect baseline --output baseline-export --wait
+```
+
+Use a job with the corresponding parameter. Stop following with Ctrl+C to issue another command. Cancellation can race with completion. Inspect the actual outcome and result completeness. Each run keeps its own inputs and outputs. A bare `collect` now requires a target.
+
+## Recover a disruption
+
+* If acceptance is uncertain, use the local ID printed by `status` with `enumeray submit --resume RUN --wait`. Changes to editable files belong to future submissions. Never create a fresh submission just to observe an earlier one.
+* If only the download stopped, use `enumeray collect RUN --wait`. An existing file with different bytes must be moved aside by its owner before collection can finish.
+* If the author stops sharing, new submissions fail once admission closes. Restart `enumeray share .` with the same project and worker state. Reconcile assigned work before admitting more. A lost scheduler reply can leave an unknown run requiring operator evidence.
+
+## Upgrade without disturbing existing work
+
+The author changes source, starts the candidate from the same project and checks its trial. A failed trial preserves the active pointer. A successful activation selects the new version for subsequent requests. Previously accepted work uses its original release. If a submission loses the activation race before acceptance, inspect the new description and make a fresh submission explicitly.
+
+## Operate a site
+
+An operator provisions HTTPS, identity, durable metadata and private object storage. The site author obtains permission to run on a submission host, checks shared paths and scheduler accounting, and uses the [Slurm example](../examples/slurm/author/publication.json). The recipient uses the same workspace and commands. If accounting disappears, the operator correlates the persisted intent with actual scheduler records and restores visibility. Only confirmed evidence can close a run. Keep its state when evidence is inconclusive.

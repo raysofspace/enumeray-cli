@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "name": "Recover a file digest",
+  "source": [
+    "run.py"
+  ],
+  "entrypoint": "run.py",
+  "runtime": {
+    "python": "3.12"
+  },
+  "inputs": {
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "fail": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "files": {
+      "payload.txt": {
+        "required": true
+      }
+    }
+  },
+  "outputs": {
+    "digest.txt": {
+      "media_type": "text/plain",
+      "required": true
+    },
+    "finished.txt": {
+      "media_type": "text/plain",
+      "required": true
+    }
+  }
+}

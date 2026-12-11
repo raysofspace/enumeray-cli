@@ -1,0 +1,226 @@
+# Acceptance criteria
+
+These cases specify required product behaviour. Record pass, fail or blocked for **each** ID from the [catalogue](../FEATURES.md), with client and service commits, environment, case inputs, request and run IDs, redacted observations, actual file hashes and a link to the test or evidence. Never record invitation secrets or bearer tokens. A failed invariant fails the case even if a later retry succeeds.
+
+## Test environment
+
+Use disposable PostgreSQL and S3-compatible storage, an identity issuer with distinct verified owner, recipient and unrelated accounts, separate home directories and a controllable network proxy. No execution-host ingress. Exercise normal compiled binaries and HTTP routes. A service-only harness may synchronize at commit boundaries and capture counters. Use controlled clocks for expiry, bounded fault injection and deterministic barriers for races. Run each competing commit order. Count database rows, launch intents, actual starts and scheduler allocations independently.
+
+## Canonical meter journey
+
+1. Use fresh copies of the [meter project and recipient workspace](../examples/README.md#meter-readings-and-defaults). Deny recipient access before redemption. As owner run `enumeray share . --with colleague@example.org`. Require a private file, successful staged trial and visible reference. The unrelated account cannot redeem the file.
+2. As recipient run `enumeray submit SHARE --invite-file PATH --wait` with the supplied `max_kwh` of 120. Expect exit 0, one accepted run, one execution, a complete result, verified local collection and no undeclared outputs.
+3. Compare the entire CSV, including final LF, to [exceptions.csv](../examples/meter-readings/expected/exceptions.csv). The only data row is `M-02,143`. Validate [run.json](../interfaces/schemas/run.schema.json) and compare the semantic fields with the [reference record](meter-run.json), substituting runtime IDs and times. Recompute file sizes and hashes independently.
+4. Repeat with an empty parameter object and require both M-02 and M-03. Repeat with the original snapshot after an acceptance fault and verify the original input bytes and single run. Revoke the grant, confirm fresh denial and collect an existing run. Stop the worker and test offline admission separately as the owner.
+
+## Bounded Slurm journey
+
+Run the [wrapper](../examples/README.md#slurm-submission-host) through the same two-account commands on an approved disposable cluster with accounting, a shared directory and the sample's three-minute job limit. Record the original launch intent, allocation, cluster, UID and final evidence. Expect exactly `3` and LF. Repeat after accepting the job but dropping the submission reply and restarting the sharing process. Assert one scheduler submission, one matching allocation and a recovered handle.
+
+Hold a bounded job at a barrier. Deliver cancellation once before releasing the job and once after a separately confirmed completion. Verify the matched allocation in each case, one actual cancellation in the first case, no signal to another job and the true terminal outcome in both. Simulate ambiguous accounting separately and require unknown with zero new submissions. Clean up only the identified fixture jobs.
+
+## Feature cases
+
+### Identity and sharing
+
+#### ID-01
+
+**[Authenticate a user](../interfaces/configuration.md)**
+
+Sign in two subjects on one issuer. Refresh the first token during a transfer. Identity and retry key survive. Logout clears local access. A token with the wrong audience and an invitation pointing to another origin cause zero mutations.
+
+#### SH-01
+
+**[Reserve and resume a private share](../behaviour/sharing.md)**
+
+Start the same project twice, in sequence, then rename it. All observations give one reference. Another owner using identical source gets an independent reference. A concurrent start cannot displace the healthy worker.
+
+#### SH-02
+
+**[Stage an immutable version](../interfaces/publication.md)**
+
+Place an unrelated secret, a nested declared file and a fixture beside the entrypoint. Inspect the staged tree and captured public request. Only selected bytes appear on the host. The request contains only the public projection and digest. Change a declared byte and observe a new version.
+
+#### SH-03
+
+**[Check a candidate before activation](../interfaces/publication.md#smoke-trial)**
+
+Change one expected LF to CRLF, then separately add an extra output and exceed the trial deadline. All three block activation. The prior version and display name still serve. Interrupt after launch and prove the same trial identity, deadline and launch count on restart.
+
+#### SH-04
+
+**[Activate conditionally and pin work](../behaviour/sharing.md#activation-and-availability)**
+
+Pause one accepted run before claim and one after launch. Activate a changed release and race a stale activation. The stale attempt conflicts. Both accepted runs use the first digest. The next fresh run uses the new one.
+
+#### AC-01
+
+**[Invite a verified recipient](../behaviour/access.md)**
+
+Inspect both invitation entry points. File permissions are 0600. A wrong user, swapped share, altered token and expired copy create no grant. A lost successful redemption reply recovers the same account. Search argv, logs, CLI JSON and export for the actual token and find zero matches.
+
+#### AC-02
+
+**[List, rotate and revoke access](../behaviour/access.md#revocation-boundary)**
+
+Page through grants, rotate an unconsumed file and revoke a granted account. Old invitations fail. Race revoke against acceptance in both commit orders. Only a previously accepted run remains observable and retrievable by its submitter.
+
+#### AC-03
+
+**[Enforce object-level privacy](../interfaces/api.md#principals-and-scopes)**
+
+Try a private description, run log, result blob, upload part and worker claim as unrelated users and as a worker for a different share. All are denied without exposing names, sizes or owner details. A grant alone confers no access to another recipient’s output.
+
+### Recipient and workspace
+
+#### CL-01
+
+**[Inspect and initialize](../interfaces/cli.md#init)**
+
+Describe the offline meter version after access is granted. Initialize twice over a user-edited file. Preserve existing bytes and defaults, identify missing values, leave optional slots absent and create zero runs. A conflicting binding fails before any write.
+
+#### CL-02
+
+**[Select a workspace and resolve aliases](../interfaces/workspace.md#identity)**
+
+Use -C, freeze two runs within one millisecond and race two equal aliases with different case. Exactly one claimant wins the alias. List in directory order, remove the disposable index and rebuild it. Omitted single-run targets with zero or several runs return 2.
+
+#### CL-03
+
+**[Apply effective parameters](../interfaces/inputs-outputs.md#effective-values)**
+
+Omit the threshold, then override it twice, ending at 120. Verify canonical values 100 and 120 respectively. Unknown keys, duplicate JSON names, a negative threshold and a quoted number fail locally before upload. Direct invalid submissions also fail at the service.
+
+#### CL-04
+
+**[Submit and collect in one command](../interfaces/cli.md#submit)**
+
+Execute the canonical meter journey below with no init. Compare the exact receipt, snapshot and output bytes. Repeat without SHARE. The second ID and key differ. With a saved default, an explicit alternate share changes only its own run.
+
+#### CL-05
+
+**[Report status and structured output](../interfaces/cli.md#automation)**
+
+Parse every finite invocation as exactly one JSON object and live output one event at a time, including non-UTF-8 logs. Exercise exits 0, 1, 2, 3 and 130. Watch a failed program to terminal state. The status command succeeds and the run reports failure.
+
+#### CL-06
+
+**[Resume an ambiguous submission](../behaviour/recovery.md)**
+
+Drop the acceptance response after commit, edit and remove the editable inputs, revoke the grant and close the lease. Resume with --wait using the local ID. Recover the same receipt without a second run. Damaging a pending frozen byte blocks upload.
+
+### Execution and recovery
+
+#### WK-01
+
+**[Admit through an outbound lease](../behaviour/workers.md)**
+
+Deny inbound host traffic. Observe outbound HTTPS only. Submit successfully while ready, then release the lease and repeat after abrupt loss plus 60 seconds. Both offline submissions fail without acceptance. A delayed write from the old generation cannot mutate its successor.
+
+#### WK-02
+
+**[Recover an assignment](../behaviour/workers.md#session-protocol)**
+
+Lose the first claim reply before journaling the assignment. With an intact ledger, recover and launch once. Repeat with a lost ledger after possible launch. Observe unknown and no new launch. Include a terminal assignment with unreported results on a later page.
+
+#### EX-01
+
+**[Invoke a local program](../interfaces/execution.md#invocation)**
+
+Run hello-world, the compiled counter and binary image example. Check two absolute arguments, scratch cwd, EOF on stdin, run variables, separate streams, absence of service secrets and byte equality of each expected tree. Run two concurrently with identical filenames and verify isolation.
+
+#### EX-02
+
+**[Resolve the requested runtime](../interfaces/execution.md#python-resolution)**
+
+Try missing Python, a mismatched minor and a changed interpreter after activation. All prevent executing the wrong binary. Restore the recorded runtime and prove the original pin is usable without installing packages.
+
+#### EX-03
+
+**[Supervise interrupted local work](../interfaces/execution.md#local-execution)**
+
+Disconnect the CLI after started.txt appears, edit the candidate into an invalid manifest and restart. Recover the original process and logs, allow cancellation, deliver its result exactly once and keep serving the last valid release. Simulate a reused PID and observe no signal to the unrelated process.
+
+#### EX-04
+
+**[Track external work through hooks](../interfaces/execution.md#external-execution)**
+
+Exercise queued, running, malformed status, unknown, then terminal. An ambiguous launcher exit never starts another job. Confirm status and cancel receive exactly one run path. Interrupt fetch, retry it in the same workspace and verify stable output bytes.
+
+#### EX-05
+
+**[Qualify real Slurm recovery](../examples/README.md#slurm-submission-host)**
+
+Use the bounded Slurm procedure below. Prove one allocation for the original intent, recovery after a lost reply and both terminal outcomes in cancellation races.
+
+#### RN-01
+
+**[Admit atomically and replay](../behaviour/runs.md#admission)**
+
+Race duplicate submissions, including a retry after the share changes version. Exactly one queued row and one receipt exist. A changed body on the committed key conflicts. Inject a rollback at attachment and see neither a partial run nor an attached input.
+
+#### RN-02
+
+**[Cancel durably](../behaviour/runs.md#cancellation)**
+
+Race claim with cancellation. Pre-claim cancellation returns a closed log and finalized empty incomplete manifest. After claim, disconnect and repeat cancellation. One durable request survives. Unsupported cancellation exits 1. Natural completion remains successful with superseded disposition.
+
+#### RN-03
+
+**[Distinguish outcome and delivery](../behaviour/runs.md#delivery)**
+
+Delay manifest delivery after termination. A watch exits, a nonwaiting collection returns 3 and a waiting one stays pending. Publish a verified failed partial result, then collect with exit 0. Preserve failed, complete=false and collection=verified independently.
+
+#### LG-01
+
+**[Reconnect logs and report truncation](../behaviour/logging.md)**
+
+Split arbitrary bytes across streams and pages. Drop the append reply and disconnect a follower mid-page. Observe each offset once in order during that follow. Verify stream filters, empty pages, literal marker text, forced truncation at the configured boundary and final closure.
+
+### Files and protocol
+
+#### IO-01
+
+**[Validate portable paths](../interfaces/inputs-outputs.md#paths)**
+
+Try parent traversal, a drive prefix, non-NFC names, a folded collision, file-as-parent, a swapped symlink, hard link and FIFO at each data boundary. Reject every unsafe entry. Observe zero reads and writes beyond the trusted roots.
+
+#### IO-02
+
+**[Preserve complete directory trees](../behaviour/transfers.md#freeze-before-sending)**
+
+Use directories with nested equal basenames, a zero-byte file and nested empty directories. Compare every path, kind, size and digest through snapshot, worker, output, collection and export. No transfer metadata is present in any data tree.
+
+#### IO-03
+
+**[Resume verified multipart uploads](../interfaces/api.md#transfer-protocol)**
+
+Exercise the transfer boundary matrix. Drop reservation, part and completion replies. Inspect verified receipts and send only missing parts. A different repeat conflicts. Whole-object mismatch prevents attachment. Expired unattached data can be restored only under the exact original authority and blob ID.
+
+#### IO-04
+
+**[Verify downloads and exports](../behaviour/transfers.md#download-collect-and-export)**
+
+Break the second range, alter the saved prefix and resume. Reject a wrong Content-Range and digest. Restore correct bytes and complete without downloading verified files again. Race creation of a conflicting destination. Preserve its bytes, canonical output and receipt. After removal, export successfully.
+
+#### IO-05
+
+**[Retain partial outputs safely](../interfaces/inputs-outputs.md#inventory-and-finalization)**
+
+Use recovery with a nonzero exit and long-running cancellation after one file. Collect safe declared files only. A successful program missing a required output also has complete=false. Replaying a different final manifest conflicts.
+
+#### IO-06
+
+**[Expire and reclaim safely](../behaviour/retention.md)**
+
+Advance a controlled clock across upload inactivity, unattached verification and finalized retention deadlines. Race cleanup with attachment. Referenced and unresolved bytes survive. Expired run access returns 410 and exact acceptance replay never launches again.
+
+#### AP-01
+
+**[Conform to the HTTP contract](../interfaces/api.md)**
+
+Validate all operation examples and responses against OpenAPI. For every operation exercise the allowed principal, an unauthorized principal and malformed input. Test unknown fields, wrong scopes, expired cursors, invalid ranges, retry hints and error redaction. Reject unsupported API majors without mutation.
+
+## Exit criteria
+
+Run the [eight example comparisons](../examples/README.md) using the supported CLI, including both local and external execution. Exercise the [boundary cases](../behaviour/transfers.md#boundary-cases) through the real storage interface. Schema validation, direct program runs and real wrapper tests provide separate evidence. End-to-end verification requires the paired product. Retain the exact contracts and evidence alongside the tested revisions.

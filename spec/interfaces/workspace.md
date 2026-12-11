@@ -1,0 +1,67 @@
+# Workspace contract
+
+All paths below are relative to the stated root. Tool-owned directories are user-private (0700), records and secret files 0600. Create with restrictive permissions from the start. Reject links and special files at every traversed component. Readers reject duplicate JSON keys, future schema versions and inconsistencies between recorded identity and location. A path from a receipt never selects a destination.
+
+## Author project
+
+```text
+meter-readings/author/
+  publication.json
+  run.py
+  examples/smoke/
+    inputs/{parameters.json,readings.csv}
+    expected/exceptions.csv
+  .enumeray/
+    project.json
+    invitations/<random-uuid>.json
+```
+
+The author supplies the [manifest](publication.md), program and any declared fixture. `project.json` contains `schema_version: 1` and non-secret `service, owner_id, share, worker_id`. Commit this binding locally before reserving the share. Keep `.enumeray/` out of version control and all source snapshots. A project copied without its binding starts a new share. A copied binding without matching private worker state fails closed. Move the project with its binding on the original host to retain identity. A recipient file is never part of a release.
+
+The private [state base](configuration.md) holds `workers/<worker_id>/` with an exclusive host lock, matching binding, lease and activation journal, `releases/<digest>/`, `trials/<trial_id>/` and `runs/<run_id>/`. Execution roots must be on the filesystem visible to any external job. The site's state base may select such a filesystem. Keep service credentials in the secure store and outside every execution tree. See the [execution layout](execution.md).
+
+## Recipient workspace
+
+```text
+experiment/
+  inputs/
+    parameters.json
+    readings.csv
+  .enumeray/
+    workspace.json
+    transfers/r7k2/             # journals, locks and verified ranges
+  runs/
+    2026-11-25T143205.123Z_r7k2/
+      inputs/
+        parameters.json
+        readings.csv
+      run.json
+      outputs/
+        exceptions.csv
+```
+
+`workspace.json` is a closed object with `schema_version: 1`, `service` (origin), `user_id` (UUID), `share` (default). The first successful binding wins under an exclusive lock. Later explicit shares affect only their run. `init` refuses a different binding. The CLI works from the selected root, without searching ancestors. Keep tool state, fixtures and downloads outside editable inputs.
+
+## Identity
+
+Use fixed-width UTC creation time `YYYY-MM-DDTHHMMSS.mmmZ` followed by `_` and a random local ID matching `r[a-z0-9]{3,15}`. Generate at least eight random suffix characters for new IDs. Shorter examples are valid. Sort by directory name. The suffix resolves equal timestamps without asserting sub-millisecond order. Clock changes do not rename a directory.
+
+A user alias matches `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Preserve spelling and compare by ASCII lowercase. Local IDs and aliases share one namespace. Under an exclusive workspace lock, reconcile surviving records and reservations, reject alias collisions, retry random ID collisions and exclusively create the directory. Publish it atomically only once the snapshot is complete. Serialize each run's local writers independently. Two concurrent submissions can upload in parallel.
+
+## Durable record
+
+[run.schema.json](schemas/run.schema.json) defines the format. Resolve its references against the adjacent [OpenAPI document](openapi.yaml), loaded as YAML. [An example record](../verification/meter-run.json) illustrates the collected meter report.
+
+| Phase | Durable facts before advancing |
+| --- | --- |
+| `frozen` | Local identity, service, account, share, version, effective parameters, SHA-256 inventory of copied files and empty directories, creation time, original retry key. |
+| `prepared` | Every input blob verified. `request` holds the exact Submission. Serialize as RFC 8785 canonical UTF-8 bytes for every attempt. Once prepared it is immutable. |
+| `accepted` | Original Receipt committed. Store the latest Run observation separately when available. Further local collection state never changes this phase. |
+
+The snapshot's file inventory excludes `parameters.json`. Its bytes are the canonical effective `parameters` object. Dropping blob IDs from the request entries must reproduce the snapshot inventory exactly. Share, version and parameters must agree throughout. Receipt and observation must agree on run ID and acceptance time. Reject inconsistent state before sending anything. Keep service times in their original RFC 3339 representation.
+
+`collection` progresses from `absent` through `partial` to `verified`. Only mark verified after installing and hashing the entire finalized inventory. An empty inventory can be verified. A verified collection can contain an incomplete result. A later integrity failure marks the collection partial until repaired. Keep the final inventory in `observation.result`. Never infer verified status from a pre-existing directory.
+
+Write each update to a restricted sibling temporary file, flush and sync it, atomically rename and sync its parent. Protect against concurrent stale observations by merging under the run lock and rejecting regressions. Rebuild the index from visible records. Incomplete staging directories can be quarantined before any network transfer. Missing transfer cache can be reconstructed by inspecting known reservations or rehashing local files. Losing `run.json` after possible acceptance is an identity failure. Report the damaged path, preserve evidence and recover the record from backup before retrying.
+
+Export the verified tree as `DIR/outputs/` and a point-in-time copy of `DIR/run.json`. Never export credentials, journals or editable inputs. The record includes submitted parameters and file names. Protect the export as user data.

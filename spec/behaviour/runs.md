@@ -1,0 +1,40 @@
+# Run lifecycle
+
+Local preparation, server execution, cancellation, reporting and collection have separate state. The user can distinguish an interrupted submission from a job whose worker is unreachable. The [local phases](../interfaces/workspace.md#durable-record) are frozen, prepared and accepted.
+
+## Admission
+
+1. Authenticate the active account and check the operation scope. Parse a strictly bounded, well-formed request. Identify the logical mutation by account, operation and idempotency key. Compare the canonical original request before applying defaults. Serialize attempts for that key.
+2. On matching committed acceptance return the original Receipt before checking mutable access, active version, lease or input expiry. A changed request under the same key conflicts. An expired run returns `run_expired`. Never create another run in either case.
+3. For a fresh request recheck private access, exact active version, ready worker and unexpired lease. Apply declared defaults, validate the effective object, slots and the caller's verified immutable input references. Lock against access changes, activation, lease closure and cleanup through commit. Reject a stale version, even if its interface is identical.
+4. Commit the pin, effective input record, file attachments, queue row and immutable receipt together. A lost response is recovered via step 2. Before commit there is no accepted run and invalid submissions consume no execution capacity.
+
+The accepted identity includes service, share, version, worker and submitter. Claim binds at most one assignment. Execute only from the pinned release. Reusing an idempotency key for `submit --resume` is mandatory. Giving the same data to a new `submit` intentionally produces another run.
+
+## Execution
+
+| From | Permitted next state | Evidence |
+| --- | --- | --- |
+| New receipt | `queued` | Acceptance committed. |
+| Unassigned `queued` | Assigned `queued` or `cancelled` | Claim or cancellation wins the same row lock. |
+| Assigned `queued` | `running`, `unknown` or terminal | Observed start, uncertain launch or authoritative completion, including a fast job. |
+| `running` | `unknown` or terminal | Reliable observation lost or supervisor/accounting proves termination. |
+| `unknown` | Assigned `queued`, `running` or terminal | Positive evidence for the original assignment. Never automatically enqueue a new launch. |
+| `succeeded`, `failed`, `cancelled` | Same terminal state only | Exact replay is safe. A conflicting report fails. |
+
+Assignment and launch are distinct. A queued external job may already have a scheduler ID. Loss of lease makes the nonterminal state of assigned work unknown until fresh evidence arrives. An unassigned run stays queued and pinned. A transport failure at the recipient marks the local observation stale without modifying the server.
+
+Record `accepted_at` on admission, `started_at` when launch time is known, `finished_at` only on confirmed termination. Preserve an unknown start as null, including pre-start cancellation. Keep actual service, supervisor or scheduler times when established. For state-only hooks leave an unproven start null and persist the first authoritative terminal observation time as `finished_at` when the true finish is unavailable. Reuse that timestamp on retry. Clock differences do not authorize a state transition. The service orders reports by assignment revision. Replays neither advance the revision nor reopen a terminal run.
+
+## Cancellation
+
+* Before assignment, cancel atomically prevents any claim, records `confirmed` and `cancelled`, closes empty logs and finalizes `{"complete":false,"entries":[]}`. No worker contact is required.
+* After assignment a supported request commits `requested` before attempting delivery. The worker reads it even after reconnect. If the worker proves launch has yet to occur, it suppresses launch and confirms cancellation. Otherwise use the [supervisor or external hook](../interfaces/execution.md). A delivery acknowledgement leaves the request pending.
+* An assigned external job without cancellation support exposes `unsupported` and rejects the action. Repeating a pending request is safe. Deliver only to the same verified live target. Unknown cannot be treated as stopped.
+* Confirmed cancellation yields `confirmed`. Success or failure winning a pending request yields `superseded`. Absent a request the disposition is `none` unless unsupported or an external cancellation is observed. Repeating a terminal cancellation returns the actual outcome. Waiting can therefore report success.
+
+## Delivery
+
+Execution can finish before logs or the inventory. `logs_closed` refers to both streams. `result: null` means pending. A finalized Result is immutable and may have zero entries. Wait for execution only in watched status and waiting cancellation. Follow logs through closure. Collect once both termination and final inventory exist, independently of log closure.
+
+[Completeness rules](../interfaces/inputs-outputs.md#inventory-and-finalization) permit a successful program with missing outputs and a failed run with verified partial files. Collecting all available bytes sets local `collection: "verified"` in both cases. It cannot change the run outcome or the service's `complete` flag.

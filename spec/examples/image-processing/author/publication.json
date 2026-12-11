@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "name": "Invert a grayscale image",
+  "source": [
+    "run.py"
+  ],
+  "entrypoint": "run.py",
+  "runtime": {
+    "python": "3.12"
+  },
+  "inputs": {
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "files": {
+      "pixels.pgm": {
+        "required": true
+      }
+    }
+  },
+  "outputs": {
+    "negative.pgm": {
+      "media_type": "image/x-portable-graymap",
+      "required": true
+    }
+  }
+}
