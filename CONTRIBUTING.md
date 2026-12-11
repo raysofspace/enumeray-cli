@@ -6,6 +6,17 @@ a pinned revision. User and connector workflows start in the [README](README.md)
 
 ## Developing Enumeray 2
 
+Use the [v2 contributor guide](https://github.com/raysofspace/enumeray-cli/blob/v2/CONTRIBUTING.md)
+and [agent instructions](https://github.com/raysofspace/enumeray-cli/blob/v2/AGENTS.md)
+for new development. The remaining setup and verification instructions in this
+checkout describe the first generation.
+
+Run `git fetch origin v2` and `git worktree list`. Open the v2 workspace or
+create a separate feature checkout from `origin/v2`. Check the branch's
+specification and examples there. Target `v2` in the PR. For paired work,
+begin in the service's v2 workspace, initialize its recorded public commit
+and read the service roadmap and progress record before branching here.
+
 The [specification](spec/README.md) is the primary product artefact. Follow the
 [specification-first workflow](spec/README.md#specification-first-development)
 for implementation, automated tests, the documentation website and the landing

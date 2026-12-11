@@ -1,3 +1,16 @@
+# Choose the development branch first
+
+For Enumeray 2, fetch `origin/v2` and inspect `git worktree list`. Continue in
+a v2 workspace, preserving local work here. Read `AGENTS.md`, `CONTRIBUTING.md`
+and `spec/README.md` **from v2** before planning or changing code. Branch
+`feature/v2-<topic>` from `origin/v2` and target `v2` in review. When working
+with the service, start from its v2 checkout and recorded public pin. See
+[Developing Enumeray 2](CONTRIBUTING.md#developing-enumeray-2).
+
+`main` carries the first generation. Its build, verification profiles and
+command hierarchy apply to that generation. Keep `v1-final` as a reference
+and use `v1-maintenance` for requested v1 maintenance.
+
 # Enumeray 2 product changes
 
 Treat the [specification](spec/README.md) as the primary product artefact.
