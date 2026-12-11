@@ -17,10 +17,10 @@ specification and examples there. Target `v2` in the PR. For paired work,
 begin in the service's v2 workspace, initialize its recorded public commit
 and read the service roadmap and progress record before branching here.
 
-The [specification](spec/README.md) is the primary product artefact. Follow the
-[specification-first workflow](spec/README.md#specification-first-development)
+The [specification](https://github.com/raysofspace/enumeray-cli/blob/v2/spec/README.md) is the primary product artefact. Follow the
+[specification-first workflow](https://github.com/raysofspace/enumeray-cli/blob/v2/spec/README.md#specification-first-development)
 for implementation, automated tests, the documentation website and the landing
-page. Start with the [feature catalogue](spec/FEATURES.md). Use the linked
+page. Start with the [feature catalogue](https://github.com/raysofspace/enumeray-cli/blob/v2/spec/FEATURES.md). Use the linked
 contract to decide expected behaviour and the acceptance case to design tests.
 Describe any change to that behaviour in the contract before coding it.
 
