@@ -18,6 +18,38 @@ Start with the [feature catalogue](FEATURES.md), then follow the [meter journey]
 | How do clients and workers call the service? | [HTTP and worker protocol](interfaces/api.md) · [OpenAPI 3.1](interfaces/openapi.yaml) |
 | What proves the behaviour? | [Executable examples](examples/README.md) · [Acceptance criteria](verification/acceptance.md) |
 
+## Specification-first development
+
+**The specification is the primary product artefact for Enumeray 2.** Developers
+and AI agents use it to decide what to build, what automated tests must prove,
+what the documentation website teaches and what the landing page can claim.
+
+1. Find the [user journey](product/user-journeys.md) and [feature ID](FEATURES.md).
+   Read its owning contract and [acceptance case](verification/acceptance.md).
+   For a new capability, define the journey, assign a stable ID and write the
+   observable acceptance criteria before implementation.
+2. If the intended behaviour changes, update the owning contract first, including
+   affected schemas, examples and acceptance cases. These changes can share a PR
+   with the implementation. If the intent already matches the contract, correct
+   the code, test or copy that drifted. Record unresolved product decisions as
+   **Proposed** and surface the exact question for review.
+3. Derive automated tests from the acceptance case. Exercise the normal entry
+   point, including specified failures and recovery. Check the implementation
+   against those tests and correct any obsolete expectations.
+4. Update affected help, guides and documentation website examples from the
+   contract. Regenerate derived references from their canonical sources.
+   Trace each landing page claim to a feature and check availability against
+   the target release. Label planned behaviour explicitly.
+5. In review, cite the feature ID, relevant contract, automated checks and evidence
+   for the tested revisions. Update the [catalogue status](FEATURES.md) only
+   when its evidence criteria are met.
+
+For example, [IO-05](verification/acceptance.md#io-05) requires retaining verified
+partial files after failure. The collector must preserve them, the test must
+compare their bytes and check `complete: false`, and the guide must explain that
+a successful collection can contain an incomplete result. A landing page claim
+about recovery must respect that same limit.
+
 ## Contract ownership
 
 Use [OpenAPI](interfaces/openapi.yaml) for wire shapes, methods, security schemes and responses. Its relative references resolve from that file. [Publication](interfaces/schemas/publication.schema.json), [parameter declaration](interfaces/schemas/parameters.schema.json) and [run record](interfaces/schemas/run.schema.json) use JSON Schema Draft 2020-12. Preserve the directory layout when distributing these documents. Validate the parameter declaration first, then use that declaration to validate effective values. Load YAML references as structured data when validating a run record. Do not fetch arbitrary remote schemas.
@@ -27,5 +59,5 @@ The CLI reference owns syntax and exit codes. The behaviour and interface chapte
 ## Change and compatibility rules
 
 * `2` names the product generation and API major. `schema_version: 1` names the initial revision of each local format. A client must fail explicitly on an unsupported major or persisted format before changing state.
-* Start with a journey and a stable feature ID. Update the smallest owning specification, machine-readable shapes, example and acceptance case together. Record observable breaking changes under a new major or file revision and define an explicit migration. Closed object shapes make even new response keys potentially breaking.
-* Validate examples with the adjacent schemas and verify exact expected bytes. Keep program behaviour, API acceptance and platform qualification as distinct evidence. Track implementation in the catalogue. Do not mark a feature verified from a draft, mock or direct program test.
+* Record observable breaking changes under a new major or file revision and define an explicit migration. Closed object shapes make even new response keys potentially breaking.
+* Validate examples with the adjacent schemas and verify exact expected bytes. Keep program behaviour, API acceptance and platform qualification as distinct evidence.

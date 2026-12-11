@@ -1,3 +1,14 @@
+# Enumeray 2 product changes
+
+Treat the [specification](spec/README.md) as the primary product artefact.
+Before changing code, automated tests, the documentation website or the landing
+page, find the relevant [feature ID](spec/FEATURES.md), contract and acceptance case.
+Follow the [specification workflow](spec/README.md#specification-first-development).
+Change the contract first when the intended behaviour changes. When an
+implementation drifts, fix it against the contract and add regression coverage.
+Report the feature ID, checks run and any remaining gaps. Describe a capability
+as available only with evidence for the target release.
+
 # Feature development
 
 Follow the [feature workflow](CONTRIBUTING.md#feature-development) and
