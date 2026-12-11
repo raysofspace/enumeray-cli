@@ -50,6 +50,11 @@ full CI profile exercises them.
 
 ## Coordinating changes
 
+When paired, consult the service's v2 `PROGRESS.md` and `ROADMAP.md` for the
+current milestone, decisions and outstanding checks. Record partial work in
+the companion PR and hand off the public revision for the service progress
+update. Keep the public catalogue authoritative for feature status.
+
 This repository is independently buildable. For changes that also affect the
 service, link the two PRs. Merge this PR first and give the service the final
 merged commit, including after a squash. Verify the service with that exact
