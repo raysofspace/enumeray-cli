@@ -1,59 +1,75 @@
-# Enumeray 2 product changes
+# Working on Enumeray 2
 
-Treat the [specification](spec/README.md) as the primary product artefact.
-Before changing code, automated tests, the documentation website or the landing
-page, find the relevant [feature ID](spec/FEATURES.md), contract and acceptance case.
-Follow the [specification workflow](spec/README.md#specification-first-development).
-Change the contract first when the intended behaviour changes. When an
-implementation drifts, fix it against the contract and add regression coverage.
-Report the feature ID, checks run and any remaining gaps. Describe a capability
-as available only with evidence for the target release.
+**Enumeray 2 is a clean-slate implementation.** The Enumeray 2 specification
+defines the intended product. First-generation source code is available as
+reference material at `v1-final`. Reuse individual components only when they
+satisfy documented requirements. Backward compatibility with first-generation
+interfaces, data structures, commands and internal abstractions is outside the
+scope of the rewrite unless explicitly specified.
 
-# Feature development
+## Start with the specification
 
-Follow the [feature workflow](CONTRIBUTING.md#feature-development) and
-[verification guide](CONTRIBUTING.md#build-and-local-checks) for all changes.
+The [specification](spec/README.md) is the primary product artefact for developers
+and AI agents. Follow the [specification-first workflow](spec/README.md#specification-first-development).
 
-- In the PR flow, commits and pushes may proceed within the task's scope without
-  separate confirmation. In the explicit `main` flow, do not commit or push until
-  the user explicitly authorizes those actions; leave changes uncommitted for
-  review. A request to work on `main` alone does not authorize commits or pushes.
-  Respect any separate limits on committing and pushing.
-- Preserve existing work. By default, create a `feature/<name>` branch from the
-  actual target branch. Never silently substitute a missing comparison ref. Use
-  a separate workspace for each concurrent feature.
-- When the user explicitly requests work on `main`, use the existing main
-  checkout and do not create feature branches, PRs or new worktrees for that task.
-  Fast-forward main before editing and record the starting SHA. If direct pushes
-  are blocked, report the constraint rather than creating a PR or force-pushing
-  `main`. Verification and source ownership still apply.
-- This repository owns the public CLI, client, connector, contracts, guides,
-  fixtures and packaging. Keep sources canonical and add focused regressions
-  for changed behavior. Regenerate affected derived documentation where consumed.
-- Preview checks with `scripts/verify.sh plan --area <profile>` and run the
-  affected profile and required backend fixtures. Register new suites and ignored
-  tests in `scripts/test-strategy.json` and run `scripts/verify.sh validate` after
-  changing suite structure. Preserve deterministic race, authorization,
-  cancellation, rollback and recovery coverage; large-scale qualification remains
-  explicitly selected.
-- For coordinated service work, once authorized, commit public changes before
-  the service records their SHA and push public changes before the service push.
-  In the default PR flow, link the PRs, merge this PR first and have the service
-  pin the final merged public SHA after any squash/rebase. In the explicit `main`
-  flow, the service pins the exact adopted public commit. Verify the final source
-  pair before the service PR merges or its main update is pushed. Public-only
-  changes can be adopted by the service later.
-- After merging or authorized direct pushes, preserve remaining work and
-  fast-forward local `main`. After each PR merge, remove its merged feature branch
-  both locally and remotely, after confirming it contains no later unmerged work.
-  Archive temporary managed worktrees after preserving their work; skip branch/PR
-  cleanup in the explicit `main` flow unless the user separately requests it.
-  When working as a submodule, finish at the parent repository's recorded pin,
-  even if public `main` is newer.
-  Check for leftovers without discarding unrelated edits or retained evidence.
+1. Find the [journey](spec/product/user-journeys.md), the [feature ID](spec/FEATURES.md),
+   its owning contract and the [acceptance case](spec/verification/acceptance.md).
+   For tooling or governance, identify the milestone and checks it protects.
+2. When intent changes, edit the owning specification, examples and acceptance
+   criteria first. Resolve conflicts there. Derive regression tests and code
+   from the approved behaviour. Fix drift in the implementation.
+3. Derive help, documentation and landing page claims from the same contract.
+   Check the target release before claiming availability. Regenerate affected
+   references from their canonical sources.
+4. Report IDs, checks, exact revisions, any v1 component reused and why, changes
+   in complexity, and remaining gaps. Update status only with the evidence
+   required by the catalogue. Passing fixtures alone cannot verify a feature.
 
-Source tests do not qualify a distributed release. Publication separately
-requires the selected service/public revisions and exact final artifacts to pass
-their qualification gates. Keep local measurements separate from CI evidence;
-do not dispatch hosted workflows or push solely for measurements while hosted
-billing is blocked.
+## Boundaries
+
+Keep the smallest working change. Each new crate, dependency, persisted field,
+table, command or flag needs a concrete use. Inspect v1 code with
+`git show v1-final:path/to/file`. For reuse, isolate the required behaviour and bring
+across the relevant safety and failure tests. Pay particular attention to safe
+paths, multipart transfers, verified resume, credential handling, authorization,
+idempotency, cancellation and recovery. Never weaken a test to fit a port.
+
+Keep worker connections outbound. Use disposable storage, accounts and run
+directories. Keep real credentials, invitation tokens and user data out of
+source, logs and fixtures. Preserve installed v1 data, matching binaries and
+historical evidence. Source checks alone cannot authorize a release.
+
+This repository owns the public CLI, client, contracts, outbound worker,
+transfers, guides and reference examples. Keep private implementations and
+operational data in the service repository.
+
+## Branch and review rules
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md). Inspect both repositories when
+  paired and preserve unrelated edits, untracked work and existing checkouts.
+  Fetch the actual target and use a separate workspace for concurrent features.
+  Branch `feature/v2-<topic>` from `origin/v2`. Open draft PRs against `v2`.
+  Use `v1-maintenance` for requested first-generation fixes. Leave `main` on v1
+  until a separately approved cutover.
+- In the PR flow, scoped commits and pushes may proceed without separate
+  confirmation. Respect narrower user instructions. For an explicit `main`
+  task use the existing main checkouts, fast-forward first and record both
+  starting SHAs. Skip feature branches, worktrees and PRs. Leave changes
+  uncommitted until explicitly authorized to commit and push. Report a blocked
+  push without force-pushing or silently changing the workflow.
+- For coordinated work, link PRs and commit and push the public change first.
+  Review the entire public range. Merge public first. Record its final merged
+  SHA in the service gitlink, regenerate derivatives and verify the exact pair
+  before the service merge. Root-only work keeps the pin. A public-only change
+  can be adopted in a later pin PR.
+- After merge, fast-forward local targets and initialize the recorded submodule
+  recursively. Check each merged branch for later work before removing it
+  locally and remotely. Archive clean temporary worktrees, preserving unrelated
+  files and evidence. Skip PR cleanup for explicit main work.
+
+## Verification
+
+Preview `scripts/verify.sh plan --area full` and run `scripts/verify.sh full`.
+Add focused regression tests and register new checks in the script. Keep the
+contract checker and examples in sync with the catalogue. Keep local evidence
+separate from CI. Never dispatch hosted workflows solely for measurements.
