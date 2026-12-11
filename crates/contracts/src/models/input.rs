@@ -404,6 +404,19 @@ mod tests {
     }
 
     #[test]
+    fn contains_bounds_keep_the_same_public_rule_without_reporting_values() {
+        let mut definition = definition();
+        definition.input_schema = json!({
+            "type": "array", "contains": {"type": "string"}, "minContains": 2, "maxContains": 2
+        });
+        for inputs in [json!(["private"]), json!(["private", "other", "third"])] {
+            let details = details(&definition, &inputs);
+            assert_eq!(details.violations[0].rule, InputRule::Contains);
+            assert!(!serde_json::to_string(&details).unwrap().contains("private"));
+        }
+    }
+
+    #[test]
     fn schema_guidance_identifies_declared_fields_without_echoing_values_or_bounds() {
         let mut definition = definition();
         definition.input_schema["properties"]["value"]["minimum"] = json!(987654);

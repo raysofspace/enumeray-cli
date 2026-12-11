@@ -188,13 +188,31 @@ pub fn valid_path(path: &str) -> bool {
 fn empty_metadata() -> Value {
     json!({})
 }
+
+// Collection identity v1 folds the integer token -0 to 0. Keep every other
+// number's spelling, including -0.0, throughout comparison and serialization.
+fn member_metadata<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    fn normalize(value: &mut Value) {
+        match value {
+            Value::Number(number) if number.as_str() == "-0" => *number = 0.into(),
+            Value::Array(values) => values.iter_mut().for_each(normalize),
+            Value::Object(values) => values.values_mut().for_each(normalize),
+            _ => {}
+        }
+    }
+
+    let mut metadata = Value::deserialize(deserializer)?;
+    normalize(&mut metadata);
+    Ok(metadata)
+}
+
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DeclaredMember {
     pub path: String,
     pub media_type: String,
-    #[serde(default = "empty_metadata")]
+    #[serde(default = "empty_metadata", deserialize_with = "member_metadata")]
     pub scientific_metadata: Value,
 }
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -203,6 +221,7 @@ pub struct DeclaredMember {
 pub struct MemberSpec {
     pub path: String,
     pub media_type: String,
+    #[serde(deserialize_with = "member_metadata")]
     pub scientific_metadata: Value,
     pub size_bytes: u64,
     #[cfg_attr(
