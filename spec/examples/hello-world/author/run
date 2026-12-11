@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+printf 'Hello, world!\n' > "$2/hello.txt"

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "name": "Meter readings check",
+  "description": "Report meter readings above a chosen threshold.",
+  "runtime": { "python": "3.12" },
+  "entrypoint": "run.py",
+  "source": ["run.py"],
+  "inputs": {
+    "files": {
+      "readings.csv": {
+        "label": "Meter readings",
+        "accept": [".csv"],
+        "required": true
+      }
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "max_kwh": {
+          "type": "number",
+          "title": "Maximum allowed kWh",
+          "minimum": 0,
+          "default": 100
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "outputs": {
+    "exceptions.csv": {
+      "label": "Exceptions report",
+      "media_type": "text/csv",
+      "required": true
+    }
+  },
+  "smoke_test": "examples/smoke"
+}

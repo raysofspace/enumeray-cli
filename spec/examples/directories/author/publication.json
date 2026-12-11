@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "name": "Hash a directory tree",
+  "source": [
+    "run.py"
+  ],
+  "entrypoint": "run.py",
+  "runtime": {
+    "python": "3.12"
+  },
+  "inputs": {
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "files": {
+      "batch": {
+        "kind": "directory",
+        "required": true
+      }
+    }
+  },
+  "outputs": {
+    "digests": {
+      "kind": "directory",
+      "required": true
+    }
+  }
+}

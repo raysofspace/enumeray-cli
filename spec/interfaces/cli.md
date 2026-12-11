@@ -1,0 +1,138 @@
+# Enumeray 2 command reference
+
+Run one foreground process to share a program. Submit once per new run. The two sides use separate working directories and outbound connections. See [configuration](configuration.md) for deployment settings, login and environment, and [workspace](workspace.md) for every path written.
+
+## Grammar
+
+```text
+enumeray [-C DIR] [--json] COMMAND
+enumeray [-h | --help | --version]
+
+share [PATH] [--name NAME] [--with EMAIL]
+describe SHARE
+init SHARE [PATH]
+submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
+       [--invite-file PATH] [--wait]
+submit --resume RUN [--wait]
+status [RUN] [--watch]
+logs [RUN] [--follow] [--stream stdout|stderr|all]
+cancel [RUN] [--wait]
+collect [RUN] [--output DIR] [--wait]
+
+auth login
+auth status
+auth logout
+access invite SHARE EMAIL
+access list SHARE
+access accept --invite-file PATH
+access revoke SHARE EMAIL
+```
+
+Uppercase terms stand for a single shell argument. Brackets mean optional and `...` permits repetition. Only `--set` repeats. Support both `--option VALUE` and `--option=VALUE`. Options may follow positionals. `--` ends option parsing. Reject duplicate singleton options, conflicting modes, unknown flags, missing values, surplus arguments and absent commands with exit 2. No prefix matching. All commands accept `-h` or `--help` without authentication or filesystem mutation. `--version` prints the installed CLI version and supported API major.
+
+Global `-C DIR` selects an existing directory before resolving relative command paths. Default is the caller's current directory. `--json` selects the [automation contract](#automation). Both global flags work before or after a subcommand. Normal commands need no confirmation after sign-in. Never infer a different account or origin from an argument.
+
+* `SHARE` is the opaque reference printed on activation, e.g. `sh_0123456789abcdef0123456789abcdef`. A display name, path or URL cannot select a share.
+* `RUN` is an exact workspace-local ID or alias. No prefix, directory timestamp, global search or implicit most recent run. When one run is required and the count differs from one, report available references with exit 2. An explicit unknown or ambiguous reference also exits 2.
+* A display `NAME` is a nonblank string of 1–120 characters without control characters. A run alias follows [workspace rules](workspace.md#identity). A mailbox must satisfy the [access rules](../behaviour/access.md).
+* `PATH` and `DIR` may be absolute or relative. The CLI must detect unsafe paths and collisions **before** replacing or transmitting any affected file.
+
+## Sharing
+
+### share
+
+Use `PATH` or `.`. Require a trusted host and writable private state. Lock the project binding. On restart recover previously accepted work and the last usable release before reading any edited files. To publish, validate [publication.json](publication.md), resolve the runtime, stage the declared release, run any required trial and activate. Print the stable share reference, active version, display name and availability as soon as ready. Continue serving in the foreground. An already serving process rejects a second local instance.
+
+`--name` supplies a display name on successful activation. Without it, preserve the current display name, using the manifest name initially. `--with` creates a private invitation after activation, writes it exclusively and reports its path. If invitation creation or handoff fails, report the completed activation and the failed step separately. Preserve the active serving loop and provide the `access invite` recovery command. A fatal start failure exits 1 or 2. Ctrl+C closes admission, detaches safely and exits 130. [Sharing lifecycle](../behaviour/sharing.md)
+
+### describe
+
+Read the current authorized description including reference, version, name, description, availability, cancellation capability, parameters, defaults, required slots and declared outputs. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
+
+### init
+
+Fetch the description and prepare `PATH` or `.`. Create missing parents, default binding, `inputs/`, a JSON object of available defaults, empty required directory templates and empty required file templates. Report created and preserved paths and inputs to fill. Empty files are valid data, so always draw attention to placeholders. Skip optional slots. Preflight incompatible bindings, unsafe paths and file/directory conflicts. Preserve existing editable bytes even if validation will later fail. Repetition is safe. No run is created.
+
+## Submission
+
+### submit
+
+Use explicit `SHARE` or the saved workspace default. If both are missing exit 2. With `--invite-file`, require the selected share and configured origin to match the private file and redeem before describing. A fresh explicit share overrides a saved default for this run only. Save the first default when its first local snapshot commits.
+
+1. Select the active version. Read `inputs/` or `--inputs DIR`. A missing implicit root means empty inputs. An explicit missing directory is invalid. Parse optional `parameters.json` as a JSON object.
+2. Apply repeated `--set KEY=JSON` in argument order, splitting only at the first equals sign. Each value is one JSON scalar. Last assignment to a declared key wins. Example `--set 'label="trial A"'`. Apply missing defaults, reject unknowns and validate the [effective inputs](inputs-outputs.md).
+3. Reserve a fresh ID and optional `--name` alias, freeze the effective bytes and save transfer state. Report the local reference on stderr before network transfer in human mode. Upload only the snapshot. Persist the exact request and retry key before asking for acceptance.
+4. Save the receipt and print the local ID, alias, run path, server ID and selected version. Default completion is acceptance. `--wait` continues as `collect RUN --wait` and returns its result, including partial files.
+
+`submit --resume RUN` reopens the existing record. Only `--wait` and global options are compatible. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. A finalized local collection can be verified again. A new `submit` always allocates a different identity. [Recovery](../behaviour/recovery.md)
+
+### status
+
+Without a target, list every local run in directory order, including interrupted preparations and submissions. With a target, report one. Include local phase, receipt if any, version, observed execution and cancellation, timestamps, log closure, result availability, completeness and local collection status. When a refresh fails, mark that observation stale, retain the last data and exit 1. An empty workspace returns an empty list successfully.
+
+`--watch` requires one accepted run. Emit the initial observation and changes until terminal execution. Do not wait for final files. Use the same rule for an already terminal run. Ctrl+C ends observation only.
+
+### logs
+
+Require one accepted run. Replay retained bytes in service order. Default `--stream all` forwards stdout and stderr separately, with diagnostics clearly distinguished. The other selectors emit only the selected stream to its corresponding descriptor. Without `--follow`, drain through the initial high-water mark. `--follow` continues to terminal execution and closed streams. Resume disrupted reads by cursor. Report missing history explicitly. Ctrl+C ends following only. [Log semantics](../behaviour/logging.md)
+
+### cancel
+
+Require one accepted run. Return the recorded cancellation and observed state. Repetition is safe. Queued work without an assignment can finalize immediately. For assigned work with no cancellation capability, report unsupported and exit 1. `--wait` observes until confirmed terminal, including normal completion winning a race. Ctrl+C leaves a recorded request durable. Cancelling a terminal run reports that outcome without mutation. [Run states](../behaviour/runs.md)
+
+### collect
+
+Require one accepted run. If execution is unfinished or the result is unfinalized, return 3 immediately unless `--wait` was supplied. Wait through unknown execution while observations remain available. Once terminal and finalized, verify and install every retained entry in `outputs/` and update `run.json`, even after failure or cancellation. Reconcile retries against existing bytes. A file conflict exits 1 and preserves both the destination and resumable state.
+
+`--output DIR` additionally creates a separate export containing `DIR/outputs/` and `DIR/run.json`. The same conflict policy applies. A failed export preserves canonical collection. Repeating the command can complete the export. [Transfer rules](../behaviour/transfers.md)
+
+## Account and access
+
+| Invocation | Effect |
+| --- | --- |
+| `auth login` | Perform device sign-in, save the protected credential, return verified account and service. |
+| `auth status` | Report the configured origin and current verified identity or signed-out state. Absent credentials are a successful signed-out observation. Invalid stored credentials or failed verification exit 1. |
+| `auth logout` | Clear the local session for this origin. Idempotent when absent. Report any remote revocation failure. |
+| `access invite SHARE EMAIL` | Owner creates one recipient-bound file under the current directory's private invitation folder and prints its path and expiry. |
+| `access list SHARE` | Owner lists all current pending invitations and granted addresses with status and applicable expiration. Drain every page. |
+| `access accept --invite-file PATH` | Redeem for the signed-in verified recipient using the file's share. Report the reference. No workspace created. |
+| `access revoke SHARE EMAIL` | Owner invalidates that recipient's pending invitations and active access. A repeat succeeds. Previously accepted work remains accessible to its submitter. |
+
+## Automation
+
+Use UTF-8. Human progress and diagnostics go to stderr. Structured stdout uses one compact JSON object followed by LF for a finite operation, including `submit --wait`, `collect --wait` and `cancel --wait`. Only foreground `share`, `status --watch` and `logs --follow` use JSON Lines. Flush each live event immediately. Raw program streams never mix with structured output. Once `--json` is recognized, parse failures follow the same contract. Help and version are finite.
+
+Every record has `command` (command words separated by spaces), `event` and `data` (object). Finite commands use `result`, `pending`, `error` or `interrupted`. Live commands emit the listed events, then a final `result` on normal stream end or `error` / `interrupted` on failure or interruption when writable. A nonfatal `candidate_error` or `invitation_error` event during sharing leaves the loop active. Omit inapplicable optional fields. Paths are absolute local paths. Types with capitalized names refer to [OpenAPI components](openapi.yaml).
+
+| Command or event | Required data |
+| --- | --- |
+| `share` live | `ready` with `share, version_id, name, online`. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change. |
+| `describe` | The authorized share description from the service. |
+| `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
+| `submit` | `local_id, path, receipt` (Receipt). With wait also include the collect fields. |
+| `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. |
+| `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. |
+| `cancel` | `local_id, observation` (Run), including cancellation and outcome. |
+| `collect` | `local_id, observation, collection, path` and optional `export` path. Pending has the same fields with unfinished collection. |
+| `auth` operations | `service, signed_in` and, if signed in, `user_id, email`. |
+| `access invite`, `list`, `accept`, `revoke` | `share` and respectively `path, expires_at`, `items` array, `email` or `email`. |
+| Help, version | `help` string or `version, api_major`. |
+| Errors and interruptions | `code, message, retryable`, plus `request_id` for service errors and `local_id, path` when allocated. Include `runs` for partial status refresh failures. Redact secrets. |
+
+```json
+{"command":"status","event":"result","data":{"runs":[]}}
+```
+
+```json
+{"command":"logs","event":"log","data":{"offset":0,"stream":"stdout","data":"b2sK"}}
+```
+
+## Exit status
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Requested operation completed. Inspect execution, cancellation and result flags separately. An unsuccessful program may still collect successfully. |
+| 1 | Operational error, including denial, network exhaustion, missing state, corruption, unsupported cancellation or filesystem conflict. |
+| 2 | Invalid invocation, selection, project definition, runtime requirement or effective inputs. |
+| 3 | Non-waiting collection pending. |
+| 130 | User interruption. Preserve identity, committed state and all resumable transfers. |

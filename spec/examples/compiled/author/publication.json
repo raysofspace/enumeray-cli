@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "name": "Count bytes",
+  "source": [
+    "count"
+  ],
+  "entrypoint": "count",
+  "inputs": {
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "files": {
+      "payload.txt": {
+        "required": true
+      }
+    }
+  },
+  "outputs": {
+    "bytes.txt": {
+      "media_type": "text/plain",
+      "required": true
+    }
+  }
+}

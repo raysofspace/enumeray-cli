@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "name": "Hello world",
+  "source": [
+    "run"
+  ],
+  "entrypoint": "run",
+  "inputs": {
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "files": {}
+  },
+  "outputs": {
+    "hello.txt": {
+      "media_type": "text/plain",
+      "required": true
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "name": "Slurm line count",
+  "description": "Count the lines in a file on a site-approved Slurm cluster.",
+  "entrypoint": "run",
+  "source": ["run", "status", "cancel", "slurm.py", "count.sbatch"],
+  "hooks": {
+    "status": "status",
+    "cancel": "cancel"
+  },
+  "inputs": {
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "files": {
+      "data.txt": {
+        "accept": [".txt"],
+        "required": true
+      }
+    }
+  },
+  "outputs": {
+    "count.txt": {
+      "media_type": "text/plain",
+      "required": true
+    }
+  }
+}

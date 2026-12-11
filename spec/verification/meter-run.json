@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "service": "https://enumeray.example.org",
+  "user_id": "550e8400-e29b-41d4-a716-446655440011",
+  "local_id": "r7k2a9c5x",
+  "alias": "baseline",
+  "created_at": "2026-12-11T09:00:00.000Z",
+  "share": "sh_92d03b4f20fc4b2396c3b319d255f1b3",
+  "version_id": "550e8400-e29b-41d4-a716-446655440001",
+  "phase": "accepted",
+  "idempotency_key": "550e8400-e29b-41d4-a716-446655440012",
+  "parameters": {
+    "max_kwh": 120
+  },
+  "inputs": [
+    {
+      "kind": "file",
+      "path": "readings.csv",
+      "size": 39,
+      "sha256": "21d8c2440182161b8094b3584ce7e49ce486858d84d38f088f246bf168e8137e"
+    }
+  ],
+  "request": {
+    "share": "sh_92d03b4f20fc4b2396c3b319d255f1b3",
+    "version_id": "550e8400-e29b-41d4-a716-446655440001",
+    "parameters": {
+      "max_kwh": 120
+    },
+    "entries": [
+      {
+        "kind": "file",
+        "path": "readings.csv",
+        "size": 39,
+        "sha256": "21d8c2440182161b8094b3584ce7e49ce486858d84d38f088f246bf168e8137e",
+        "blob_id": "550e8400-e29b-41d4-a716-446655440002"
+      }
+    ]
+  },
+  "receipt": {
+    "run_id": "550e8400-e29b-41d4-a716-446655440003",
+    "share": "sh_92d03b4f20fc4b2396c3b319d255f1b3",
+    "version_id": "550e8400-e29b-41d4-a716-446655440001",
+    "state": "queued",
+    "accepted_at": "2026-12-11T09:00:05Z"
+  },
+  "observation": {
+    "run_id": "550e8400-e29b-41d4-a716-446655440003",
+    "share": "sh_92d03b4f20fc4b2396c3b319d255f1b3",
+    "version_id": "550e8400-e29b-41d4-a716-446655440001",
+    "state": "succeeded",
+    "accepted_at": "2026-12-11T09:00:05Z",
+    "cancellation": "none",
+    "started_at": "2026-12-11T09:00:07Z",
+    "finished_at": "2026-12-11T09:00:08Z",
+    "logs_closed": true,
+    "result": {
+      "complete": true,
+      "entries": [
+        {
+          "kind": "file",
+          "path": "exceptions.csv",
+          "size": 22,
+          "sha256": "58ec5d3472615203c5b7a685782b1471d642bc8001223a61bd4526e5cf8a111f",
+          "blob_id": "550e8400-e29b-41d4-a716-446655440004"
+        }
+      ]
+    }
+  },
+  "collection": "verified"
+}
