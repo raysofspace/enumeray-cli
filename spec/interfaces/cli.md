@@ -64,7 +64,7 @@ Use explicit `SHARE` or the saved workspace default. If both are missing exit 2.
 3. Reserve a fresh ID and optional `--name` alias, freeze the effective bytes and save transfer state. Report the local reference on stderr before network transfer in human mode. Upload only the snapshot. Persist the exact request and retry key before asking for acceptance.
 4. Save the receipt and print the local ID, alias, run path, server ID and selected version. Default completion is acceptance. `--wait` continues as `collect RUN --wait` and returns its result, including partial files.
 
-`submit --resume RUN` reopens the existing record. Only `--wait` and global options are compatible. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. A finalized local collection can be verified again. A new `submit` always allocates a different identity. [Recovery](../behaviour/recovery.md)
+After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Only `--wait` and global options are compatible. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. A finalized local collection can be verified again. A new `submit` always allocates a different identity. [Recovery](../behaviour/recovery.md)
 
 ### status
 
@@ -102,7 +102,7 @@ Require one accepted run. If execution is unfinished or the result is unfinalize
 
 Use UTF-8. Human progress and diagnostics go to stderr. Structured stdout uses one compact JSON object followed by LF for a finite operation, including `submit --wait`, `collect --wait` and `cancel --wait`. Only foreground `share`, `status --watch` and `logs --follow` use JSON Lines. Flush each live event immediately. Raw program streams never mix with structured output. Once `--json` is recognized, parse failures follow the same contract. Help and version are finite.
 
-Every record has `command` (command words separated by spaces), `event` and `data` (object). Finite commands use `result`, `pending`, `error` or `interrupted`. Live commands emit the listed events, then a final `result` on normal stream end or `error` / `interrupted` on failure or interruption when writable. A nonfatal `candidate_error` or `invitation_error` event during sharing leaves the loop active. Omit inapplicable optional fields. Paths are absolute local paths. Types with capitalized names refer to [OpenAPI components](openapi.yaml).
+Every record has `command` (command words separated by spaces), `event` and `data` (object). Finite commands use `result`, `pending`, `error` or `interrupted`. Live commands emit the listed events, then a final `result` on normal stream end or `error` / `interrupted` on failure or interruption when writable. A nonfatal `candidate_error` or `invitation_error` event during sharing carries the error fields and leaves the prior healthy loop active. A final `result` for a watch repeats the last status data. A final `result` for a log follower contains `closed: true` and the nullable `truncated_at` offset. Omit inapplicable optional fields. Paths are absolute local paths. Types with capitalized names refer to [OpenAPI components](openapi.yaml).
 
 | Command or event | Required data |
 | --- | --- |
@@ -111,7 +111,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
 | `submit` | `local_id, path, receipt` (Receipt). With wait also include the collect fields. |
 | `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. |
-| `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. |
+| `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |
 | `cancel` | `local_id, observation` (Run), including cancellation and outcome. |
 | `collect` | `local_id, observation, collection, path` and optional `export` path. Pending has the same fields with unfinished collection. |
 | `auth` operations | `service, signed_in` and, if signed in, `user_id, email`. |

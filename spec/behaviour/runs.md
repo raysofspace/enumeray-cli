@@ -4,7 +4,7 @@ Local preparation, server execution, cancellation, reporting and collection have
 
 ## Admission
 
-1. Authenticate the active account and check the operation scope. Parse a strictly bounded, well-formed request. Identify the logical mutation by account, operation and idempotency key. Compare the canonical original request before applying defaults. Serialize attempts for that key. Validate the original payload here and apply defaults only to new work.
+1. Authenticate the active account and check the operation scope. Parse a strictly bounded, well-formed request. Identify the logical mutation by account, operation and idempotency key. Compare the canonical original request before applying defaults. Serialize attempts for that key.
 2. On matching committed acceptance return the original Receipt before checking mutable access, active version, lease or input expiry. A changed request under the same key conflicts. An expired run returns `run_expired`. Never create another run in either case.
 3. For a fresh request recheck private access, exact active version, ready worker and unexpired lease. Apply declared defaults, validate the effective object, slots and the caller's verified immutable input references. Lock against access changes, activation, lease closure and cleanup through commit. Reject a stale version, even if its interface is identical.
 4. Commit the pin, effective input record, file attachments, queue row and immutable receipt together. A lost response is recovered via step 2. Before commit there is no accepted run and invalid submissions consume no execution capacity.
