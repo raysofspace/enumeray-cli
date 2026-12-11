@@ -7,6 +7,14 @@ satisfy documented requirements. Backward compatibility with first-generation
 interfaces, data structures, commands and internal abstractions is outside the
 scope of the rewrite unless explicitly specified.
 
+## Resume work
+
+Check the current branch, local edits and open PRs first. When working in a
+service checkout, read its `AGENTS.md`, `PROGRESS.md` and the next milestone
+in `ROADMAP.md` on v2. Check the service's recorded public pin against this
+checkout. Keep delivery status in that one progress record. For standalone
+public changes, use the requested feature and its catalogue evidence here.
+
 ## Start with the specification
 
 The [specification](spec/README.md) is the primary product artefact for developers

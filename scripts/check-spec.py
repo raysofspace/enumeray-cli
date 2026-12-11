@@ -54,9 +54,11 @@ def read_json(path):
 
 
 def check_links(root):
-    files = [root / name for name in ("README.md", "AGENTS.md", "CONTRIBUTING.md")]
-    files.extend((root / "spec").rglob("*.md"))
-    for source in files:
+    files = {root / name for name in ("README.md", "AGENTS.md", "CONTRIBUTING.md")}
+    # Include top-level planning documents in a paired checkout as well.
+    files.update(root.glob("*.md"))
+    files.update((root / "spec").rglob("*.md"))
+    for source in sorted(files):
         prose = re.sub(r"^```.*?^```", "", source.read_text(), flags=re.S | re.M)
         for link in re.findall(r"\[[^\]]+\]\(([^)]+)\)", prose):
             url = urlsplit(link)
