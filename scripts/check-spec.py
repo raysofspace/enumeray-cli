@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Check the public specification and fixtures offline, without executing example code."""
+
+import argparse
+import hashlib
+import json
+import re
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+import yaml
+from jsonschema import Draft202012Validator as Validator, FormatChecker
+from openapi_spec_validator import validate as validate_openapi
+from referencing import Registry
+from referencing.jsonschema import DRAFT202012
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = ROOT / "spec"
+INTERFACES = SPEC / "interfaces"
+API = INTERFACES / "openapi.yaml"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"Duplicate key {key!r}")
+        result[key] = value
+    return result
+
+
+class UniqueLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        return unique_pairs(self.construct_pairs(node, deep=deep))
+
+
+def reject_constant(token):
+    raise ValueError(f"Invalid JSON number {token}")
+
+
+def parse_json(text):
+    return json.loads(text, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+
+
+def read_json(path):
+    try:
+        return parse_json(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+def check_links(root):
+    files = [root / name for name in ("README.md", "AGENTS.md", "CONTRIBUTING.md")]
+    files.extend((root / "spec").rglob("*.md"))
+    for source in files:
+        prose = re.sub(r"^```.*?^```", "", source.read_text(), flags=re.S | re.M)
+        for link in re.findall(r"\[[^\]]+\]\(([^)]+)\)", prose):
+            url = urlsplit(link)
+            if url.scheme in {"http", "https", "mailto"}:
+                continue
+            target = (source.parent / unquote(url.path)).resolve() if url.path else source
+            error = f"{source.relative_to(root)} has a broken link to {link}"
+            require(target.is_relative_to(root) and target.exists(), error)
+            if url.fragment:
+                headings = re.findall(r"^#{1,6} (.+)$", target.read_text(), re.M)
+                anchors = {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings}
+                require(unquote(url.fragment) in anchors, error)
+
+
+def check_features():
+    catalogue = (SPEC / "FEATURES.md").read_text()
+    acceptance = (SPEC / "verification/acceptance.md").read_text()
+    rows = re.findall(r"^\| ([A-Z]+-\d+) \| (.+?) \| (.+?) \| (.+?) \|$", catalogue, re.M)
+    cases = re.findall(r"^#### ([A-Z]+-\d+)$", acceptance, re.M)
+    ids = {feature for feature, *_ in rows}
+    require(ids and len(rows) == len(ids), "Missing or duplicate feature IDs")
+    require(len(cases) == len(ids) and set(cases) == ids, "Feature and acceptance IDs differ")
+    require(f"**{len(ids)} capabilities**" in catalogue, "Incorrect feature count")
+    for feature, contract, case, status in rows:
+        require(case == f"[Case](verification/acceptance.md#{feature.lower()})", feature)
+        require(status in {"Proposed", "Specified", "Implemented", "Verified", "Deferred", "Retired"},
+                f"{feature} has unknown status {status}")
+        title = contract.replace("](", "](../")
+        heading = f"#### {feature}\n\n**{title}**\n\n"
+        require(heading in acceptance, f"{feature} links to different contracts")
+        body = acceptance.split(heading)[1].split("\n#")[0]
+        require(body.strip() and not body.startswith("#"), f"Empty case for {feature}")
+    print(f"Checked public links and {len(ids)} feature/acceptance pairs")
+
+
+def references(node):
+    if isinstance(node, dict):
+        if "$ref" in node:
+            yield node["$ref"]
+        for child in node.values():
+            yield from references(child)
+    elif isinstance(node, list):
+        for child in node:
+            yield from references(child)
+
+
+def contracts():
+    api = yaml.load(API.read_text(), Loader=UniqueLoader)
+    schemas = {p: read_json(p) for p in (INTERFACES / "schemas").glob("*.schema.json")}
+    documents = {API: api, **schemas}
+    registry = Registry().with_resources(
+        (path.as_uri(), DRAFT202012.create_resource(doc)) for path, doc in documents.items()
+    )
+    # Resolve every reference locally before passing the document to OpenAPI tooling.
+    for path, doc in documents.items():
+        resolver = registry.resolver(path.as_uri())
+        for ref in references(doc):
+            resolver.lookup(ref)
+    validate_openapi(api, base_uri=API.as_uri())
+
+    methods = {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
+    operations = {}
+    for route, item in api["paths"].items():
+        for method in methods.intersection(item):
+            operation = item[method]
+            name = operation["operationId"]
+            require(name and name not in operations, f"Duplicate or empty operationId {name}")
+            require(operation["security"] and all(operation["security"]), f"Missing auth on {name}")
+            operations[name] = f"{method.upper()} {route}"
+    guide = (INTERFACES / "api.md").read_text()
+    for signature in operations.values():
+        require(f"`{signature}`" in guide, f"HTTP reference omits {signature}")
+
+    def validator(uri):
+        return Validator({"$ref": uri}, registry=registry, format_checker=FormatChecker())
+
+    for schema in schemas.values():
+        Validator.check_schema(schema)
+    components = api["components"]["schemas"]
+    for name, schema in components.items():
+        Validator.check_schema(schema)
+        for example in schema.get("examples", []):
+            validator(f"{API.as_uri()}#/components/schemas/{name}").validate(example)
+    print(f"Checked {len(operations)} operations, {len(components)} API schemas and local references")
+    return {path.name: validator(path.as_uri()) for path in schemas}, components
+
+
+def check_projects(validators):
+    manifests = sorted((SPEC / "examples").glob("*/author/publication.json"))
+    guide = (SPEC / "examples/README.md").read_text()
+    documented = set(re.findall(r"\]\(([\w-]+)/author/publication\.json\)", guide))
+    require(documented and documented == {p.parents[1].name for p in manifests},
+            "The example guide and publication directories disagree")
+    for manifest in manifests:
+        project = read_json(manifest)
+        validators["publication.schema.json"].validate(project)
+        contract = project["inputs"]["parameters"]
+        Validator.check_schema(contract)
+        require(set(contract.get("required", [])) <= contract["properties"].keys(), manifest)
+        values = {}
+        for name, prop in contract["properties"].items():
+            if "default" in prop:
+                Validator(prop).validate(prop["default"])
+                values[name] = prop["default"]
+        case = manifest.parents[1]
+        inputs = case / "recipient/inputs"
+        raw = read_json(inputs / "parameters.json")
+        require(isinstance(raw, dict), f"Invalid parameter object in {inputs}")
+        values.update(raw)
+        Validator(contract).validate(values)
+        for directory, slots in ((inputs, project["inputs"]["files"]),
+                                 (case / "expected", project["outputs"])):
+            names = {path.name for path in directory.iterdir()}
+            if directory == inputs:
+                names.discard("parameters.json")
+            require(names <= slots.keys(), f"Undeclared entries in {directory}")
+            for name, slot in slots.items():
+                if name in names or slot.get("required", True):
+                    path = directory / name
+                    is_dir = slot.get("kind") == "directory"
+                    require(path.is_dir() if is_dir else path.is_file(), f"Invalid slot {path}")
+    print(f"Checked {len(manifests)} publications, parameter defaults and example slots")
+
+
+def check_meter(validators, components):
+    case = SPEC / "examples/meter-readings"
+    publication = read_json(case / "author/publication.json")
+    smoke = case / "author" / publication["smoke_test"]
+    inputs = case / "recipient/inputs"
+    record = read_json(SPEC / "verification/meter-run.json")
+    schema = validators["run.schema.json"]
+    schema.validate(record)
+    prepared = dict(record, phase="prepared", receipt=None, observation=None, collection="absent")
+    frozen = dict(prepared, phase="frozen", request=None)
+    schema.validate(prepared)
+    schema.validate(frozen)
+    for malformed in (dict(frozen, request=record["request"]), dict(prepared, collection="verified"),
+                      dict(record, receipt=None), dict(record, observation=None)):
+        require(not schema.is_valid(malformed), "Run schema accepted an inconsistent phase")
+
+    for key, name in (("request", "Submission"), ("receipt", "Receipt"), ("observation", "Run")):
+        require(record[key] in components[name]["examples"], f"Meter {name} example drift")
+        for field in ("version_id", "share"):
+            require(record[key][field] == record[field], f"Meter {key} has a different {field}")
+    for key in ("run_id", "accepted_at"):
+        require(record["observation"][key] == record["receipt"][key], f"Meter {key} mismatch")
+
+    guide = (INTERFACES / "api.md").read_text().split("## Meter exchange", 1)[1]
+    blocks = re.findall(r"^```json\n(.*?)^```", guide, re.S | re.M)
+    examples = [parse_json(block) for block in blocks]
+    require(record["request"] in examples and record["receipt"] in examples,
+            "HTTP meter exchange differs from the reference run")
+    require(record["idempotency_key"] in guide, "Meter exchange has a different retry key")
+
+    params = read_json(inputs / "parameters.json")
+    require(params == record["parameters"] == record["request"]["parameters"] == {"max_kwh": 120},
+            "Unexpected meter threshold")
+    contract = publication["inputs"]["parameters"]
+    require(contract["properties"]["max_kwh"]["default"] == 100, "Unexpected meter default")
+    require(not validators["publication.schema.json"].is_valid(dict(publication, entrypoint="../run")),
+            "Publication schema accepted a path outside the project")
+    for invalid in ({"max_kwh": -1}, {"max_kwh": "120"}, {"unknown": True}):
+        require(not Validator(contract).is_valid(invalid), f"Meter declaration accepted {invalid}")
+    require((case / "expected/exceptions.csv").read_bytes() == b"meter_id,kwh\nM-02,143\n",
+            "The 120 kWh report must contain only M-02,143")
+    for fixture, source in ((smoke / "inputs", inputs), (smoke / "expected", case / "expected")):
+        require({p.name for p in fixture.iterdir()} == {p.name for p in source.iterdir()},
+                f"Trial inventory differs at {fixture}")
+        for path in source.iterdir():
+            require(path.read_bytes() == (fixture / path.name).read_bytes(), f"Trial differs at {path}")
+
+    def file_entry(path):
+        content = path.read_bytes()
+        return dict(kind="file", path=path.name, size=len(content),
+                    sha256=hashlib.sha256(content).hexdigest())
+
+    require(record["inputs"] == [file_entry(inputs / "readings.csv")], "Meter snapshot drift")
+    result = record["observation"]["result"]
+    require(result["complete"] and record["collection"] == "verified", "Incomplete meter result")
+    for entries, path in ((record["request"]["entries"], inputs / "readings.csv"),
+                          (result["entries"], case / "expected/exceptions.csv")):
+        entry, = entries
+        require(entry == dict(file_entry(path), blob_id=entry["blob_id"]), f"Digest drift for {path}")
+    print("Checked meter files, trial, request, receipt, outcome and invalid records")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--links-root", type=Path, help="Also check a companion specification tree")
+    args = parser.parse_args()
+    check_links(ROOT)
+    if args.links_root:
+        check_links(args.links_root.resolve())
+    check_features()
+    validators, components = contracts()
+    check_projects(validators)
+    check_meter(validators, components)
