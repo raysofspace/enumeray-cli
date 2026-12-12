@@ -15,7 +15,7 @@ submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
        [--invite-file PATH] [--expect-version VERSION_ID]
        [--wait [--require-success]]
 submit --resume RUN [--wait [--require-success]]
-status [RUN] [--watch]
+status [RUN] [--watch | --outputs]
 logs [RUN] [--follow] [--stream stdout|stderr|all]
 cancel [RUN] [--wait]
 collect [RUN] [--output DIR] [--wait]
@@ -96,6 +96,13 @@ Without a target, list every local run in directory order, including interrupted
 
 `--watch` requires one accepted run. Emit the initial observation and changes until terminal execution. Do not wait for final files. Use the same rule for an already terminal run. Ctrl+C ends observation only.
 
+`--outputs` selects one run using the normal `RUN` rules and adds its finalized
+output inventory to the human-readable status. Show whether the result is
+complete and list each path and kind in manifest order, with the size in bytes
+for each file. Report a finalized empty inventory explicitly. When a result is
+pending, report that status and finish the observation. Use run metadata
+without downloading file contents. Apply the usual stale observation rules.
+
 ### logs
 
 Require one accepted run. Replay retained bytes in service order. Default `--stream all` forwards stdout and stderr separately, with diagnostics clearly distinguished. The other selectors emit only the selected stream to its corresponding descriptor. Without `--follow`, drain through the initial high-water mark. `--follow` continues to terminal execution and closed streams. Resume disrupted reads by cursor. Report missing history explicitly. Ctrl+C ends following only. [Log semantics](../behaviour/logging.md)
@@ -134,7 +141,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
 | `submit` | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. |
-| `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. |
+| `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response with the inventory in `observation.result`. |
 | `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |
 | `cancel` | `local_id, observation` (Run), including cancellation and outcome. |
 | `collect` | `local_id, observation, collection, path` and optional `export` path. Pending has the same fields with unfinished collection. |

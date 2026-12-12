@@ -55,11 +55,12 @@ enumeray submit --name comparison --set max_kwh=120
 enumeray status
 enumeray logs baseline --follow
 enumeray cancel comparison --wait
+enumeray status comparison --outputs
 enumeray collect comparison --wait
 enumeray collect baseline --output baseline-export --wait
 ```
 
-Use a job with the corresponding parameter. Stop following with Ctrl+C to issue another command. Cancellation can race with completion. Inspect the actual outcome and result completeness. Each run keeps its own inputs and outputs. A bare `collect` now requires a target.
+Use a job with the corresponding parameter. Stop following with Ctrl+C to issue another command. Cancellation can race with completion. Inspect the actual outcome and result completeness. `status comparison --outputs` shows the available paths and file sizes before collection. It reports pending if the result inventory is still being prepared after execution ends. Each run keeps its own inputs and outputs. A bare `collect` now requires a target.
 
 ## Recover a disruption
 

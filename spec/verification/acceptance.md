@@ -163,6 +163,16 @@ exits 2 before network mutation.
 
 Parse every finite invocation as exactly one JSON object and live output one event at a time, including non-UTF-8 logs. Exercise exits 0, 1, 2, 3 and 130. Watch a failed program to terminal state. The status command succeeds and the run reports failure. Supplying `--require-success` without `--wait` exits 2 before mutation for fresh and resumed submissions.
 
+Inspect a single accepted run with `status RUN --outputs` before and after
+result finalization. Require a pending indication before finalization. For a
+finalized incomplete result, compare every retained entry's path, kind and file
+size in manifest order, including a zero-byte file and an empty directory.
+Require the incomplete indication. Verify that a finalized empty result is
+reported as empty. In JSON, compare the selected run's `observation.result`
+with the service manifest. Observe zero blob requests and zero files created
+in the output directory during inspection. Require exit 2 if `--watch` and
+`--outputs` are combined.
+
 #### CL-06
 
 **[Resume an ambiguous submission](../behaviour/recovery.md)**
