@@ -22,10 +22,13 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
 2. As the recipient, redeem with `enumeray access accept --invite-file PATH`,
    inspect with `enumeray describe SHARE` and scaffold with `enumeray init SHARE`.
    Confirm that the description gives the input file name, CSV header, units
-   and report semantics. Use only the published guidance and raw readings to
-   write the three input rows in order.
+   and report semantics. Require `init` to show that description with line
+   breaks intact, including the two-reading CSV, submit command and expected
+   report. Verify that `inputs/readings.csv` is an empty template. Use the
+   guidance and raw readings to fill it with all three readings in order.
 3. Run `enumeray submit --set max_kwh=120 --wait`. Require one new run with
-   `state: "succeeded"`, `result.complete: true` and `collection: "verified"`. Compare
+   `state: "succeeded"`, `result.complete: true` and `collection: "verified"`.
+   Check the frozen input CSV contains all three readings in order. Compare
    `outputs/exceptions.csv` byte for byte with the [reference report](../examples/meter-readings/expected/exceptions.csv).
    Require the header `meter_id,kwh` and only the data row `M-02,143`, each
    terminated by LF.
@@ -94,7 +97,7 @@ Try a private description, run log, result blob, upload part and worker claim as
 
 **[Inspect and initialize](../interfaces/cli.md#init)**
 
-Use the [first run from raw readings](#first-run-from-raw-readings) to inspect the published instructions and scaffold the input. Describe the offline meter version after access is granted. Initialize twice over a user-edited file. Preserve existing bytes and defaults, identify missing values, leave optional slots absent and create zero runs. A conflicting binding fails before any write.
+Use the [first run from raw readings](#first-run-from-raw-readings) to verify that `init` displays the published worked example alongside the templates and creates an empty input file. Describe the offline meter version after access is granted. Initialize twice over a user-edited file. Preserve existing bytes and defaults, identify missing values, leave optional slots absent and create zero runs. A conflicting binding fails before any write.
 
 #### CL-02
 

@@ -53,6 +53,10 @@ Read the current authorized description including reference, version, name, avai
 
 Fetch the description and prepare `PATH` or `.`. Create missing parents, default binding, `inputs/`, a JSON object of available defaults, empty required directory templates and empty required file templates. Report created and preserved paths and inputs to fill. Empty files are valid data, so always draw attention to placeholders. Skip optional slots. Preflight incompatible bindings, unsafe paths and file/directory conflicts. Preserve existing editable bytes even if validation will later fail. Repetition is safe. No run is created.
 
+On successful initialization, include the nonempty `description` from the
+version used to prepare the workspace in the human-readable report. Keep its
+line breaks so recipients can copy worked examples.
+
 ## Submission
 
 ### submit

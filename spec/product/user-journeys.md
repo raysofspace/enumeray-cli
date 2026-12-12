@@ -21,15 +21,16 @@ The CLI redeems the invitation, describes the active version, validates and free
 
 ## Start with an empty workspace
 
-Lee has meter IDs and readings in kWh. After redeeming the invitation, Lee reads the published instructions and scaffolds a workspace.
+Lee has meter IDs and readings in kWh. After redeeming the invitation, Lee scaffolds a workspace.
 
 ```sh
 enumeray access accept --invite-file PATH
-enumeray describe SHARE
 enumeray init SHARE experiment
 ```
 
-Use the header and units shown by `describe` to fill `experiment/inputs/readings.csv`.
+The initialization report shows the meter project's description, a two-reading
+CSV example, the submit command and the expected report. Use the example's
+header and units to fill `experiment/inputs/readings.csv` with your own readings.
 For readings of 82, 143 and 110 kWh from M-01, M-02 and M-03 respectively, the
 default threshold of 100 selects M-02 and M-03. Repeating `init` preserves
 Lee's edits. To use a threshold of 120 kWh for one run, submit with an override.

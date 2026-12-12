@@ -42,9 +42,10 @@ Validate with [publication.schema.json](schemas/publication.schema.json) and the
 Use `description` to explain how an invited recipient can prepare their own
 data and interpret the outputs. For files with a required format, give the
 headers, units and conventions a recipient needs. Explain how the main
-parameters affect the result. The [meter publication](../examples/meter-readings/author/publication.json)
-shows this guidance. `enumeray describe SHARE` presents the text for the active
-version.
+parameters affect the result. A short worked example can show synthetic input,
+a submit command to run from the initialized workspace and the expected output.
+`enumeray describe SHARE` presents the text for the active version. `enumeray init SHARE`
+shows it alongside the paths it prepares. See the [meter publication](../examples/meter-readings/author/publication.json).
 
 ## Stage a candidate
 
