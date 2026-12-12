@@ -64,7 +64,20 @@ Use a job with the corresponding parameter. Stop following with Ctrl+C to issue 
 
 ## Upgrade without disturbing existing work
 
-The author changes source, starts the candidate from the same project and checks its trial. A failed trial preserves the active pointer. A successful activation selects the new version for subsequent requests. Previously accepted work uses its original release. If a submission loses the activation race before acceptance, inspect the new description and make a fresh submission explicitly.
+The author changes source, starts the candidate from the same project and checks its trial. A failed trial preserves the active pointer. A successful activation selects the new version for subsequent requests. Previously accepted work uses its original release.
+
+A recipient can inspect the active version and require that version for a fresh run.
+
+```sh
+enumeray describe SHARE
+enumeray submit SHARE --expect-version VERSION_ID --wait
+```
+
+Use the `version_id` from the description. If the CLI reports a version mismatch,
+inspect the current description. To run the new version, use its ID in
+a fresh submission from the same workspace. Edit inputs that no longer fit,
+including any values written to `parameters.json` by an earlier `init`. Running
+`init` again can add missing templates and preserves existing files.
 
 ## Operate a site
 

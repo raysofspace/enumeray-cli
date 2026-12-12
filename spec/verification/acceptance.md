@@ -71,7 +71,18 @@ Change one expected LF to CRLF, then separately add an extra output and exceed t
 
 **[Activate conditionally and pin work](../behaviour/sharing.md#activation-and-availability)**
 
-Pause one accepted run before claim and one after launch. Activate a changed release and race a stale activation. The stale attempt conflicts. Both accepted runs use the first digest. The next fresh run uses the new one.
+Pause one accepted run before claim and one after launch. Record the first
+version ID from `describe`. In a recipient workspace with valid file inputs,
+start a fresh submission requiring that version. Pause it after the input
+uploads verify and before admission. Activate a changed release with the same
+input contract and race a stale activation. The stale activation conflicts.
+Both accepted runs use the first digest. Release the paused submission and
+require `409 version_changed` with no accepted run for that request.
+
+From the same workspace, try a fresh submission expecting the first version
+again. Verify exit 1, both version IDs in the diagnostic and zero new uploads
+or runs. Run again with the newly active version's ID and the existing inputs.
+Require acceptance pinned to the new version.
 
 #### AC-01
 
@@ -123,6 +134,14 @@ Omit the threshold, then override it twice, ending at 120. Verify canonical valu
 **[Submit and collect in one command](../interfaces/cli.md#submit)**
 
 Execute the [canonical meter journey](#canonical-meter-journey) with no `init`. Observe the publisher notice before any upload, including when `submit` redeems the invitation. Compare the exact receipt, snapshot and output bytes. Repeat without SHARE. The second ID and key differ. With a saved default, an explicit alternate share changes only its own run. In a separate empty workspace, complete the [first run from raw readings](#first-run-from-raw-readings) using the published instructions.
+
+From a workspace with valid inputs, submit with `--expect-version` and a
+well-formed UUID that differs from the active version ID. Require exit 1 and
+`version_changed` with both IDs in the diagnostic. In JSON, require
+`retryable: false`. Check that the mismatch creates zero local runs, uploads
+or accepted runs. Repeat with the ID from `describe` and require that version
+in the receipt. An invalid UUID or use of `--expect-version` with `--resume`
+exits 2 before network mutation.
 
 #### CL-05
 
