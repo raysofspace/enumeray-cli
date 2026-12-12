@@ -6,7 +6,7 @@
 
 1. Hold the exclusive local worker lock. Load the private binding, immutable releases, trial and per-run journals. Persist a fresh random lease UUID before acquiring an exclusive 60-second lease with `ready=false`. A second session cannot displace a live lease. Retry an ambiguous acquisition with the same UUID. An expired or explicitly released lease ID cannot be revived.
 2. Use the share's [saved waiting-run limit](../interfaces/api.md#configure-the-waiting-run-limit), applying any requested change when acquiring the lease. Renew at 20-second intervals, including during transfers and trials. Use the server clock for validity. Stop new actions if the last confirmed lease might have expired, including clock uncertainty. The service fences stale sessions by checking worker, share, lease ID and expiry on every protected operation and transaction commit.
-3. Reconcile **all pages** of assigned work, including terminal runs with pending deliveries. For each, compare the pinned release digest, run and assignment IDs, execution journal, last revision, log offset and result status. Reconcile any locally journaled assignment absent from the list by inspecting it directly. Resume supervision, transfer or reporting. A lost claim reply with an intact, continuous host launch ledger and no intent proves the program never started. Complete that original assignment. A missing, truncated or contradictory ledger cannot supply this proof. Treat a possibly launched assignment with lost evidence as uncertain. Never reassign it or create a fresh launch merely because the host restarted.
+3. Reconcile **all pages** of assigned work, including terminal runs with pending deliveries. For each, compare the pinned release digest, run and assignment IDs, execution journal, last revision, log offset and result status. Reconcile any locally journaled assignment absent from the list by inspecting it directly. Resume supervision, transfer or reporting. Use the [recovery evidence rules](#recover-from-a-restored-worker-journal) to establish whether a recovered assignment can make its first launch, including after a lost claim reply.
 4. Once prior responsibilities have a safe disposition or explicit unknown state, set `ready=true` when the staged active release and its runtime have passed the [restart checks](sharing.md#publish-an-update). For first publication establish readiness before activation, with no active pointer until commit. Keep a suspect worker unready if local fencing, storage or identity cannot be trusted. A recovering lease may finish old assignments while unready.
 5. Poll for work only when there is room under the [parallel job limit](#parallel-job-limit). Claim the oldest eligible queued run by acceptance time and UUID. Commit assignment before replying. An empty poll returns 204. Back off with jitter, independently from lease renewals. Reconcile an ambiguous claim before another claim.
 6. For a new assignment, persist its receipt and prepared workspace before launching. Follow the [execution contract](../interfaces/execution.md). Re-read assignment and cancellation before the launch decision. Serialize each decision under the local run lock. Report execution revisions, log offsets and final inventory independently. If the service has marked an assignment unknown, send a new revision with fresh evidence even when the worker still observes its previous local state. A recovered assignment can replay a report, never a possible launch.
@@ -22,6 +22,31 @@ Use one limit for the bound share across its recipients, releases and execution 
 On restart, reconcile every page of assignments and the trial journals before making a new claim or starting a trial. Count all nonterminal assignments and trials whose execution may still be live. If the owner lowers the limit below the occupied count, continue supervising the existing work and wait for the count to fall below the limit before using another slot.
 
 A full worker continues to renew its lease, supervise its jobs and deliver logs and results. Apply the normal [admission rules](runs.md#admission) independently of available slots. Unassigned accepted runs wait in the service queue and use slots only after claim.
+
+## Recover from a restored worker journal
+
+Use the [operator procedure](recovery.md#operator-reconciliation) before
+starting a worker on restored state. A readable snapshot can establish the
+recorded identity and the events it contains. Before using a missing
+intent to authorize a first launch, establish that trusted launch history
+covers the original claim through the fencing of any earlier launch
+authority. Treat any in-flight launch from that interval as possible until
+it is resolved. For a known restore or any unverified interval, establish
+coverage using evidence independent of the copy.
+
+* If a surviving supervisor or author-controlled execution record identifies
+  the original execution, resume supervision or replay its terminal
+  evidence. Match it to the service, worker, run, assignment and pinned
+  release before acting.
+* If reliable evidence establishes that the program never started and a
+  previous worker can no longer start it, continue the original first launch
+  only under its normal lease and cancellation checks. A complete independent
+  launch record covering the relevant interval can supply that proof. Use
+  the existing finalization rule for a definitive launch failure.
+* If the evidence is inconclusive, report `unknown` for unfinished work.
+  Preserve the assignment, release pin, pending cancellation and occupied
+  job slot. Tell the owner which run needs evidence. Use the confirmed
+  service outcome for terminal work and reconcile its pending delivery.
 
 ## Draining on shutdown
 
@@ -57,4 +82,4 @@ On immediate detach, stop claiming and launching, close admission by releasing t
 
 On lost authority stop new launches and remote writes. Preserve local observation and logs. A replacement session may recover the same worker's assigned runs after fencing the prior lease. Lease expiry alone neither cancels work nor proves failure. Guard against the old process continuing locally using a host lock and one durable per-run launch decision. A copied state directory is never a second valid authority.
 
-The service cannot reconstruct missing host evidence. An operator must restore the matching journal and immutable release or reconcile from definitive process or scheduler records. Quarantine contradictions, retaining the unknown observation and the original execution identity.
+Use the [restoration evidence rules](#recover-from-a-restored-worker-journal) when the host launch history is incomplete. Quarantine contradictions, retaining the unknown observation and the original execution identity.

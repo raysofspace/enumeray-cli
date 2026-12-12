@@ -81,6 +81,29 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
    and files. Repeat with a higher revision that changes a finalized
    result. An identical observation at the saved revision is safe to replay.
 
+## Recover from a worker-state backup
+
+1. Hold an accepted assignment just before its launch intent is written.
+   Snapshot the private state with the original binding, journal and release.
+   Release the launch barrier and count one real start independently of the
+   snapshot. Fence the sharing worker and keep the original supervisor and
+   execution workspace available independently of the snapshot.
+2. Restore the readable snapshot using the operator procedure. Withhold
+   the independent execution evidence during reconciliation. Require
+   `unknown` under the original assignment and release, and an owner
+   diagnostic naming the affected run. Restart again with the same evidence
+   gap. Require the total launch count to remain one. With a one-slot
+   worker, require a second accepted run to remain unassigned while the
+   original execution is unresolved.
+3. Reveal the independently verified record for the running execution.
+   Require reattachment to that execution and normal delivery of its
+   terminal outcome, logs and verified files. Check one assignment and
+   one launch overall.
+4. Repeat with a separate run and independent evidence covering the interval
+   from its claim through fencing and establishing that the program never
+   started. Require a single first launch under the original assignment.
+   Check that the proof is evaluated before the launch decision.
+
 ## External execution journey
 
 Use a bounded job in a real environment chosen by the author. Run the
@@ -428,6 +451,9 @@ during recovery. Observe the saved limit and no further claim while the first
 assignment may still be running. Confirm its termination and check that the
 queued run can be claimed while result delivery is pending.
 
+Run the [worker-state backup case](#recover-from-a-worker-state-backup) with an
+older readable journal and independently held execution evidence.
+
 #### WK-03
 
 **[Finish accepted runs before shutdown](../behaviour/workers.md#draining-on-shutdown)**
@@ -476,6 +502,7 @@ Try missing Python, a mismatched minor and a changed interpreter after activatio
 **[Supervise interrupted local work](../interfaces/execution.md#local-execution)**
 
 Disconnect the CLI after started.txt appears, edit the candidate into an invalid manifest and restart. Recover the original process and logs, allow cancellation, deliver its result exactly once and keep serving the last valid release. Simulate a reused PID and observe no signal to the unrelated process.
+Recover a live direct process in the [worker-state backup case](#recover-from-a-worker-state-backup).
 
 #### EX-04
 
@@ -496,6 +523,11 @@ With `--max-parallel 1`, accept two jobs. Keep the first job queued in the
 external scheduler, then report unknown. Confirm the second remains unassigned
 through both observations. Confirm the first job has ended and observe one
 launcher invocation for the second after the terminal report commits.
+
+Repeat the unknown and recovery parts of the [worker-state backup case](#recover-from-a-worker-state-backup)
+with a controlled author launcher. Expose a matching job through the
+original run's hooks after an inconclusive lookup. Require exactly one
+backend submission and recovery of that job.
 
 #### EX-05
 

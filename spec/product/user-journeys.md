@@ -242,6 +242,16 @@ a fresh submission from the same workspace. Edit inputs that no longer fit,
 including any values written to `parameters.json` by an earlier `init`. Running
 `init` again can add missing templates and preserves existing files.
 
+## Recover a run after restoring worker state
+
+An author restores a disk snapshot taken after an assignment was received
+and before its program launched. The program later started, so the restored
+journal's missing launch entry leaves the outcome uncertain. The author
+recovers a surviving execution record for the same assignment and the worker
+resumes observation. If the evidence is inconclusive, the recipient sees
+`unknown` and the assignment stays bound to its original run.
+[Recovery procedure](../behaviour/recovery.md#operator-reconciliation)
+
 ## Operate a site
 
 An operator provisions HTTPS, identity, durable metadata and private object storage. The site author obtains permission to run on a submission host, checks shared paths and scheduler accounting, and uses the [Slurm example](../examples/slurm/author/publication.json). The recipient uses the same workspace and commands. If accounting disappears, the operator correlates the persisted intent with actual scheduler records and restores visibility. Only confirmed evidence can close a run. Keep its state when evidence is inconclusive.

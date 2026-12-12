@@ -40,7 +40,7 @@ Record the absolute executable path in private state and its [portable identity]
 
 ## Local execution
 
-Without `hooks` the entrypoint **is the job**. It must remain attached until its work ends. Supervise its process group, preserve exit evidence and capture both logs through EOF. Persist a unique launch intent under the run identity before crossing the process-creation boundary. A detached durable supervisor records the actual process identity, start evidence and terminal outcome, so disconnecting the sharing CLI need not stop accepted work. On restart reconnect by this identity, including host boot and process start identity. A PID alone can be reused.
+Without `hooks` the entrypoint **is the job**. It must remain attached until its work ends. Supervise its process group, preserve exit evidence and capture both logs through EOF. Persist a unique launch intent under the run identity before crossing the process-creation boundary. A detached durable supervisor records the actual process identity, start evidence and terminal outcome, so disconnecting the sharing CLI need not stop accepted work. On restart reconnect by this identity, including host boot and process start identity. A PID alone can be reused. After restoring worker state, apply the [launch evidence rules](../behaviour/workers.md#recover-from-a-restored-worker-journal) before making any launch or cancellation decision.
 
 * If the worker proves the program never started and an authorized assignment remains, it may continue the original launch. If it sees a live supervisor, reattach. If it has a durable terminal record, replay the outcome, logs and result. If evidence cannot establish what ran, report `unknown` and preserve state for reconciliation. Never repeat an uncertain launch.
 * For a durable cancellation request, first check whether completion already won. Before launch, atomically prevent launch and confirm cancellation. For a live verified process group, request graceful termination, allow 10 seconds, recheck group identity and force termination of any remaining members. Confirm death and drain logs before recording cancellation. An interrupt of the sharing CLI closes admission independently.
@@ -69,7 +69,10 @@ rejected, preserve that proof under the original intent and return `failed`
 from `status`, including after restart. A local error proven to occur before
 the submission command could start is sufficient evidence. If submission may
 have taken place, a missing reply or empty backend lookup leaves the run
-`unknown` until there is definitive evidence.
+`unknown` until there is definitive evidence. When the wrapper or worker
+state was restored, apply the same [launch evidence rules](../behaviour/workers.md#recover-from-a-restored-worker-journal).
+Use the status hook to find evidence tied to the original run correlation.
+Verify the execution identity before directing cancellation or fetch to it.
 
 Run each hook from `work/` with **one** argument, the absolute `TOOL_RUN_DIR`, closed stdin, the same controlled environment and the same pinned release. Serialize hook calls for a run. Repeated calls must be safe. Hook diagnostics go to owner-only diagnostics. Reserve `status` stdout for its protocol. Bound each `status` and `cancel` call to 30 seconds and each `fetch` call to 120 seconds, subject to any shorter remaining trial deadline. Terminate an overrun hook, retaining all correlation records.
 
