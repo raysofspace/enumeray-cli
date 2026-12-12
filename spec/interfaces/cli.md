@@ -47,7 +47,7 @@ Use `PATH` or `.`. Require a trusted host and writable private state. Lock the p
 
 ### describe
 
-Read the current authorized description including reference, version, name, availability, cancellation capability, parameters, defaults, required slots and declared outputs. Show the version's [recipient guidance](publication.md#recipient-guidance) from `description`. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
+Read the current authorized description including reference, version, name, availability, cancellation capability, parameters, defaults, required slots and declared outputs. Show the publisher's verified email in human output. The JSON description includes the publisher's account ID and verified email. Show the version's [recipient guidance](publication.md#recipient-guidance) from `description`. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
 
 ### init
 
@@ -65,7 +65,7 @@ Use explicit `SHARE` or the saved workspace default. If both are missing exit 2.
 
 1. Select the active version. Read `inputs/` or `--inputs DIR`. A missing implicit root means empty inputs. An explicit missing directory is invalid. Parse optional `parameters.json` as a JSON object.
 2. Apply repeated `--set KEY=JSON` in argument order, splitting only at the first equals sign. Each value is one JSON scalar. Last assignment to a declared key wins. Example `--set 'label="trial A"'`. Apply missing defaults, reject unknowns and validate the [effective inputs](inputs-outputs.md).
-3. Reserve a fresh ID and optional `--name` alias, freeze the effective bytes and save transfer state. Report the local reference on stderr before network transfer in human mode. Upload only the snapshot. Persist the exact request and retry key before asking for acceptance.
+3. Reserve a fresh ID and optional `--name` alias, freeze the effective bytes and save transfer state. In human mode, report the local reference and the verified publisher email from the description used for this submission on stderr. Explain that inputs pass through the service to that publisher's worker. Flush the notice before the first upload request, or before submission when there are no files. Upload only the snapshot. Persist the exact request and retry key before asking for acceptance.
 4. Save the receipt and print the local ID, alias, run path, server ID and selected version. Default completion is acceptance. `--wait` continues as `collect RUN --wait` and returns its result, including partial files.
 
 After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Only `--wait` and global options are compatible. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. A finalized local collection can be verified again. A new `submit` always allocates a different identity. [Recovery](../behaviour/recovery.md)

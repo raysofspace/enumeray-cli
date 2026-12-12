@@ -53,7 +53,7 @@ paths:
         - {$ref: '#/components/parameters/SelectedVersion'}
       responses:
         '200':
-          description: Authorized version and current availability.
+          description: Authorized version, publisher identity and current availability.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Description'}
@@ -811,19 +811,42 @@ components:
             - {$ref: '#/components/schemas/Id'}
             - {type: 'null'}
     Description:
-      description: Read-only public projection for an authorized principal. Description defaults to an empty string.
+      description: Published contract, share owner identity and availability for an authorized principal.
       type: object
       additionalProperties: false
-      required: [share, name, version_id, online, description, inputs, outputs, can_cancel]
+      required: [share, name, version_id, publisher, online, description, inputs, outputs, can_cancel]
       properties:
         share: {$ref: '#/components/schemas/ShareRef'}
         name: {$ref: ./schemas/publication.schema.json#/$defs/label}
         version_id: {$ref: '#/components/schemas/Id'}
+        publisher:
+          description: The share owner's stable account ID and verified email from the service account record.
+          type: object
+          additionalProperties: false
+          required: [user_id, email]
+          properties:
+            user_id: {$ref: '#/components/schemas/Id'}
+            email: {$ref: '#/components/schemas/Email'}
         online: {type: boolean}
-        description: {type: string, maxLength: 4096}
+        description: {type: string, maxLength: 4096, default: ''}
         inputs: {$ref: ./schemas/publication.schema.json#/$defs/inputs}
         outputs: {$ref: ./schemas/publication.schema.json#/$defs/outputs}
         can_cancel: {type: boolean}
+      examples:
+        - share: sh_0123456789abcdef0123456789abcdef
+          name: Hello world
+          version_id: 550e8400-e29b-41d4-a716-446655440001
+          publisher:
+            user_id: 550e8400-e29b-41d4-a716-446655440010
+            email: owner@example.org
+          online: true
+          description: ''
+          inputs:
+            parameters: {type: object, properties: {}, additionalProperties: false}
+            files: {}
+          outputs:
+            hello.txt: {media_type: text/plain, required: true}
+          can_cancel: true
     Candidate:
       description: Only the contract and the release fingerprint cross the wire. The owner retains source and smoke
         fixtures.

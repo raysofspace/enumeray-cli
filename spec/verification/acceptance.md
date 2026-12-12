@@ -9,7 +9,7 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
 ## Canonical meter journey
 
 1. Use fresh copies of the [meter project and recipient workspace](../examples/README.md#meter-readings-and-defaults). Deny recipient access before redemption. As owner run `enumeray share . --with colleague@example.org`. Require a private file, successful staged trial and visible reference. The unrelated account cannot redeem the file.
-2. As recipient run `enumeray submit SHARE --invite-file PATH --wait` with the supplied `max_kwh` of 120. Expect exit 0, one accepted run, one execution, a complete result, verified local collection and no undeclared outputs.
+2. As recipient run `enumeray submit SHARE --invite-file PATH --wait` with the supplied `max_kwh` of 120. Require the human notice identifying the publisher and where the inputs go before the first upload request. Expect exit 0, one accepted run, one execution, a complete result, verified local collection and no undeclared outputs.
 3. Compare the entire CSV, including final LF, to [exceptions.csv](../examples/meter-readings/expected/exceptions.csv). The only data row is `M-02,143`. Validate [run.json](../interfaces/schemas/run.schema.json) and compare the semantic fields with the [reference record](meter-run.json), substituting runtime IDs and times. Recompute file sizes and hashes independently.
 4. Repeat with an empty parameter object and require both M-02 and M-03. Repeat with the original snapshot after an acceptance fault and verify the original input bytes and single run. Revoke the grant, confirm fresh denial and collect an existing run. Stop the worker and test offline admission separately as the owner.
 
@@ -89,7 +89,14 @@ Page through grants, rotate an unconsumed file and revoke a granted account. Old
 
 **[Enforce object-level privacy](../interfaces/api.md#principals-and-scopes)**
 
-Try a private description, run log, result blob, upload part and worker claim as unrelated users and as a worker for a different share. All are denied without exposing names, sizes or owner details. A grant alone confers no access to another recipient’s output.
+Use distinct verified emails and account UUIDs for the publisher and recipient.
+After the recipient redeems, require `Description.publisher` to match the
+publisher's account. Require the same private `404 not_found` before redemption,
+after revocation and for an unrelated user. Neither publisher value appears
+in the denial. Try a private description, run log, result blob, upload part
+and worker claim as unrelated users and as a worker for a different share.
+All are denied without exposing names, sizes or owner details. A grant alone
+confers no access to another recipient’s output.
 
 ### Recipient and workspace
 
@@ -97,7 +104,7 @@ Try a private description, run log, result blob, upload part and worker claim as
 
 **[Inspect and initialize](../interfaces/cli.md#init)**
 
-Use the [first run from raw readings](#first-run-from-raw-readings) to verify that `init` displays the published worked example alongside the templates and creates an empty input file. Describe the offline meter version after access is granted. Initialize twice over a user-edited file. Preserve existing bytes and defaults, identify missing values, leave optional slots absent and create zero runs. A conflicting binding fails before any write.
+Use the [first run from raw readings](#first-run-from-raw-readings) to verify that `init` displays the published worked example alongside the templates and creates an empty input file. Describe the offline meter version after access is granted. Check the publisher's verified email in human output and both publisher fields in JSON. Initialize twice over a user-edited file. Preserve existing bytes and defaults, identify missing values, leave optional slots absent and create zero runs. A conflicting binding fails before any write.
 
 #### CL-02
 
@@ -115,7 +122,7 @@ Omit the threshold, then override it twice, ending at 120. Verify canonical valu
 
 **[Submit and collect in one command](../interfaces/cli.md#submit)**
 
-Execute the [canonical meter journey](#canonical-meter-journey) with no `init`. Compare the exact receipt, snapshot and output bytes. Repeat without SHARE. The second ID and key differ. With a saved default, an explicit alternate share changes only its own run. In a separate empty workspace, complete the [first run from raw readings](#first-run-from-raw-readings) using the published instructions.
+Execute the [canonical meter journey](#canonical-meter-journey) with no `init`. Observe the publisher notice before any upload, including when `submit` redeems the invitation. Compare the exact receipt, snapshot and output bytes. Repeat without SHARE. The second ID and key differ. With a saved default, an explicit alternate share changes only its own run. In a separate empty workspace, complete the [first run from raw readings](#first-run-from-raw-readings) using the published instructions.
 
 #### CL-05
 

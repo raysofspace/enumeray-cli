@@ -6,7 +6,7 @@ The working examples live in [examples](../examples/README.md). Commands in this
 
 1. The author runs the [meter program](../examples/meter-readings/author/publication.json) locally and confirms the fixture. They install any dependencies and give the worker a dedicated, writable state location.
 2. In `meter-readings/author/`, run `enumeray share . --with lee@example.org`. Enumeray stages only declared files, tests the candidate, activates it and prints a reference and private invitation path. Keep the process running.
-3. Send Lee the reference and the invitation file through a private channel. The file is a secret. If creation fails after activation, use `enumeray access invite SHARE lee@example.org` in another terminal. Inspect the active version before retrying.
+3. Send Lee the reference and the invitation file through a private channel. The file is a secret. Granted recipients can see the publisher's verified email. If creation fails after activation, use `enumeray access invite SHARE lee@example.org` in another terminal. Inspect the active version before retrying.
 4. An unrelated account trying the reference or file receives no interface or run access. The owner can inspect `enumeray access list SHARE` and revoke a pending or accepted invitation with `enumeray access revoke SHARE lee@example.org`.
 
 ## Run with existing inputs
@@ -17,7 +17,7 @@ Lee has `inputs/readings.csv` and `inputs/parameters.json` in the [recipient dir
 enumeray submit SHARE --invite-file PATH --wait
 ```
 
-The CLI redeems the invitation, describes the active version, validates and freezes the inputs, uploads, submits, waits and collects. Read the reported run directory. At `max_kwh = 120` the report has header `meter_id,kwh` and exactly one data row, `M-02,143`. Compare with the [expected file](../examples/meter-readings/expected/exceptions.csv). Lee can remove the invitation file after successful redemption. `enumeray submit --wait` creates a second run using the saved share.
+The CLI redeems the invitation, reads the active description and freezes the validated inputs. Before sending them, it reports the publisher's verified email and explains that the inputs go through the service to the publisher's worker. After collection, read the reported run directory. At `max_kwh = 120` the report has header `meter_id,kwh` and exactly one data row, `M-02,143`. Compare with the [expected file](../examples/meter-readings/expected/exceptions.csv). Lee can remove the invitation file after successful redemption. `enumeray submit --wait` creates a second run using the saved share.
 
 ## Start with an empty workspace
 
