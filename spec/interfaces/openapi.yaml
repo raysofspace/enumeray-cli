@@ -45,7 +45,7 @@ paths:
       operationId: describeShare
       summary: Read a published contract
       tags: [Sharing]
-      description: Owner or current grantee only. An inactive revision always reports online false.
+      description: Owner or current grantee only. Inactive versions and shares with draining leases report online false.
       x-user-scopes: ['shares:read']
       security:
         - {User: []}
@@ -92,7 +92,7 @@ paths:
       operationId: activateVersion
       summary: Atomically activate the candidate and name
       tags: [Sharing]
-      description: Require the matching ready lease, expected active version and, when declared, a passing trial.
+      description: Require a matching ready lease with draining false, the expected active version and a passing trial when declared.
         A stale precondition returns 409.
       x-user-scopes: ['shares:manage']
       security:
@@ -232,9 +232,10 @@ paths:
   /worker/lease:
     put:
       operationId: renewLease
-      summary: Acquire, renew or change readiness
+      summary: Acquire, renew, change readiness or close admission for a drain
       tags: [Workers]
-      description: Renew every 20 seconds. An expired or released lease ID cannot be revived.
+      description: Renew every 20 seconds. Setting draining true requires a live generation and closes admission
+        at commit for the remainder of that generation. An expired or released lease ID cannot be revived.
       security:
         - {Worker: []}
       requestBody:
@@ -251,7 +252,7 @@ paths:
         default: {$ref: '#/components/responses/Failure'}
     delete:
       operationId: releaseLease
-      summary: Close admission for this generation
+      summary: Release the lease and fence this generation
       tags: [Workers]
       security:
         - {Worker: []}
@@ -284,7 +285,7 @@ paths:
       operationId: claimAssignment
       summary: Claim one pinned queued run
       tags: [Workers]
-      description: Requires a ready lease. A keyed retry never claims another run.
+      description: Requires a ready lease, including while draining. A keyed retry never claims another run.
       security:
         - {Worker: []}
       parameters:
@@ -298,7 +299,8 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Assignment'}
         '204':
-          description: Nothing available by the deadline. Generate a fresh key for the next poll.
+          description: No claimable work across all pinned versions by the deadline.
+            Generate a fresh key for the next poll.
         default: {$ref: '#/components/responses/Failure'}
   /worker/assignments/{run_id}:
     parameters:
@@ -392,8 +394,8 @@ paths:
       operationId: submitRun
       summary: Accept or replay a version-pinned invocation
       tags: [Runs]
-      description: Under one transaction recheck the grant, active version, ready worker lease, effective values
-        and immutable file links. Consult accepted keys before fresh admission.
+      description: Under one transaction recheck the grant, active version, ready worker lease with draining false,
+        effective values and immutable file links. Consult accepted keys before fresh admission.
       x-user-scopes: ['runs:write']
       security:
         - {User: []}
@@ -827,7 +829,9 @@ components:
           properties:
             user_id: {$ref: '#/components/schemas/Id'}
             email: {$ref: '#/components/schemas/Email'}
-        online: {type: boolean}
+        online:
+          type: boolean
+          description: The active version is accepting new runs under a live ready lease with draining false.
         description: {type: string, maxLength: 4096, default: ''}
         inputs: {$ref: ./schemas/publication.schema.json#/$defs/inputs}
         outputs: {$ref: ./schemas/publication.schema.json#/$defs/outputs}
@@ -972,14 +976,32 @@ components:
       properties:
         lease_id: {$ref: '#/components/schemas/Id'}
         ready: {type: boolean}
+        draining:
+          type: boolean
+          const: true
+          description: Close admission on the current live lease. Omission preserves its drain flag.
+      examples:
+        - lease_id: 550e8400-e29b-41d4-a716-446655440040
+          ready: false
+        - lease_id: 550e8400-e29b-41d4-a716-446655440040
+          ready: true
+          draining: true
     Lease:
       type: object
       additionalProperties: false
-      required: [lease_id, ready, expires_at]
+      required: [lease_id, ready, draining, expires_at]
       properties:
         lease_id: {$ref: '#/components/schemas/Id'}
         ready: {type: boolean}
+        draining:
+          type: boolean
+          description: Admission is closed for the rest of this lease generation when true.
         expires_at: {$ref: '#/components/schemas/Timestamp'}
+      examples:
+        - lease_id: 550e8400-e29b-41d4-a716-446655440040
+          ready: true
+          draining: true
+          expires_at: '2026-07-26T14:01:00Z'
     File:
       type: object
       additionalProperties: false

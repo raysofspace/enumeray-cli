@@ -24,10 +24,10 @@ The trial waits for a slot under the [parallel job limit](workers.md#parallel-jo
 
 ## Activation and availability
 
-Activation compares the expected active version (initially null), owner, bound worker, ready lease and candidate proof in one transaction. Commit display name and active pointer together. A stale comparison fails without mutation. Reconcile a lost reply using the exact key, then read the current pointer. Do not silently displace a newer activation.
+Activation compares the expected active version (initially null), owner, bound worker, ready lease with `draining: false` and candidate proof in one transaction. Commit display name and active pointer together. A stale comparison fails without mutation. Reconcile a lost reply using the exact key, then read the current pointer. Do not silently displace a newer activation.
 
 The display override never changes the reference or creates a new digest. Each fresh acceptance checks the active pointer again. An accepted run keeps its version and worker, including across restart. Keep every activated release. Unassigned queued work is invisible to the assignment listing, so an empty list cannot authorize local release deletion.
 
 First activation failure leaves an inaccessible reservation. On update failure, keep serving the prior verified version when the worker is healthy, emit a candidate failure diagnostic and leave the display name intact. A worker unable to serve safely must close admission. A new process with a failed candidate can recover the previous active release from the binding. Exit with an error if no usable version exists.
 
-`share --with` issues an invitation only after the requested activation succeeds. Ctrl+C or expiry closes admission. The stable share continues to support authorized inspection and access management while offline. Stopping admission is the baseline way to withdraw service. Permanent share deletion is outside this version.
+`share --with` issues an invitation only after the requested activation succeeds. Ctrl+C closes admission through [drain or lease release](workers.md#draining-on-shutdown). Lease expiry closes admission if the worker loses contact. The stable share continues to support authorized inspection and access management while offline. Stopping admission is the baseline way to withdraw service. Permanent share deletion is outside this version.

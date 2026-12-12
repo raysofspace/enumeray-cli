@@ -215,6 +215,31 @@ during recovery. Observe the saved limit and no further claim while the first
 assignment may still be running. Confirm its termination and check that the
 queued run can be claimed while result delivery is pending.
 
+#### WK-03
+
+**[Finish accepted runs before shutdown](../behaviour/workers.md#draining-on-shutdown)**
+
+Run `share --max-parallel 1 --drain-on-stop` with one live job and one queued.
+Race a fresh submission against the first Ctrl+C at the admission commit lock.
+When acceptance wins, drop its reply, replay the original key, recover its
+receipt and run it once. When drain wins, observe `409 share_offline` and
+zero new queued rows. Drop the drain reply after commit and repeat it for the
+same lease. Renew once with the field omitted and see `draining: true`,
+`ready: true` and an authorized description with `online: false`.
+
+Verify every accepted job finishes under the same lease. Delay log closure for
+one and result finalization for another. After an empty claim, confirm the
+worker still waits for both deliveries and renews the lease. Complete them,
+including a finalized incomplete result, and observe lease release, exit 0 and
+the `drained: true` result in JSON mode. Collect as a recipient after worker
+exit.
+
+Repeat with an unresolved assignment and press Ctrl+C twice. Verify exit 130
+with no cancellation, retention of the queued run and recovery of the original
+assignment on the next start. Confirm admission resumes after recovery.
+Separately expire the lease during a drain. Verify exit 1 and preserved work,
+with no change to the launch count.
+
 #### EX-01
 
 **[Invoke a local program](../interfaces/execution.md#invocation)**

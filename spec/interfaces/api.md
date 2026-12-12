@@ -30,7 +30,7 @@ The worker uses a short-lived `enumeray-worker` audience credential, never the o
 | `PUT /shares/{share}` | Empty → `200 ReservedShare` | Reserve the locally generated random reference or return the owner's existing binding. Persist the reference before the first call. A collision with another owner returns `409 share_conflict`. |
 | `POST /shares/{share}/versions` | `Candidate` → `201 Version` | Validate the public contract and register the staged digest. Return the version and, when needed, a trial ID. |
 | `POST /shares/{share}/versions/{version_id}/activate` | `Activation` → `200 Description` | Atomically compare the active pointer, prove readiness and set the version and display name. |
-| `GET /shares/{share}` | Optional `version_id` → `200 Description` | Return the active or explicitly selected previously published contract with the publisher identity. Hide unactivated candidates. Only the active version with a ready lease reports `online: true`. |
+| `GET /shares/{share}` | Optional `version_id` → `200 Description` | Return the active or explicitly selected previously published contract with the publisher identity. Hide unactivated candidates. Only the active version with an unexpired, ready lease and `draining: false` reports `online: true`. |
 | `POST /shares/{share}/invitations` | `Recipient` → `201 Invitation` | Issue a fresh private file for one address. |
 | `POST /shares/{share}/redeem` | `Redemption` → `200 Access` | Consume the token and grant access to the matching verified account. |
 | `GET /shares/{share}/access` | `cursor`, `limit` → `200 AccessPage` | List unexpired invitations and live grants by original normalized address. |
@@ -53,7 +53,7 @@ revoked callers using the same private-resource error rules as for the share.
 
 Send only `digest`, `smoke_test` (boolean), public `description`, `inputs`, `outputs` and `can_cancel`. Validate the [publication projection](publication.md), including semantic checks on defaults and slots. A digest already registered in this share must have the same contract or registration fails with `409 digest_conflict`. Reuse its version ID. Replaying a registration key returns the original trial ID. A deliberate new registration after a confirmed trial failure can allocate another trial ID. Only the current registration for that candidate can attest its trial. Never resolve an uncertain trial by allocating another ID.
 
-The owner compares [the staged smoke trial](publication.md#smoke-trial) locally. Supply `trial: null` when undeclared. Otherwise require `trial_id`, the same `digest` and `outcome: "passed"`. This is a trusted owner's attestation. No program, test data, scheduler command or trial result bytes enter this API. Check the owner, candidate, trial, `worker_id`, current ready `lease_id` and `expected_version_id` in one transaction. Use `null` as the expected ID for the first activation. Return `409 version_changed` for a stale pointer, `409 stale_lease` for a stale worker generation or `409 trial_required` for missing or superseded proof. Preserve the previous publication. A display-name override can activate the same version. Issue any requested invitation separately after success.
+The owner compares [the staged smoke trial](publication.md#smoke-trial) locally. Supply `trial: null` when undeclared. Otherwise require `trial_id`, the same `digest` and `outcome: "passed"`. This is a trusted owner's attestation. No program, test data, scheduler command or trial result bytes enter this API. Check the owner, candidate, trial, `worker_id`, current ready `lease_id` with `draining: false` and `expected_version_id` in one transaction. Use `null` as the expected ID for the first activation. Return `409 version_changed` for a stale pointer, `409 stale_lease` for a stale worker generation, `409 share_offline` for a draining lease or `409 trial_required` for missing or superseded proof. Preserve the previous publication. A display-name override can activate the same version. Issue any requested invitation separately after success.
 
 ### Invitations
 
@@ -72,7 +72,7 @@ Redemption is atomic and single-use. After a lost reply the same account present
 | `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
 | `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
 
-Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease and verified object availability. Pin the version, worker, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed. The CLI lists workspace-local runs from saved records. This protocol has no cross-workspace run catalogue.
+Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Pin the version, worker, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed. The CLI lists workspace-local runs from saved records. This protocol has no cross-workspace run catalogue.
 
 A pre-assignment cancellation atomically excludes claim, sets `state: "cancelled"` and `cancellation: "confirmed"`, closes logs and finalizes `{"complete":false,"entries":[]}`. After assignment, record `requested` durably when cancellation is supported. Preserve `requested` through worker outages. Reports of cancellation set `confirmed`. A competing success or failure sets `superseded`. An assigned job without cancellation support reports `unsupported` and rejects cancellation with `409 cancellation_unsupported`. A repeated request for a terminal run returns its actual state. `none` means no recorded request or disposition.
 
@@ -85,8 +85,8 @@ All calls originate at the host. A signed-in owner obtains a worker credential. 
 | Method and path | Request and successful response | Semantics |
 | --- | --- | --- |
 | `POST /shares/{share}/workers` | `WorkerBinding` → `201 WorkerCredential` | Owner only. First call binds the worker UUID permanently to this share. Issue a 15-minute bearer. |
-| `PUT /worker/lease` | `LeaseRequest` → `200 Lease` | Establish a fresh generation, renew it or change readiness. |
-| `DELETE /worker/lease` | Empty → `204` | Close admission for this generation. Safe to repeat without affecting a successor. |
+| `PUT /worker/lease` | `LeaseRequest` → `200 Lease` | Establish a fresh generation, renew it, change readiness or close admission for a drain. |
+| `DELETE /worker/lease` | Empty → `204` | Release the lease and fence this generation. Safe to repeat without affecting a successor. |
 | `GET /worker/assignments` | `cursor`, `limit` → `200 AssignmentPage` | Recover a stable snapshot of unfinished assignments, including terminal runs with open logs or a pending result. |
 | `POST /worker/claim` | Empty, optional `wait` → `200 Assignment` or `204` | Claim one pinned run or report no work. Use a fresh key for each new poll. |
 | `GET /worker/assignments/{run_id}` | Empty → `200 Assignment` | Check assignment identity, next revision and log position, current result and cancellation. |
@@ -98,9 +98,31 @@ All calls originate at the host. A signed-in owner obtains a worker credential. 
 
 1. Hold the exclusive host lock. Load the saved worker binding. Issue or renew its credential as the authenticated owner. Losing this response permits another issuance for the same worker. Token renewal changes neither the assignment nor the lease. A different worker ID fails `409 worker_bound`. Loss of the owner's authority fences the worker.
 2. Persist a fresh random UUID as `lease_id`. Acquire with `ready: false`. At most one unexpired generation exists per worker. Renew the same generation every 20 seconds. A successful renewal sets expiry 60 seconds after server commit. Serialize renewals and readiness changes. A different live generation conflicts. A closed or expired ID can never be reused.
-3. Before becoming ready, page through all assigned work and reconcile it with the local journal and [execution evidence](execution.md). Include scheduler jobs and work pinned to older versions. Read or repair existing assignments while recovering. Hold new claims and admission. Recover release digests and quarantine uncertain launches. Reacquire from the beginning if the lease is lost.
-4. Set `ready: true` under the same lease only when reconciliation is complete. A ready lease allows admission for the currently active version and claims of accepted work pinned to this worker. Renew independently of long polls, execution and byte transfers. Releasing or losing the lease closes admission and fences future service writes. It never implicitly cancels jobs or reassigns them.
-5. On shutdown cease claiming, close the lease and preserve evidence. If release cannot reach the service, expiry supplies the bound. A restarted process uses a new generation after the prior one closes. A stale call returns `409 stale_lease`. Never rely on a client's clock or an old success response as launch permission.
+3. Before becoming ready, page through all assigned work and reconcile it with the local journal and [execution evidence](execution.md). Include scheduler jobs and work pinned to older versions. Read or repair existing assignments while recovering. Hold new claims and admission. Recover release digests and quarantine uncertain launches. If the lease is lost during normal service, reacquire from the beginning. During a drain, follow the shutdown protocol.
+4. Set `ready: true` under the same lease only when reconciliation is complete. A live ready lease permits claims of accepted work pinned to the worker. Fresh admissions and activations also require `draining: false`. Renew independently of long polls, execution and byte transfers. Releasing or losing the lease closes admission and fences future service writes. It never implicitly cancels jobs or reassigns them.
+5. On shutdown [drain or detach](../behaviour/workers.md#draining-on-shutdown), then close the lease and preserve evidence. If release cannot reach the service, expiry supplies the bound. A restarted process uses a new generation after the prior one closes. A stale call returns `409 stale_lease`. Never rely on a client's clock or an old success response as launch permission.
+
+### Close admission for a drain
+
+A new lease starts with `draining: false`. A `PUT /worker/lease` carrying
+`draining: true` sets the flag for the bound worker's live generation as
+part of renewal. Require a live matching lease ID for this request, otherwise
+return `409 stale_lease`. The response includes the committed flag. Repeating
+the request is safe. Renewals omitting the field preserve the flag, including
+renewals racing the transition.
+
+Serialize the transition with fresh submission and activation commits on the
+same lease. A first acceptance committed before closure remains queued or
+assigned as usual. An exact keyed replay can still recover that receipt.
+While draining, authorized fresh submissions for the active version and fresh
+activation attempts under this lease fail with retryable `409 share_offline`.
+Authorized descriptions report `online: false`. Read, cancel and collect
+operations for accepted runs retain their normal authorization.
+
+The flag leaves ready claims and assigned work authorized under the normal
+live-lease checks. A fresh claim under a ready draining lease returns `204`
+only when there is no unassigned run still queued for that worker, including
+work pinned to an earlier version.
 
 ### Assignment and observation
 

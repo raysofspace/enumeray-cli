@@ -57,6 +57,20 @@ enumeray share . --max-parallel 1
 
 Two invited colleagues can submit to the share. The worker claims the earlier run and leaves the other queued until the first execution is confirmed finished. If the solver uses Slurm, waiting in Slurm's queue already occupies the slot. The worker keeps the saved limit when the author restarts with `enumeray share .`.
 
+## Finish queued work before maintenance
+
+The author opts in when starting the worker.
+
+```sh
+enumeray share . --drain-on-stop
+```
+
+With a run in progress and two more already accepted, press Ctrl+C once.
+The share closes to new submissions. The worker finishes the three runs and
+delivers their logs and available files to the service before exiting. The
+recipients can collect after the author has gone offline. Press Ctrl+C again
+to detach immediately and leave any remaining work for the next start.
+
 ## Follow two long jobs
 
 ```sh

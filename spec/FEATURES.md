@@ -1,6 +1,6 @@
 # Enumeray 2 feature catalogue
 
-The baseline has **32 capabilities**. Each row owns an observable requirement and points to its detailed contract and acceptance test. IDs are permanent. Change status only with reviewable evidence for the paired revisions. A passing example alone does not qualify a feature.
+The baseline has **33 capabilities**. Each row owns an observable requirement and points to its detailed contract and acceptance test. IDs are permanent. Change status only with reviewable evidence for the paired revisions. A passing example alone does not qualify a feature.
 
 | Status | Evidence required |
 | --- | --- |
@@ -41,6 +41,7 @@ The baseline has **32 capabilities**. Each row owns an observable requirement an
 | --- | --- | --- | --- |
 | WK-01 | [Admit through an outbound lease](behaviour/workers.md) | [Case](verification/acceptance.md#wk-01) | Specified |
 | WK-02 | [Recover an assignment](behaviour/workers.md#session-protocol) | [Case](verification/acceptance.md#wk-02) | Specified |
+| WK-03 | [Finish accepted runs before shutdown](behaviour/workers.md#draining-on-shutdown) | [Case](verification/acceptance.md#wk-03) | Specified |
 | EX-01 | [Invoke a local program](interfaces/execution.md#invocation) | [Case](verification/acceptance.md#ex-01) | Specified |
 | EX-02 | [Resolve the requested runtime](interfaces/execution.md#python-resolution) | [Case](verification/acceptance.md#ex-02) | Specified |
 | EX-03 | [Supervise interrupted local work](interfaces/execution.md#local-execution) | [Case](verification/acceptance.md#ex-03) | Specified |

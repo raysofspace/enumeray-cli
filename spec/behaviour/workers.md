@@ -21,11 +21,39 @@ Use one limit for the bound share across its recipients, releases and execution 
 
 On restart, reconcile every page of assignments and the trial journals before making a new claim or starting a trial. Count all nonterminal assignments and trials whose execution may still be live. If the owner lowers the limit below the occupied count, continue supervising the existing work and wait for the count to fall below the limit before using another slot.
 
-A full worker continues to renew its lease, supervise its jobs and deliver logs and results. An otherwise ready share keeps accepting under the usual admission rules. Unassigned accepted runs wait in the service queue and use slots only after claim.
+A full worker continues to renew its lease, supervise its jobs and deliver logs and results. Apply the normal [admission rules](runs.md#admission) independently of available slots. Unassigned accepted runs wait in the service queue and use slots only after claim.
+
+## Draining on shutdown
+
+The first Ctrl+C with `--drain-on-stop` while serving an active version asks
+the service to set `draining: true` on the current lease. Pause new claim
+requests until the transition is confirmed and resolve any in-flight claim.
+Keep supervising, reporting and renewing. Pause pending trials and activation
+requests at the first interrupt. Retry an ambiguous drain request on the same
+lease while authority is valid. Announce that the share is closed to submissions
+only after confirmation.
+
+* After confirmation, continue normal claims up to the [parallel job limit](#parallel-job-limit)
+  for all accepted runs, across pinned versions. Continue reconciling any trial
+  that may have launched until definitive evidence resolves its execution.
+* Establish an empty queue with a fresh `204` from claim under the confirmed
+  draining lease, after resolving earlier claim requests. Stop claiming at that
+  point. Finish outstanding assignments and confirm an empty fresh assignment
+  snapshot. The snapshot includes every assignment with nonterminal execution,
+  open logs or a pending result. A finalized incomplete result counts as delivered. Continue renewing
+  and report the pending phase while waiting for evidence or delivery.
+* Once the queue and assignments are settled and any launched trial is reconciled,
+  release the lease. A confirmed release completes the drain. If authority is lost
+  before these checks are complete or release cannot be confirmed after retry,
+  detach and report the failure. Preserve evidence and follow the expiry rules below.
+
+A second Ctrl+C at any stage follows the immediate detach path. A later
+invocation recovers the remaining work under a new generation and resumes
+admission once ready. The drain belongs to the lease that entered it.
 
 ## Losing the session
 
-On Ctrl+C stop claiming, close admission by releasing the lease, flush journals and detach without signalling the program. Supervised local children must survive foreground process termination and preserve terminal evidence in the host journal. A scheduler job remains the wrapper's responsibility. When release cannot reach the service, server admission ends at lease expiry. Inform the owner of the last confirmed expiry.
+On immediate detach, stop claiming and launching, close admission by releasing the lease, flush journals and detach without signalling the program. Supervised local children must survive foreground process termination and preserve terminal evidence in the host journal. A scheduler job remains the wrapper's responsibility. When release cannot reach the service, server admission ends at lease expiry. Inform the owner of the last confirmed expiry.
 
 On lost authority stop new launches and remote writes. Preserve local observation and logs. A replacement session may recover the same worker's assigned runs after fencing the prior lease. Lease expiry alone neither cancels work nor proves failure. Guard against the old process continuing locally using a host lock and one durable per-run launch decision. A copied state directory is never a second valid authority.
 

@@ -8,7 +8,7 @@ Run one foreground process to share a program. Submit once per new run. The two 
 enumeray [-C DIR] [--json] COMMAND
 enumeray [-h | --help | --version]
 
-share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT]
+share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT] [--drain-on-stop]
 describe SHARE
 init SHARE [PATH]
 submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
@@ -46,9 +46,19 @@ Global `-C DIR` selects an existing directory before resolving relative command 
 
 Use `PATH` or `.`. Require a trusted host and writable private state. Lock the project binding. On restart recover previously accepted work and the last usable release before reading any edited files. To publish, validate [publication.json](publication.md), resolve the runtime, stage the declared release, run any required trial and activate. Print the stable share reference, active version, display name and availability as soon as ready. Continue serving in the foreground. An already serving process rejects a second local instance.
 
-`--name` supplies a display name on successful activation. Without it, preserve the current display name, using the manifest name initially. `--with` creates a private invitation after activation, writes it exclusively and reports its path. If invitation creation or handoff fails, report the completed activation and the failed step separately. Preserve the active serving loop and provide the `access invite` recovery command. A fatal start failure exits 1 or 2. Ctrl+C closes admission, detaches safely and exits 130. [Sharing lifecycle](../behaviour/sharing.md)
+`--name` supplies a display name on successful activation. Without it, preserve the current display name, using the manifest name initially. `--with` creates a private invitation after activation, writes it exclusively and reports its path. If invitation creation or handoff fails, report the completed activation and the failed step separately. Preserve the active serving loop and provide the `access invite` recovery command. A fatal start failure exits 1 or 2. By default Ctrl+C closes admission, detaches safely and exits 130. [Sharing lifecycle](../behaviour/sharing.md)
 
 `--max-parallel COUNT` sets the number of job slots for the bound share. Use ASCII decimal digits for an integer from 1 through 4,294,967,295. An invalid value exits 2 before changing local or service state. The first start defaults to two slots. Later starts keep the saved limit unless given a new count. The worker applies the limit across versions of the share. When all slots are occupied, recipients can still submit and their work stays queued under the existing admission rules. See the [capacity rules](../behaviour/workers.md#parallel-job-limit).
+
+With `--drain-on-stop`, the first Ctrl+C while serving an active version
+closes admission and keeps the worker running for all accepted work, including
+unassigned queued runs. Once every accepted run has a confirmed terminal state,
+closed logs and a finalized result on the service, release the lease and exit 0.
+A second Ctrl+C, including while waiting for the admission cutoff to commit,
+detaches safely and exits 130. A first interrupt before serving also detaches.
+Loss of authority before the work is settled or failure to confirm release exits
+1 with any unfinished work preserved for recovery. The option applies to this invocation.
+[Shutdown protocol](../behaviour/workers.md#draining-on-shutdown)
 
 ### describe
 
@@ -153,7 +163,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 
 | Command or event | Required data |
 | --- | --- |
-| `share` live | `ready` with `share, version_id, name, online`. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change. |
+| `share` live | `ready` with `share, version_id, name, online`. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
 | `submit` | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. |
