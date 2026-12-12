@@ -50,6 +50,14 @@ Verify the entire assigned input tree and recreate effective `parameters.json` b
 
 After confirmed termination and any fetch, take a stable private snapshot of eligible outputs. Keep safe, independent declared entries even after failure or cancellation. Preserve explicit empty directories, including nested ones. An unreadable, unsafe or missing required entry makes the set incomplete. Report the affected path to the owner. Never include a path outside the declarations. Temporary storage or network failure leaves finalization pending while the retained bytes are retried. Commit one immutable manifest, with empty `entries` when appropriate.
 
+Check each declared regular output file's length from its safely opened
+handle before copying it into the snapshot. If it exceeds the per-file
+transfer cap, omit the entire file before reserving an upload for it. Report
+the relative path, observed length and per-file cap to the owner. Verify and
+finalize the remaining eligible inventory under the normal transfer limits.
+Apply the [completeness rules](../interfaces/inputs-outputs.md#inventory-and-finalization)
+to the omitted file.
+
 ## Download, collect and export
 
 1. Validate the entire manifest before touching user paths. Reject links and duplicate, case-folding or file/directory conflicts in both the manifest and destination. Preflight existing files by size and **whole SHA-256**. Accept exact matches. Report a different existing file, including `run.json` in an export, without overwriting it. Preserve unrelated paths. No persistent progress markers inside returned directories.

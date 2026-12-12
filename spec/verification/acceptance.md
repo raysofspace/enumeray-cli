@@ -300,6 +300,15 @@ Break the second range, alter the saved prefix and resume. Reject a wrong Conten
 
 Use recovery with a nonzero exit and long-running cancellation after one file. Collect safe declared files only. A successful program missing a required output also has complete=false. Replaying a different final manifest conflicts.
 
+Use a successful fixture with a declared `report.txt` containing `ok` and LF,
+and a declared `archive.bin` one byte above the per-file cap. Exercise the
+archive length with synthetic metadata. Submit with `--wait --require-success`.
+Require the owner's diagnostic to identify `archive.bin`, its length and
+the limit. Observe zero upload reservations or transferred bytes for the
+archive. Require a finalized result containing only the report with
+`state: "succeeded"`, `complete: false`, verified report bytes and exit 1.
+Repeat with an optional archive slot and require the same incomplete result.
+
 #### IO-06
 
 **[Expire and reclaim safely](../behaviour/retention.md)**
