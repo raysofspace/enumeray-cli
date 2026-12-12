@@ -62,6 +62,12 @@ The snapshot's file inventory excludes `parameters.json`. Its bytes are the cano
 
 `collection` progresses from `absent` through `partial` to `verified`. Only mark verified after installing and hashing the entire finalized inventory. An empty inventory can be verified. A verified collection can contain an incomplete result. A later integrity failure marks the collection partial until repaired. Keep the final inventory in `observation.result`. Never infer verified status from a pre-existing directory.
 
+After successful single-file collection, record `partial` unless the bundle
+was already verified and the selected local file still matches. If the
+selected file is missing or has changed in a verified bundle, mark the
+collection partial. A full collection rechecks the entire inventory before
+promoting `collection` to `verified`.
+
 Write each update to a restricted sibling temporary file, flush and sync it, atomically rename and sync its parent. Protect against concurrent stale observations by merging under the run lock and rejecting regressions. Rebuild the index from visible records. Incomplete staging directories can be quarantined before any network transfer. Missing transfer cache can be reconstructed by inspecting known reservations or rehashing local files. Losing `run.json` after possible acceptance is an identity failure. Report the damaged path, preserve evidence and recover the record from backup before retrying.
 
 Export the verified tree as `DIR/outputs/` and a point-in-time copy of `DIR/run.json`. Never export credentials, journals or editable inputs. The record includes submitted parameters and file names. Protect the export as user data.

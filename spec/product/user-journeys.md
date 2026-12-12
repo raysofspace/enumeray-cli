@@ -62,6 +62,22 @@ enumeray collect baseline --output baseline-export --wait
 
 Use a job with the corresponding parameter. Stop following with Ctrl+C to issue another command. Cancellation can race with completion. Inspect the actual outcome and result completeness. `status comparison --outputs` shows the available paths and file sizes before collection. It reports pending if the result inventory is still being prepared after execution ends. Each run keeps its own inputs and outputs. A bare `collect` now requires a target.
 
+## Collect one output file
+
+With access to the share and prepared inputs for the
+[directory example](../examples/README.md#empty-directories-and-export),
+submit a run, inspect its manifest and collect a single digest.
+
+```sh
+enumeray submit SHARE --name tree
+enumeray status tree --outputs
+enumeray collect tree --file digests/nested/top.txt --wait
+```
+
+The digest is verified in the usual run output directory. With other files
+still on the service, the local collection is partial. `enumeray collect tree`
+can fetch the remaining files and verify the full inventory.
+
 ## Recover a disruption
 
 * If acceptance is uncertain, use the local ID printed by `status` with `enumeray submit --resume RUN --wait`. Changes to editable files belong to future submissions. Never create a fresh submission just to observe an earlier one.

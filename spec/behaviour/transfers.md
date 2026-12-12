@@ -63,8 +63,20 @@ to the omitted file.
 1. Validate the entire manifest before touching user paths. Reject links and duplicate, case-folding or file/directory conflicts in both the manifest and destination. Preflight existing files by size and **whole SHA-256**. Accept exact matches. Report a different existing file, including `run.json` in an export, without overwriting it. Preserve unrelated paths. No persistent progress markers inside returned directories.
 2. Journal the expected digest, size, blob ID, target root identity, temporary file identity and durable verified byte ranges outside user data. Use a user-private temporary file on the destination filesystem. Sync bytes before advancing the journal. Keep a digest for every checkpointed range. After a crash rehash saved ranges, discard untrusted ranges and request only missing bytes. A malformed range, changed digest or unexpected full reply cannot be appended to a prefix.
 3. Require the exact full size and SHA-256, including for an existing file or resumed transfer. On mismatch quarantine or discard temporary bytes, report an integrity error and leave visible data untouched. Recheck destination parents by open handle and install atomically without replacement. If another writer won, accept only an independently reverified identical file. Sync the parent directory.
-4. Recreate every directory entry and verify the resulting expected tree. A partial failure preserves already verified files and the outstanding journal. Mark the canonical record verified only after every entry is materialized. `--output` selects a distinct, non-overlapping root. Export from the verified bundle under the same rules and install the receipt last. An export failure does not invalidate canonical data.
+4. For a full collection, recreate every directory entry and verify the resulting expected tree. A partial failure preserves already verified files and the outstanding journal. Mark the canonical record verified only after every entry is materialized. `--output` selects a distinct, non-overlapping root. Export from the verified bundle under the same rules and install the receipt last. An export failure does not invalidate canonical data.
 5. Serialize concurrent collectors per run and destination. Advisory locks supplement exclusive file installation. A repeated collection rehashes existing files and never launches work. A conflicting local edit must be moved aside by its owner. No collection or export deletes remote bytes.
+
+### Selective collection
+
+Validate the whole finalized manifest, then preflight the destination for
+the selected regular file and its parents. Download just that file and
+materialize the directory entries needed to place it at its manifest path
+in the canonical output tree. Use the same run lock, private transfer
+journal, byte verification and no-replacement rules as for a full collection.
+Continue an interrupted transfer from the verified ranges for that entry.
+A full collection can reuse those ranges or an already verified local file.
+Keep the complete manifest in the run observation and apply the
+[collection state rules](../interfaces/workspace.md#durable-record).
 
 ## Boundary cases
 

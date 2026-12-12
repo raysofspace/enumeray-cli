@@ -18,7 +18,7 @@ submit --resume RUN [--wait [--require-success]]
 status [RUN] [--watch | --outputs]
 logs [RUN] [--follow] [--stream stdout|stderr|all]
 cancel [RUN] [--wait]
-collect [RUN] [--output DIR] [--wait]
+collect [RUN] [--output DIR | --file OUTPUT_PATH] [--wait]
 
 auth login
 auth status
@@ -38,6 +38,7 @@ Global `-C DIR` selects an existing directory before resolving relative command 
 * `RUN` is an exact workspace-local ID or alias. No prefix, directory timestamp, global search or implicit most recent run. When one run is required and the count differs from one, report available references with exit 2. An explicit unknown or ambiguous reference also exits 2.
 * A display `NAME` is a nonblank string of 1–120 characters without control characters. A run alias follows [workspace rules](workspace.md#identity). A mailbox must satisfy the [access rules](../behaviour/access.md).
 * `PATH` and `DIR` may be absolute or relative. The CLI must detect unsafe paths and collisions **before** replacing or transmitting any affected file.
+* `OUTPUT_PATH` is an exact, case-sensitive relative file path in the run's manifest. Apply the [portable path rules](inputs-outputs.md#paths).
 
 ## Sharing
 
@@ -113,9 +114,20 @@ Require one accepted run. Return the recorded cancellation and observed state. R
 
 ### collect
 
-Require one accepted run. If execution is unfinished or the result is unfinalized, return 3 immediately unless `--wait` was supplied. Wait through unknown execution while observations remain available. Once terminal and finalized, verify and install every retained entry in `outputs/` and update `run.json`, even after failure or cancellation. Reconcile retries against existing bytes. A file conflict exits 1 and preserves both the destination and resumable state.
+Require one accepted run. If execution is unfinished or the result is unfinalized, return 3 immediately unless `--wait` was supplied. Wait through unknown execution while observations remain available. Once terminal and finalized, a full collection verifies and installs every retained entry in `outputs/` and updates `run.json`, even after failure or cancellation. Reconcile retries against existing bytes. A file conflict exits 1 and preserves both the destination and resumable state.
 
 `--output DIR` additionally creates a separate export containing `DIR/outputs/` and `DIR/run.json`. The same conflict policy applies. A failed export preserves canonical collection. Repeating the command can complete the export. [Transfer rules](../behaviour/transfers.md)
+
+#### Collect one file
+
+`--file OUTPUT_PATH` selects one regular file from the finalized result. The
+normal pending and wait rules apply. An unsafe path, missing entry or directory
+selection exits 2 before downloading file contents or changing output paths.
+Verify and install the selected file under the run's canonical `outputs/`
+directory, creating any needed parent directories. Report its local path on
+success. Use the normal conflict and resume rules. A later full collection
+verifies the entire inventory and can reuse the selected file. See
+[selective collection](../behaviour/transfers.md#selective-collection).
 
 ## Account and access
 
@@ -144,7 +156,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response with the inventory in `observation.result`. |
 | `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |
 | `cancel` | `local_id, observation` (Run), including cancellation and outcome. |
-| `collect` | `local_id, observation, collection, path` and optional `export` path. Pending has the same fields with unfinished collection. |
+| `collect` | `local_id, observation, collection, path` and optional `export` path. On successful `--file` collection also include `file_path`, the absolute path of the selected local file. Pending reports the normal run fields with unfinished collection. |
 | `auth` operations | `service, signed_in` and, if signed in, `user_id, email`. |
 | `access invite`, `list`, `accept`, `revoke` | `share` and respectively `path, expires_at`, `items` array, `email` or `email`. |
 | Help, version | `help` string or `version, api_major`. |

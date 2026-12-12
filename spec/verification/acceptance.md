@@ -304,6 +304,18 @@ accepted records and their attachments remain intact.
 
 Break the second range, alter the saved prefix and resume. Reject a wrong Content-Range and digest. Restore correct bytes and complete without downloading verified files again. Race creation of a conflicting destination. Preserve its bytes, canonical output and receipt. After removal, export successfully.
 
+On a finalized directory example run with no local outputs, use
+`collect RUN --file digests/nested/top.txt`. Compare the selected file with the
+[reference digest](../examples/directories/expected/digests/nested/top.txt).
+Require blob reads for that file only, with just its parent directories
+created. Require exit 0, `collection: "partial"`, the complete service manifest
+and the selected local `file_path` in JSON. Repeat and reuse matching bytes.
+A missing entry, a directory or an unsafe path fails with exit 2 before blob
+reads. Combining `--file` and `--output` also exits 2. Run full collection and
+require the complete verified output tree without downloading the matching
+file again. Repeat the selective request after full verification and preserve
+the verified collection when the selected file still matches.
+
 #### IO-05
 
 **[Retain partial outputs safely](../interfaces/inputs-outputs.md#inventory-and-finalization)**
