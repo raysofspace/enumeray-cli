@@ -20,7 +20,29 @@ A transfer is an internal step of submission, execution or collection. Both side
 | Attach | Only a verified, unexpired object in the same authorization context may appear in an accepted request or finalized result. Attach the inventory atomically. An upload success alone grants no read capability. |
 | Expiry | Reconcile a possible acceptance or result commit first. Otherwise restore a required expired blob ID using identical frozen bytes, length, purpose, principal and digest. A new upload key never implies a new run key. |
 
-Enforce the protocol caps on entry count, file length and total declared length before reserving or allocating storage. Sum with checked arithmetic, including duplicate content at different paths. Cap in-flight part buffers and open handles. Enforce site storage budgets on reservations as well as finalized data. A quota error must preserve the previous accepted state and identify the exceeded limit without leaking other users' usage.
+### Limit checks
+
+1. The recipient CLI checks the complete input inventory. The worker checks
+   the complete output inventory it intends to publish. Check the length of
+   each file, the entry count and the total file length before the first upload
+   reservation for that inventory. Bound local snapshot storage while reading
+   the entries.
+2. When reserving an upload, the service checks the declared length of that
+   file and accounts for it against the configured storage quota before
+   allocating storage. Count reserved and retained bytes against the site
+   budget. Concurrent submissions to the same share version can hold their
+   own input reservations.
+3. At run admission and result finalization, the service checks the per-file
+   bound, entry count and total file length against the complete proposed
+   inventory before committing any attachments. Apply the per-run caps to
+   the inventory for that run and direction.
+
+Count directory records as entries. Sum file lengths with checked arithmetic
+and count the bytes at each path, including equal content at different paths.
+Cap in-flight part buffers and open handles. A limit error preserves the
+previous accepted state and identifies the exceeded limit without disclosing
+other users' usage. See the [transfer protocol](../interfaces/api.md#transfer-protocol)
+for the caps and failure response.
 
 ## Worker staging and publication
 

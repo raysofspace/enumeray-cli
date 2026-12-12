@@ -259,6 +259,20 @@ Use directories with nested equal basenames, a zero-byte file and nested empty d
 
 Exercise the transfer boundary matrix. Drop reservation, part and completion replies. Inspect verified receipts and send only missing parts. A different repeat conflicts. Whole-object mismatch prevents attachment. Expired unattached data can be restored only under the exact original authority and blob ID.
 
+Give the CLI valid declared inputs whose combined entry count or byte total
+exceeds the per-run cap. Require refusal before any upload reservation. Use
+synthetic metadata for upper byte limits and keep each file within its
+individual cap in the aggregate cases. Lower the disposable site's storage
+quota and try to reserve an individually valid file that cannot fit. Require
+`413 limit_exceeded` before an upload reservation or storage allocation is
+created.
+
+Using the authenticated API directly, send an inventory exceeding the
+entry count or total byte limit to run admission and to result finalization.
+Require `413 limit_exceeded` with no accepted run or finalized result for
+the rejected request and zero new blob attachments. Verify that previously
+accepted records and their attachments remain intact.
+
 #### IO-04
 
 **[Verify downloads and exports](../behaviour/transfers.md#download-collect-and-export)**
