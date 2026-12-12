@@ -33,6 +33,26 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
    Require the header `meter_id,kwh` and only the data row `M-02,143`, each
    terminated by LF.
 
+## Two-share handoff
+
+1. Publish the meter and digest examples with distinct verified owner accounts.
+   Redeem both invitations as one recipient and run the
+   [documented handoff](../examples/README.md#chain-a-meter-report-into-a-second-share)
+   from separate disposable recipient workspaces. Require exit 0 and exactly
+   one acceptance and launch for each share.
+2. Compare the collected meter report with the
+   [reference CSV](../examples/meter-readings/expected/exceptions.csv).
+   Require the digest run's frozen `inputs/payload.txt` to match those bytes,
+   including the final LF. Require the digest worker's `digest.txt` to match
+   an independently computed SHA-256 over those bytes, followed by LF.
+   Observe the digest publisher notice before the second share's first upload.
+3. Append the invalid reading specified in the example and repeat in the
+   same workspaces. Require the meter run to fail after producing the partial
+   CSV. Check the script's exit 1, the reported `success_required` error and
+   the same CSV bytes in the failed run's collected outputs. Check that the
+   second share has no new input reservation, accepted run or launch and
+   that no new local digest run exists.
+
 ## External execution journey
 
 Use a bounded job in a real environment chosen by the author. Run the
@@ -487,6 +507,9 @@ result finalization until the budget expires and require exit 3. After
 finalizing the result, resume with both wait options and `--require-success`.
 Require the usual `success_required` exit 1 after verifying the partial
 result, with the original receipt.
+
+Run the [two-share handoff](#two-share-handoff) to verify the strict result
+boundary when one share's output becomes another share's input.
 
 #### RN-04
 

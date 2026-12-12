@@ -65,6 +65,45 @@ enumeray submit --set max_kwh=-1
 
 The first run's frozen `parameters.json` has `max_kwh` equal to 100. Its report contains `M-02,143` and `M-03,110` in source order. The negative threshold exits 2 before uploading or accepting work.
 
+## Chain a meter report into a second share
+
+Use the [meter](meter-readings/author/publication.json) and
+[digest](recovery/author/publication.json) projects with two different
+publishers. Follow the [usual preparation](#one-procedure-for-all-eight-examples)
+for each author. As one signed-in recipient, redeem both invitations and
+set `METER_SHARE` and `DIGEST_SHARE` to the corresponding references.
+Use sample data in disposable workspaces on the same service.
+
+From a fresh copy of the examples directory, run the handoff script with
+Python 3.12.
+
+```sh
+cp -R meter-readings/recipient meter-recipient
+mkdir digest-recipient
+python3.12 chain-meter-report.py "$METER_SHARE" meter-recipient "$DIGEST_SHARE" digest-recipient
+```
+
+The [script](chain-meter-report.py) runs the meter check at 120 kWh and
+waits for a successful, complete and verified collection. It reads the
+run path from that submission's JSON result, then copies
+`outputs/exceptions.csv` to a temporary input directory in the digest
+workspace under the name `payload.txt`. The next submission sends the
+CSV to the digest publisher through the usual input transfer. Its
+`digest.txt` contains the SHA-256 of the entire CSV, including the final LF.
+
+For the failure case, append an invalid reading to the disposable meter
+input and run the same script again.
+
+```sh
+printf 'M-04,invalid\n' >> meter-recipient/inputs/readings.csv
+python3.12 chain-meter-report.py "$METER_SHARE" meter-recipient "$DIGEST_SHARE" digest-recipient
+```
+
+The meter fails after writing an available CSV. Strict submission
+collects the partial result and reports exit 1 with its run path. The
+script exits with that failure before starting the digest submission.
+[Paired acceptance case](../verification/acceptance.md#two-share-handoff)
+
 ## Empty directories and export
 
 Git preserves the zero-byte file in `batch/nested/`. Add an empty directory explicitly in `directories/recipient/` before a second submission.

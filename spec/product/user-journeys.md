@@ -154,6 +154,15 @@ the accepted run's local reference. The job continues. The script can later
 run `enumeray collect batch --wait` to collect that run and reuse any verified
 downloads.
 
+## Chain two shared programs
+
+Lee has access to a meter check and a file digest tool shared by separate
+publishers. Run the meter check with `--wait --require-success` and use the
+verified `exceptions.csv` as the digest tool's `payload.txt`. The second
+submission sends those CSV bytes to the second publisher. A failed
+upstream run leaves its available files for inspection and stops the script
+before the second submission. [Worked example](../examples/README.md#chain-a-meter-report-into-a-second-share)
+
 ## Collect one output file
 
 With access to the share and prepared inputs for the
