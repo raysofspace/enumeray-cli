@@ -158,6 +158,10 @@ Previously accepted runs, including jobs still queued, use their original
 release. If the worker reports the old release or runtime is missing, restore
 the matching private release or runtime to reopen that version.
 
+If another publication commits during the update, the service rejects the
+outdated activation, including after a rollback to the same version. Review
+the current version before starting the update again.
+
 A recipient can inspect the active version and require that version for a fresh run.
 
 ```sh

@@ -6,7 +6,7 @@ On first share, create a private project binding under a lock, with a cryptograp
 
 Validate [publication.json](../interfaces/publication.md) before activation. Copy declared files and fixtures into a new private staging directory, verify the bytes and runtime, derive the [version digest](../interfaces/publication.md#version-identity) and atomically install the immutable release. Recheck a pre-existing release before reuse. Detect substitution during traversal. A changed, unreadable or unsafe tree fails staging.
 
-Send the digest, smoke requirement and public description to the service. It validates the public contract independently, rejects a differing projection for an existing digest, and reserves a version and, if required, a trial UUID. Persist the exact candidate and expected active version for activation. The owner authenticates the worker for [reconciliation](workers.md).
+Send the digest, smoke requirement and public description to the service. It validates the public contract independently, rejects a differing projection for an existing digest, and reserves a version and, if required, a trial UUID. Keep the exact candidate with its [saved activation expectations](#activation-and-availability). The owner authenticates the worker for [reconciliation](workers.md).
 
 ## Publish an update
 
@@ -50,7 +50,24 @@ The trial waits for a slot under the [parallel job limit](workers.md#parallel-jo
 
 ## Activation and availability
 
-Activation compares the expected active version (initially null), owner, bound worker, ready lease with `draining: false` and candidate proof in one transaction. Commit display name and active pointer together. A stale comparison fails without mutation. Reconcile a lost reply using the exact key, then read the current pointer. Do not silently displace a newer activation.
+Before staging the candidate, read the current active version and
+`activation_seq` together from the [owner's reservation response](../interfaces/api.md#candidate-activation).
+Persist that pair in the candidate's activation journal before staging or
+testing it, and reuse the pair on recovery. Read the active display name
+after capturing the pair if it is needed for the candidate. Persist the
+exact activation request and key before sending.
+
+[Activation](../interfaces/api.md#candidate-activation) commits the active
+version, display name and incremented sequence atomically. Reactivating the
+same version also increments the sequence. If an update prepared at A's
+first activation arrives after A was replaced and then restored, the later
+sequence rejects it. A losing writer reports the conflict and reads the current
+publication. A fresh activation requires the author's decision and a new key
+with newly observed expectations.
+
+Reconcile a lost reply using the exact saved request and key, then read the
+current publication. The stored response confirms the original operation's
+outcome. Use the current owner state to decide what to serve.
 
 The display override never changes the reference or creates a new digest. Each fresh acceptance checks the active pointer again. An accepted run keeps its version and worker, including across restart. Keep every activated release. Unassigned queued work is invisible to the assignment listing, so an empty list cannot authorize local release deletion.
 

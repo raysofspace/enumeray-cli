@@ -27,9 +27,9 @@ The worker uses a short-lived `enumeray-worker` audience credential, never the o
 
 | Method and path | Request and successful response | Required effect |
 | --- | --- | --- |
-| `PUT /shares/{share}` | Empty → `200 ReservedShare` | Reserve the locally generated random reference or return the owner's existing binding. Persist the reference before the first call. A collision with another owner returns `409 share_conflict`. |
+| `PUT /shares/{share}` | Empty → `200 ReservedShare` | Reserve the locally generated random reference or return the owner's existing binding. Return its active version and activation counter from one observation. Persist the reference before the first call. A collision with another owner returns `409 share_conflict`. |
 | `POST /shares/{share}/versions` | `Candidate` → `201 Version` | Validate the public contract and register the staged digest. Return the version and, when needed, a trial ID. |
-| `POST /shares/{share}/versions/{version_id}/activate` | `Activation` → `200 Description` | Atomically compare the active pointer, prove readiness and set the version and display name. |
+| `POST /shares/{share}/versions/{version_id}/activate` | `Activation` → `200 Description` | Atomically compare the active pointer and activation counter, prove readiness and publish the version and display name. |
 | `GET /shares/{share}` | Optional `version_id` → `200 Description` | Return the active or explicitly selected previously published contract with the publisher identity. Hide unactivated candidates. Only the active version with an unexpired, ready lease and `draining: false` reports `online: true`. |
 | `POST /shares/{share}/invitations` | `Recipient` → `201 Invitation` | Issue a fresh private file for one address. |
 | `POST /shares/{share}/redeem` | `Redemption` → `200 Access` | Consume the token and grant access to the matching verified account. |
@@ -53,7 +53,27 @@ revoked callers using the same private-resource error rules as for the share.
 
 Send only `digest`, `smoke_test` (boolean), public `description`, `inputs`, `outputs` and `can_cancel`. Validate the [publication projection](publication.md), including semantic checks on defaults and slots. A digest already registered in this share must have the same contract or registration fails with `409 digest_conflict`. Reuse its version ID. Replaying a registration key returns the original trial ID. A deliberate new registration after a confirmed trial failure can allocate another trial ID. Only the current registration for that candidate can attest its trial. Never resolve an uncertain trial by allocating another ID.
 
-The owner compares [the staged smoke trial](publication.md#smoke-trial) locally. Supply `trial: null` when undeclared. Otherwise require `trial_id`, the same `digest` and `outcome: "passed"`. This is a trusted owner's attestation. No program, test data, scheduler command or trial result bytes enter this API. Check the owner, candidate, trial, `worker_id`, current ready `lease_id` with `draining: false` and `expected_version_id` in one transaction. Use `null` as the expected ID for the first activation. Return `409 version_changed` for a stale pointer, `409 stale_lease` for a stale worker generation, `409 share_offline` for a draining lease or `409 trial_required` for missing or superseded proof. Preserve the previous publication. A display-name override can activate the same version. Issue any requested invitation separately after success.
+The owner compares [the staged smoke trial](publication.md#smoke-trial) locally. Supply `trial: null` when undeclared. Otherwise require `trial_id`, the same `digest` and `outcome: "passed"`. This is a trusted owner's attestation. No program, test data, scheduler command or trial result bytes enter this API.
+
+Use the `active_version_id` and `activation_seq` returned together in
+`ReservedShare` as `expected_version_id` and `expected_activation_seq`.
+A reservation starts with a null active version and sequence 0. Read the
+pair before preparing the activation and preserve it through staging and
+trial. Recovering a reservation returns the current pair.
+
+For a fresh activation, check the owner, candidate, trial, `worker_id` and
+ready `lease_id` with `draining: false`. Compare both expected values under
+the share lock in the same transaction. On either mismatch return
+`409 version_changed` with `retryable: false` and leave the publication
+untouched. Return `409 stale_lease` for a stale generation, `409 share_offline`
+for a draining lease or `409 trial_required` for missing or superseded proof.
+
+Commit the version, display name and incremented `activation_seq` together.
+Increment by one for every newly committed activation, including a rollback
+and a display-name change on the same version. Candidate registration, lease
+changes and successful replays leave the counter unchanged. Return
+`409 invalid_transition` if an increment would exceed the wire range. Carry
+out any requested invitation separately after successful activation.
 
 ### Invitations
 
@@ -169,7 +189,8 @@ Serialize contenders for the same key. Equal fingerprints observe one committed 
 | `submitRun` | Preserve the key for the account's lifetime and keep a non-reusable tombstone on account deletion. While retained, authenticate the submitter and return the original `201` before checking current grant, version, lease or unattached upload expiry. After retention return `410 run_expired`. Never create a replacement run from that key. |
 | `registerVersion` | Keep the small receipt for the share's lifetime. Recover a lost trial ID with the original key, even after 24 hours. An old receipt cannot revive a superseded trial. Reuse an active digest's persisted matching passing proof for restart or rename. |
 | `inviteRecipient` and `redeemInvitation` | A valid replay must still represent the live invitation or grant. A consumed token can identify its original grant for as long as that grant is live. A consumed or revoked invitation cannot be reissued through replay. After the invitation replay window, rotate an outstanding invitation deliberately. Recover a still-live grant as its bound subject. |
-| `activateVersion` and `revokeRecipient` | Replay for 24 hours after commit. After expiry inspect the active pointer and name or access list. Reconcile before any fresh operation. |
+| `activateVersion` | Replay for 24 hours after commit. Recheck authorization and lease fencing, then return the stored response before testing the current version and sequence. A replay returns the original outcome and leaves the current publication and counter intact. After expiry inspect the current owner state and reconcile before any fresh activation. |
+| `revokeRecipient` | Replay for 24 hours after commit. After expiry inspect the current access list and reconcile before any fresh operation. |
 | `reserveUpload` and `claimAssignment` | Replay for 24 hours subject to current authorization and fencing. Recover from the saved upload ID or assigned-work listing before issuing another key. A cached claim can never authorize a second launch. |
 
 Unless given a longer lifetime above, discard protected reply bodies after 24 hours and preserve non-reusable key tombstones. An expired reply returns `410 key_expired`. Intentional retries after ambiguous failures retain the exact key. PUT operations use their resource identity, revision or offset. Lease renewals extend the same generation. Cancellation, upload completion and lease release are intrinsically repeatable. Worker credential issuance can safely mint a replacement.

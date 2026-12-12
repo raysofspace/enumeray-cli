@@ -113,6 +113,20 @@ again. Verify exit 1, both version IDs in the diagnostic and zero new uploads
 or runs. Run again with the newly active version's ID and the existing inputs.
 Require acceptance pinned to the new version.
 
+On a new share, read the null active version and sequence 0 from
+`ReservedShare`, then activate A using the initial pair. Under the same live
+lease, prepare an activation of C with expectations A and sequence 1. Hold
+it before the activation transaction. Activate B at sequence 2 and
+reactivate A at sequence 3. Drop the rollback reply and recover its original
+response by exact key replay. Check through `ReservedShare` that the counter
+is still 3. Release the request for C. Require `409 version_changed` with
+`retryable: false`, and verify that A, its display name and sequence 3 are
+unchanged.
+
+Prepare two display-name overrides for A from sequence 3. Commit one and
+require sequence 4. Submit the other with its original expectation, observe
+the same conflict and verify that the committed name survives.
+
 #### AC-01
 
 **[Invite a verified recipient](../behaviour/access.md)**

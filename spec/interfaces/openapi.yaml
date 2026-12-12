@@ -36,7 +36,7 @@ paths:
         - {User: []}
       responses:
         '200':
-          description: Reservation for this owner. An existing share is unchanged.
+          description: Reservation for this owner and a snapshot of its current publication state.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ReservedShare'}
@@ -92,8 +92,9 @@ paths:
       operationId: activateVersion
       summary: Atomically activate the candidate and name
       tags: [Sharing]
-      description: Require a matching ready lease with draining false, the expected active version and a passing trial when declared.
-        A stale precondition returns 409.
+      description: Require a matching ready lease with draining false, the expected active version and activation sequence,
+        and a passing trial when declared. Compare and increment the sequence in the publication transaction.
+        A stale expectation returns 409 version_changed.
       x-user-scopes: ['shares:manage']
       security:
         - {User: []}
@@ -798,20 +799,34 @@ components:
           items: {type: string, enum: ['shares:manage', 'shares:read', 'runs:write', 'runs:read']}
           uniqueItems: true
     ReservedShare:
-      description: Owner state. Both IDs are null on a new reservation.
+      description: Owner publication state. A new reservation has null active_version_id and worker_id, and activation_seq zero.
       type: object
       additionalProperties: false
-      required: [share, active_version_id, worker_id]
+      required: [share, active_version_id, activation_seq, worker_id]
       properties:
         share: {$ref: '#/components/schemas/ShareRef'}
         active_version_id:
           oneOf:
             - {$ref: '#/components/schemas/Id'}
             - {type: 'null'}
+        activation_seq:
+          description: The publication counter read with the active version in the same observation.
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
         worker_id:
           oneOf:
             - {$ref: '#/components/schemas/Id'}
             - {type: 'null'}
+      examples:
+        - share: sh_0123456789abcdef0123456789abcdef
+          active_version_id: null
+          activation_seq: 0
+          worker_id: null
+        - share: sh_0123456789abcdef0123456789abcdef
+          active_version_id: 550e8400-e29b-41d4-a716-446655440001
+          activation_seq: 3
+          worker_id: 550e8400-e29b-41d4-a716-446655440020
     Description:
       description: Published contract, share owner identity and availability for an authorized principal.
       type: object
@@ -878,16 +893,17 @@ components:
             - {$ref: '#/components/schemas/Id'}
             - {type: 'null'}
     Activation:
-      description: Compare expected_version_id with the active version. Use null for first activation. Trial is
-        null exactly when the candidate omits smoke_test.
+      description: Compare both expected values with the current publication. For first activation use a null
+        expected_version_id and expected_activation_seq zero. Trial is null exactly when the candidate omits smoke_test.
       type: object
       additionalProperties: false
-      required: [expected_version_id, worker_id, lease_id, name, trial]
+      required: [expected_version_id, expected_activation_seq, worker_id, lease_id, name, trial]
       properties:
         expected_version_id:
           oneOf:
             - {$ref: '#/components/schemas/Id'}
             - {type: 'null'}
+        expected_activation_seq: {type: integer, minimum: 0, maximum: 9007199254740991}
         worker_id: {$ref: '#/components/schemas/Id'}
         lease_id: {$ref: '#/components/schemas/Id'}
         name: {$ref: ./schemas/publication.schema.json#/$defs/label}
@@ -895,6 +911,19 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/TrialPass'}
             - {type: 'null'}
+      examples:
+        - expected_version_id: null
+          expected_activation_seq: 0
+          worker_id: 550e8400-e29b-41d4-a716-446655440020
+          lease_id: 550e8400-e29b-41d4-a716-446655440040
+          name: Hello world
+          trial: null
+        - expected_version_id: 550e8400-e29b-41d4-a716-446655440001
+          expected_activation_seq: 3
+          worker_id: 550e8400-e29b-41d4-a716-446655440020
+          lease_id: 550e8400-e29b-41d4-a716-446655440040
+          name: Hello world
+          trial: null
     TrialPass:
       description: The owner attests that the exact staged candidate passed the byte comparison.
       type: object
