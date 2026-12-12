@@ -187,6 +187,29 @@ without an upload reservation or disclosure of run data. With a ready lease
 and an empty queue for the calling worker, require `204` from claim even when
 another share has queued work. Verify the other share's queue is unchanged.
 
+#### AC-04
+
+**[List accessible shares](../interfaces/cli.md#shares)**
+
+Sign in with a published share of your own, published shares granted by
+other authors, an unredeemed invitation and an unpublished reservation.
+Include two published shares with the same name and different publishers.
+Stop one granted share's worker. From an empty directory on the same
+service, require `shares` to show exactly the owned and granted published
+shares, with their full references, names, publisher emails and availability.
+Verify the display order, the single JSON result and zero workspace writes.
+Use the offline share's listed reference to read its published description.
+A signed-in outsider sees an empty result and exits 0. Deny a worker token.
+
+Use one-reference pages from a snapshot with at least three eligible shares.
+After the first page, revoke access to the second share and redeem a new
+grant. Rename the third share and close its admission before its page is
+read. Require the second page to be empty with a continuation and the third
+page to show the current name and offline status. Reject use of that cursor
+by another account. A fresh list includes the newly granted share and omits
+the revoked share. A description request using the revoked reference from
+an earlier listing gets the usual private-resource denial.
+
 ### Recipient and workspace
 
 #### CL-01

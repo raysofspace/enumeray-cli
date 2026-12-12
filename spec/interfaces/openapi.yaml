@@ -22,6 +22,25 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Account'}
         default: {$ref: '#/components/responses/Failure'}
+  /shares:
+    get:
+      operationId: listShares
+      summary: List published shares accessible to this account
+      tags: [Sharing]
+      description: Snapshot the caller's owned and currently granted share references. Recheck access on each page.
+      x-user-scopes: ['shares:read']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Cursor'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: A page of authorized share summaries.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SharePage'}
+        default: {$ref: '#/components/responses/Failure'}
   /shares/{share}:
     parameters:
       - {$ref: '#/components/parameters/Share'}
@@ -852,6 +871,14 @@ components:
           active_version_id: 550e8400-e29b-41d4-a716-446655440001
           activation_seq: 3
           worker_id: 550e8400-e29b-41d4-a716-446655440020
+    Publisher:
+      description: The share owner's stable account ID and verified email from the service account record.
+      type: object
+      additionalProperties: false
+      required: [user_id, email]
+      properties:
+        user_id: {$ref: '#/components/schemas/Id'}
+        email: {$ref: '#/components/schemas/Email'}
     Description:
       description: Published contract, share owner identity and availability for an authorized principal.
       type: object
@@ -861,14 +888,7 @@ components:
         share: {$ref: '#/components/schemas/ShareRef'}
         name: {$ref: ./schemas/publication.schema.json#/$defs/label}
         version_id: {$ref: '#/components/schemas/Id'}
-        publisher:
-          description: The share owner's stable account ID and verified email from the service account record.
-          type: object
-          additionalProperties: false
-          required: [user_id, email]
-          properties:
-            user_id: {$ref: '#/components/schemas/Id'}
-            email: {$ref: '#/components/schemas/Email'}
+        publisher: {$ref: '#/components/schemas/Publisher'}
         online:
           type: boolean
           description: The active version is accepting new runs under a live ready lease with draining false.
@@ -891,6 +911,45 @@ components:
           outputs:
             hello.txt: {media_type: text/plain, required: true}
           can_cancel: true
+    ShareSummary:
+      description: A published share visible to the caller at page read time.
+      type: object
+      additionalProperties: false
+      required: [share, name, publisher, online]
+      properties:
+        share: {$ref: '#/components/schemas/ShareRef'}
+        name: {$ref: ./schemas/publication.schema.json#/$defs/label}
+        publisher: {$ref: '#/components/schemas/Publisher'}
+        online:
+          type: boolean
+          description: Availability of the active version under the same rule as Description.online.
+    SharePage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/ShareSummary'}
+        next_cursor: {type: [string, 'null'], minLength: 1, maxLength: 2048}
+      examples:
+        - items:
+            - share: sh_0123456789abcdef0123456789abcdef
+              name: Hello world
+              publisher:
+                user_id: 550e8400-e29b-41d4-a716-446655440010
+                email: owner@example.org
+              online: true
+            - share: sh_92d03b4f20fc4b2396c3b319d255f1b3
+              name: Meter readings
+              publisher:
+                user_id: 550e8400-e29b-41d4-a716-446655440011
+                email: lee@example.org
+              online: false
+          next_cursor: null
+        - items: []
+          next_cursor: inert-shares-cursor
     Candidate:
       description: Only the contract and the release fingerprint cross the wire. The owner retains source and smoke
         fixtures.

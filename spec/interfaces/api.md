@@ -16,7 +16,7 @@ The [OpenAPI 3.1 contract](openapi.yaml) defines every request, response, parame
 | Principal | Scope | Authorized operations and resource boundary |
 | --- | --- | --- |
 | Owner | `shares:manage` | Reserve or recover the owner's share, register and activate its versions, manage recipients and issue its worker token. |
-| Owner or recipient | `shares:read` | Redeem a valid invitation as its intended recipient. Describe a published version only as owner or current grantee. |
+| Owner or recipient | `shares:read` | Redeem a valid invitation as its intended recipient. List published shares and describe published versions as their owner or current grantee. |
 | Submitter | `runs:write` | Stage own inputs and submit to accessible shares. Request cancellation of one's own accepted runs. |
 | Submitter | `runs:read` | List and inspect own retained runs, and read their logs and output bytes. |
 | Bound worker | `Worker` scheme | Lease, claim and reconcile work for exactly one share. Read assigned inputs and upload logs and outputs under that assignment. |
@@ -27,6 +27,7 @@ The worker uses a short-lived `enumeray-worker` audience credential, never the o
 
 | Method and path | Request and successful response | Required effect |
 | --- | --- | --- |
+| `GET /shares` | `cursor`, `limit` → `200 SharePage` | List published shares the signed-in account owns or has a current grant to access. |
 | `PUT /shares/{share}` | Empty → `200 ReservedShare` | Reserve the locally generated random reference or return the owner's existing binding. Return its active version and activation counter from one observation. Persist the reference before the first call. A collision with another owner returns `409 share_conflict`. |
 | `POST /shares/{share}/versions` | `Candidate` → `201 Version` | Validate the public contract and register the staged digest. Return the version and, when needed, a trial ID. |
 | `POST /shares/{share}/versions/{version_id}/activate` | `Activation` → `200 Description` | Atomically compare the active pointer and activation counter, prove readiness and publish the version and display name. |
@@ -36,13 +37,33 @@ The worker uses a short-lived `enumeray-worker` audience credential, never the o
 | `GET /shares/{share}/access` | `cursor`, `limit` → `200 AccessPage` | List unexpired invitations and live grants by original normalized address. |
 | `POST /shares/{share}/revoke` | `Recipient` → `200 Access` | Revoke the grant and outstanding invitations by that address, including an already absent record. |
 
+### List accessible shares
+
+`GET /shares` requires `shares:read`. Include a share with an active
+published version when the caller owns it or has a current grant bound
+to their verified account UUID. Include offline shares. Pending invitations
+and unpublished reservations are outside the list.
+
+Snapshot the eligible references in ascending reference order on the first
+request. Scan up to `limit` snapshot references per page under the
+[pagination rules](#logs-and-pagination). For each page, read current
+authorization, active publication, display name, publisher and lease
+availability in the same service observation. Skip entries that no longer
+qualify and advance past them even when the page is empty. Shares first
+published or granted after the snapshot appear in a fresh listing.
+
+Each `ShareSummary` contains the reference, current name, publisher and
+`online` for the active version, using the same availability rule as
+`GET /shares/{share}`. Authorize subsequent description reads and
+submissions independently of the listing.
+
 ### Publisher identity
 
-In each `Description`, populate `publisher.user_id` and `publisher.email` from
-the share owner's stable account UUID and verified email stored by the service.
-The publisher comes from the same owner binding for every version. A fresh
-authorized description read returns the owner's latest recorded verified email
-without a new activation.
+In each `Description` and `ShareSummary`, populate `publisher.user_id` and
+`publisher.email` from the share owner's stable account UUID and verified
+email stored by the service. The publisher comes from the same owner binding
+for every version. A fresh authorized read returns the owner's latest
+recorded verified email without a new activation.
 
 Apply the share's description authorization to these fields. Return them only
 to the owner or a current grantee. A pending invitation alone confers no
@@ -192,7 +213,7 @@ After the program and optional fetch complete, upload eligible outputs for this 
 
 ## Logs and pagination
 
-* `limit` is 1–100, default 100. Access, run and assignment listings snapshot their authorized rows on the first request. Return `next_cursor: null` at the end. Bind every opaque cursor to caller, resource, filters and worker generation where applicable. A list snapshot expires in 15 minutes. On `410 cursor_expired` restart the list and deduplicate by identity. Recheck authorization on each page. For assignment pages stop before the next item would exceed 16 MiB of serialized response data. Always return at least one item when available, even if it alone exceeds that soft target. An invalid or foreign cursor yields `400 invalid_cursor`.
+* `limit` is 1–100, default 100. Access, share, run and assignment listings snapshot their authorized rows or references on the first request. Return `next_cursor: null` at the end. Bind every opaque cursor to caller, resource, filters and worker generation where applicable. A list snapshot expires in 15 minutes. On `410 cursor_expired` restart the list and deduplicate by identity. Recheck authorization on each page. For assignment pages stop before the next item would exceed 16 MiB of serialized response data. Always return at least one item when available, even if it alone exceeds that soft target. An invalid or foreign cursor yields `400 invalid_cursor`.
 * Log `offset` starts at zero and increases by one per record across stdout and stderr. Encode 1–65,536 bytes per record as standard padded RFC 4648 base64. Up to 100 consecutive records fit a batch. Accept exact duplicate prefixes, reject gaps or changed data and append only the unseen suffix atomically. `next_offset` is the first uncommitted record. `close: true` seals both streams only after a terminal observation. It can accompany the last records or an empty batch. Repeat a lost close safely.
 * The combined log budget is 1 GiB of decoded payload. Reserve the final 30 bytes. If another byte would exceed the ordinary budget, split the data at the boundary, emit a final stderr record containing exactly `[enumeray: log limit reached]\n` with one LF, and set `truncated_at` in that batch to the marker's global offset. The service checks the limit and marker before committing the flag. Keep draining program pipes while discarding excess. Reject further appends beyond the marker. Closing remains explicit. Acknowledgements and pages report `truncated_at` as that offset or `null`. A program printing this text by itself sets no flag.
 * `GET /runs/{run_id}/logs` defaults to `stream=all` and `wait=0`. Capture a high-water offset at the first page. `next_cursor` identifies both the next scanned offset and this boundary, even for an empty page. A filter may skip offsets. Set `snapshot_end` after scanning to the boundary. Finite readers stop there. A following reader presents that cursor again to open the next bounded snapshot. `closed` means both streams are sealed and no later matching record remains. Log cursors live as long as their retained logs.

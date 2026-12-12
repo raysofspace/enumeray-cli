@@ -53,6 +53,26 @@ enumeray -C experiment submit --set max_kwh=120 --wait
 Open the collected `exceptions.csv` in the printed run directory. The report
 has header `meter_id,kwh` and only one data row, `M-02,143`.
 
+## Find a share again
+
+Lee accepted the meter invitation earlier. On a new machine Lee signs in
+to the same service and lists the accessible shares.
+
+```sh
+enumeray auth login
+enumeray shares
+```
+
+Find `Meter readings` by name and verified publisher email, then copy its
+listed reference in place of `SHARE`.
+
+```sh
+enumeray init SHARE experiment
+```
+
+An offline share still has its published interface. Lee can initialize
+the workspace and submit once the worker is online.
+
 ## Check a prepared workspace
 
 Lee has accepted the invitation and wants to check the meter inputs before

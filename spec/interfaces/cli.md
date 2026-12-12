@@ -10,6 +10,7 @@ enumeray [-h | --help | --version]
 
 share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT]
       [--max-queued LIMIT] [--drain-on-stop]
+shares
 describe SHARE
 init SHARE [PATH]
 submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
@@ -79,6 +80,16 @@ detaches safely and exits 130. A first interrupt before serving also detaches.
 Loss of authority before the work is settled or failure to confirm release exits
 1 with any unfinished work preserved for recovery. The option applies to this invocation.
 [Shutdown protocol](../behaviour/workers.md#draining-on-shutdown)
+
+### shares
+
+List the published shares the signed-in account owns or can access on the
+configured service. Read every page of the [share listing](api.md#list-accessible-shares)
+before reporting the result. Order by display name in UTF-8 byte order, then
+by share reference. Show the name, verified publisher email, online or
+offline status, and full reference for each share. Use the reference with
+`describe`, `init` or `submit`. The command reads service metadata from any
+directory. An empty list exits 0.
 
 ### describe
 
@@ -275,6 +286,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | Command or event | Required data |
 | --- | --- |
 | `share` live | `ready` with `share, version_id, name, online, max_queued` when first available and again when a different version becomes active. A null `max_queued` uses the ordinary admission rules. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
+| `shares` | `shares` array of `ShareSummary` values in display order. |
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
 | `submit` in submission or resume mode | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. When a timed wait expires with collection pending, emit one `pending` record with `local_id, path, receipt, observation, collection`. Read `observation` and `collection` from the saved run record. `observation` is null until a `Run` has been saved. |

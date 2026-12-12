@@ -1,6 +1,6 @@
 # Enumeray 2 feature catalogue
 
-The baseline has **36 capabilities**. Each row owns an observable requirement and points to its detailed contract and acceptance test. IDs are permanent. Change status only with reviewable evidence for the paired revisions. A passing example alone does not qualify a feature.
+The baseline has **37 capabilities**. Each row owns an observable requirement and points to its detailed contract and acceptance test. IDs are permanent. Change status only with reviewable evidence for the paired revisions. A passing example alone does not qualify a feature.
 
 | Status | Evidence required |
 | --- | --- |
@@ -23,6 +23,7 @@ The baseline has **36 capabilities**. Each row owns an observable requirement an
 | AC-01 | [Invite a verified recipient](behaviour/access.md) | [Case](verification/acceptance.md#ac-01) | Specified |
 | AC-02 | [List, rotate and revoke access](behaviour/access.md#revocation-boundary) | [Case](verification/acceptance.md#ac-02) | Specified |
 | AC-03 | [Enforce object-level privacy](interfaces/api.md#principals-and-scopes) | [Case](verification/acceptance.md#ac-03) | Specified |
+| AC-04 | [List accessible shares](interfaces/cli.md#shares) | [Case](verification/acceptance.md#ac-04) | Specified |
 
 ## Recipient and workspace
 
