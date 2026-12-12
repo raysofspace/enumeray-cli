@@ -47,6 +47,16 @@ enumeray -C experiment submit --set max_kwh=120 --wait
 Open the collected `exceptions.csv` in the printed run directory. The report
 has header `meter_id,kwh` and only one data row, `M-02,143`.
 
+## Share a solver with one licence
+
+The author starts the worker in the solver project.
+
+```sh
+enumeray share . --max-parallel 1
+```
+
+Two invited colleagues can submit to the share. The worker claims the earlier run and leaves the other queued until the first execution is confirmed finished. If the solver uses Slurm, waiting in Slurm's queue already occupies the slot. The worker keeps the saved limit when the author restarts with `enumeray share .`.
+
 ## Follow two long jobs
 
 ```sh

@@ -20,6 +20,8 @@ The author supplies the [manifest](publication.md), program and any declared fix
 
 The private [state base](configuration.md) holds `workers/<worker_id>/` with an exclusive host lock, matching binding, lease and activation journal, `releases/<digest>/`, `trials/<trial_id>/` and `runs/<run_id>/`. Execution roots must be on the filesystem visible to any external job. The site's state base may select such a filesystem. Keep service credentials in the secure store and outside every execution tree. See the [execution layout](execution.md).
 
+Private worker state also records the saved `max_parallel` count for the bound share. Write the count atomically under the worker lock. See [parallel job limit](../behaviour/workers.md#parallel-job-limit) for recovery and defaults.
+
 ## Recipient workspace
 
 ```text

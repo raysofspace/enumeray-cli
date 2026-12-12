@@ -73,6 +73,12 @@ Place an unrelated secret, a nested declared file and a fixture beside the entry
 
 Change one expected LF to CRLF, then separately add an extra output and exceed the trial deadline. All three block activation. The prior version and display name still serve. Interrupt after launch and prove the same trial identity, deadline and launch count on restart.
 
+With `--max-parallel 1`, restart with a live assignment and a new candidate
+requiring a trial. Confirm that the trial waits without starting its deadline.
+After the assignment reaches a confirmed terminal state, observe one trial
+launch. Lose the session while that trial may still be running and verify that
+the replacement worker keeps its slot occupied until it has definitive evidence.
+
 #### SH-04
 
 **[Activate conditionally and pin work](../behaviour/sharing.md#activation-and-availability)**
@@ -203,11 +209,23 @@ A delayed write from the old generation cannot mutate its successor.
 
 Lose the first claim reply before journaling the assignment. With an intact ledger, recover and launch once. Repeat with a lost ledger after possible launch. Observe unknown and no new launch. Include a terminal assignment with unreported results on a later page.
 
+With `--max-parallel 1`, leave one live assignment and one unassigned queued
+run. Restart without the flag and return the live assignment on a later page
+during recovery. Observe the saved limit and no further claim while the first
+assignment may still be running. Confirm its termination and check that the
+queued run can be claimed while result delivery is pending.
+
 #### EX-01
 
 **[Invoke a local program](../interfaces/execution.md#invocation)**
 
 Run hello-world, the compiled counter and binary image example. Check two absolute arguments, scratch cwd, EOF on stdin, run variables, separate streams, absence of service secrets and byte equality of each expected tree. Run two concurrently with identical filenames and verify isolation.
+
+Start a fresh worker with `--max-parallel 1` and hold the first local process
+open. Accept a second submission while the first runs and verify it stays
+unassigned. Once the first terminal report commits, observe the second
+assignment and launch. Try `--max-parallel 0` and verify exit 2 with no change
+to the saved count or share state.
 
 #### EX-02
 
@@ -226,6 +244,11 @@ Disconnect the CLI after started.txt appears, edit the candidate into an invalid
 **[Track external work through hooks](../interfaces/execution.md#external-execution)**
 
 Exercise queued, running, malformed status, unknown, then terminal. An ambiguous launcher exit never starts another job. Confirm status and cancel receive exactly one run path. Interrupt fetch, retry it in the same workspace and verify stable output bytes.
+
+With `--max-parallel 1`, accept two jobs. Keep the first job queued in the
+external scheduler, then report unknown. Confirm the second remains unassigned
+through both observations. Confirm the first job has ended and observe one
+launcher invocation for the second after the terminal report commits.
 
 #### EX-05
 

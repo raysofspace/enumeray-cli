@@ -8,7 +8,7 @@ Run one foreground process to share a program. Submit once per new run. The two 
 enumeray [-C DIR] [--json] COMMAND
 enumeray [-h | --help | --version]
 
-share [PATH] [--name NAME] [--with EMAIL]
+share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT]
 describe SHARE
 init SHARE [PATH]
 submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
@@ -47,6 +47,8 @@ Global `-C DIR` selects an existing directory before resolving relative command 
 Use `PATH` or `.`. Require a trusted host and writable private state. Lock the project binding. On restart recover previously accepted work and the last usable release before reading any edited files. To publish, validate [publication.json](publication.md), resolve the runtime, stage the declared release, run any required trial and activate. Print the stable share reference, active version, display name and availability as soon as ready. Continue serving in the foreground. An already serving process rejects a second local instance.
 
 `--name` supplies a display name on successful activation. Without it, preserve the current display name, using the manifest name initially. `--with` creates a private invitation after activation, writes it exclusively and reports its path. If invitation creation or handoff fails, report the completed activation and the failed step separately. Preserve the active serving loop and provide the `access invite` recovery command. A fatal start failure exits 1 or 2. Ctrl+C closes admission, detaches safely and exits 130. [Sharing lifecycle](../behaviour/sharing.md)
+
+`--max-parallel COUNT` sets the number of job slots for the bound share. Use ASCII decimal digits for an integer from 1 through 4,294,967,295. An invalid value exits 2 before changing local or service state. The first start defaults to two slots. Later starts keep the saved limit unless given a new count. The worker applies the limit across versions of the share. When all slots are occupied, recipients can still submit and their work stays queued under the existing admission rules. See the [capacity rules](../behaviour/workers.md#parallel-job-limit).
 
 ### describe
 
