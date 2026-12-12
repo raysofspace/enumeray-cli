@@ -12,4 +12,9 @@ Retention is measured by server UTC time. User-visible expiry ends access atomic
 | Host state | Retain unresolved trials, intents, workspaces and unsent reports. Reclaim a finished run's working files only after terminal, output and log acknowledgements are durable. Keep activation records and every activated release. An assignment list cannot prove that a superseded release has no queued pins. |
 | Recipient copies | Remain under the recipient's control. Completed transfer scratch is removable after verification. No service action remotely deletes a local bundle or export. |
 
+Expose the recorded UTC deadline as `Run.expires_at` after terminal
+confirmation, result finalization and log closure have all committed.
+Before then, the field is `null`. The deadline is based on the last of
+those service commits. Reads and downloads preserve the recorded deadline.
+
 A successful download, an offline worker, access revocation or cancellation request has no independent cleanup effect. On authorized retrieval after expiry, return `410 run_expired`. Preserve already verified local bytes and the last trustworthy receipt. Operators must distinguish active storage from encrypted backups. Restoring a backup must reapply expiry, revocation and tombstones before allowing access or admission.

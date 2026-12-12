@@ -68,7 +68,7 @@ Redemption is atomic and single-use. After a lost reply the same account present
 | Method and path | Request and successful response | Semantics |
 | --- | --- | --- |
 | `POST /runs` | `Submission` → `201 Receipt` | Require a durable `Idempotency-Key`. A successful replay returns the original acceptance receipt. |
-| `GET /runs/{run_id}` | Empty → `200 Run` | Current outcome, cancellation, times, log closure and nullable final manifest. Poll this resource for collection. |
+| `GET /runs/{run_id}` | Empty → `200 Run` | Current outcome, cancellation, times, log closure, nullable final manifest and recorded expiry. Poll this resource for collection. |
 | `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
 | `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
 
@@ -134,7 +134,7 @@ After the program and optional fetch complete, upload eligible outputs for this 
 4. For an ambiguous submission, replay `POST /runs` first. A committed request wins even after the initial upload expiry. On `410 blob_expired` with no acceptance, reserve a new upload using a fresh transfer key and `restore_blob_id` for the retained reservation. Require the exact owner, target, size and digest. Reject an attached or mismatched reservation. Restore the original blob ID, verify the frozen bytes again and retry the unchanged run request. An expired upload ID alone does not establish run failure.
 5. For a full download require `200`. For `Range: bytes=START-END` or `bytes=START-` require `206`, inclusive `Content-Range` with full size, `Content-Length` and the expected full-file `X-Blob-SHA256`. Clip an oversized end to the final byte. Reject multiple ranges, invalid bounds and starts past the file with `416`. A zero-byte file uses a full read. Verify the reassembled file before installing. The [transfer specification](../behaviour/transfers.md) governs local snapshots, conflicts and resumable writes.
 
-Keep run bytes, outcome and log cursors for 30 days after the last service commit among terminal confirmation, result finalization and log closure. Unresolved work stays pinned. Expiry returns `410 run_expired` to its authorized principal and retains a permanent acceptance tombstone. Collection or cancellation alone never initiates deletion.
+Keep run bytes, outcome and log cursors for 30 days after the last service commit among terminal confirmation, result finalization and log closure. Unresolved work stays pinned. `Run.expires_at` contains the recorded UTC deadline once all three events commit and is null until then. Expiry returns `410 run_expired` to its authorized principal and retains a permanent acceptance tombstone. Collection or cancellation alone never initiates deletion.
 
 ## Replay and concurrent mutations
 
@@ -209,7 +209,7 @@ The service returns `201` with the same receipt on exact replay.
 }
 ```
 
-Retrieve `GET /api/v2/runs/550e8400-e29b-41d4-a716-446655440003`. The OpenAPI `Run` example gives the matching final observation. Its only output blob has 22 bytes and SHA-256 `58ec5d3472615203c5b7a685782b1471d642bc8001223a61bd4526e5cf8a111f`. Reading `GET /api/v2/blobs/550e8400-e29b-41d4-a716-446655440004` returns the exact [expected CSV](../examples/meter-readings/expected/exceptions.csv). A new request for an offline share instead receives a `409` error such as
+Retrieve `GET /api/v2/runs/550e8400-e29b-41d4-a716-446655440003`. The OpenAPI `Run` example gives the matching final observation. Logs close last at `2026-12-11T09:00:10Z`, so `expires_at` is `2027-01-10T09:00:10Z`. Its only output blob has 22 bytes and SHA-256 `58ec5d3472615203c5b7a685782b1471d642bc8001223a61bd4526e5cf8a111f`. Reading `GET /api/v2/blobs/550e8400-e29b-41d4-a716-446655440004` returns the exact [expected CSV](../examples/meter-readings/expected/exceptions.csv). A new request for an offline share instead receives a `409` error such as
 
 ```json
 {

@@ -101,8 +101,10 @@ Without a target, list every local run in directory order, including interrupted
 output inventory to the human-readable status. Show whether the result is
 complete and list each path and kind in manifest order, with the size in bytes
 for each file. Report a finalized empty inventory explicitly. When a result is
-pending, report that status and finish the observation. Use run metadata
-without downloading file contents. Apply the usual stale observation rules.
+pending, report that status and finish the observation. Show the recorded
+`expires_at` timestamp in UTC as the download deadline. If no deadline has
+been set, say so. Use run metadata without downloading file contents.
+Apply the usual stale observation rules.
 
 ### logs
 
@@ -153,7 +155,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
 | `submit` | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. |
-| `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response with the inventory in `observation.result`. |
+| `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response. The inventory is in `observation.result` and the nullable deadline is in `observation.expires_at`. |
 | `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |
 | `cancel` | `local_id, observation` (Run), including cancellation and outcome. |
 | `collect` | `local_id, observation, collection, path` and optional `export` path. On successful `--file` collection also include `file_path`, the absolute path of the selected local file. Pending reports the normal run fields with unfinished collection. |

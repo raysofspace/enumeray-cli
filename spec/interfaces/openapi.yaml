@@ -1068,7 +1068,7 @@ components:
       type: object
       additionalProperties: false
       required: [run_id, share, version_id, state, cancellation, accepted_at, started_at, finished_at, logs_closed,
-        result]
+        result, expires_at]
       properties:
         run_id: {$ref: '#/components/schemas/Id'}
         share: {$ref: '#/components/schemas/ShareRef'}
@@ -1085,6 +1085,12 @@ components:
             - {$ref: '#/components/schemas/Timestamp'}
             - {type: 'null'}
         logs_closed: {type: boolean}
+        expires_at:
+          description: Recorded UTC deadline for retained run data. Null until terminal confirmation, result
+            finalization and log closure have all committed.
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
         result:
           oneOf:
             - {$ref: '#/components/schemas/Result'}
@@ -1099,6 +1105,7 @@ components:
           started_at: '2026-12-11T09:00:07Z'
           finished_at: '2026-12-11T09:00:08Z'
           logs_closed: true
+          expires_at: '2027-01-10T09:00:10Z'
           result:
             complete: true
             entries:

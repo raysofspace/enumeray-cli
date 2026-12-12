@@ -76,7 +76,10 @@ enumeray collect tree --file digests/nested/top.txt --wait
 
 The digest is verified in the usual run output directory. With other files
 still on the service, the local collection is partial. `enumeray collect tree`
-can fetch the remaining files and verify the full inventory.
+can fetch the remaining files and verify the full inventory. Use the deadline
+shown by `status tree --outputs` to decide when to collect the rest. The
+deadline appears once the service has recorded termination, finalized the
+outputs and closed the logs.
 
 ## Recover a disruption
 

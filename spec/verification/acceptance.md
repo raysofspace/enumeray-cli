@@ -168,8 +168,10 @@ result finalization. Require a pending indication before finalization. For a
 finalized incomplete result, compare every retained entry's path, kind and file
 size in manifest order, including a zero-byte file and an empty directory.
 Require the incomplete indication. Verify that a finalized empty result is
-reported as empty. In JSON, compare the selected run's `observation.result`
-with the service manifest. Observe zero blob requests and zero files created
+reported as empty. Check that the listing reports an unset deadline when
+`expires_at` is null, and shows the service's exact UTC deadline once set.
+In JSON, compare the selected run's `observation.result` and
+`observation.expires_at` with the service observation. Observe zero blob requests and zero files created
 in the output directory during inspection. Require exit 2 if `--watch` and
 `--outputs` are combined.
 
@@ -336,6 +338,15 @@ Repeat with an optional archive slot and require the same incomplete result.
 **[Expire and reclaim safely](../behaviour/retention.md)**
 
 Advance a controlled clock across upload inactivity, unattached verification and finalized retention deadlines. Race cleanup with attachment. Referenced and unresolved bytes survive. Expired run access returns 410 and exact acceptance replay never launches again.
+
+Commit terminal confirmation and the result while holding log closure.
+Require a null `Run.expires_at`. Close logs at a known server time and require
+the recorded deadline exactly 30 days later. Repeat with log closure before
+result finalization, and prove that the later server commit sets the
+deadline even when the reported process finish time was earlier. Download
+an output and confirm the deadline remains fixed. Verify that an authorized
+`GET /runs/{run_id}` returns the deadline just before expiry and
+`410 run_expired` at expiry.
 
 #### AP-01
 

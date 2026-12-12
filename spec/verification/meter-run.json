@@ -53,6 +53,7 @@
     "started_at": "2026-12-11T09:00:07Z",
     "finished_at": "2026-12-11T09:00:08Z",
     "logs_closed": true,
+    "expires_at": "2027-01-10T09:00:10Z",
     "result": {
       "complete": true,
       "entries": [
