@@ -19,6 +19,12 @@ enumeray submit SHARE --invite-file PATH --wait
 
 The CLI redeems the invitation, reads the active description and freezes the validated inputs. Before sending them, it reports the publisher's verified email and explains that the inputs go through the service to the publisher's worker. After collection, read the reported run directory. At `max_kwh = 120` the report has header `meter_id,kwh` and exactly one data row, `M-02,143`. Compare with the [expected file](../examples/meter-readings/expected/exceptions.csv). Lee can remove the invitation file after successful redemption. `enumeray submit --wait` creates a second run using the saved share.
 
+If the share is closed to new runs, `submit` reports it before copying or
+uploading Lee's inputs. Lee can try again once it is accepting runs. If the
+share closes during the upload and admission returns `share_offline`, Lee
+can use `enumeray submit --resume RUN` with the printed local reference when
+the share reopens.
+
 A script that needs the full report can use `enumeray submit --wait --require-success`.
 It can use exit 0 to proceed after successful execution, complete results and
 verified collection. If the run failed, the CLI saves the available files and

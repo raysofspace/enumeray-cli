@@ -76,19 +76,33 @@ line breaks so recipients can copy worked examples.
 
 ### submit
 
-Use explicit `SHARE` or the saved workspace default. If both are missing exit 2. With `--invite-file`, require the selected share and configured origin to match the private file and redeem before describing. A fresh explicit share overrides a saved default for this run only. Save the first default when its first local snapshot commits.
+A fresh submission uses explicit `SHARE` or the saved workspace default. If both are missing exit 2. With `--invite-file`, require the selected share and configured origin to match the private file and redeem before describing. A fresh explicit share overrides a saved default for this run only. Save the first default when its first local snapshot commits.
 
-1. Read the authorized description of the active version. If `--expect-version VERSION_ID` is supplied, compare it with the description's `version_id`. On mismatch, report both IDs in a non-retryable `version_changed` error and exit 1 before creating a local run, freezing inputs or making any upload request. Then read `inputs/` or `--inputs DIR` using the selected version. A missing implicit root means empty inputs. An explicit missing directory is invalid. Parse optional `parameters.json` as a JSON object.
-2. Apply repeated `--set KEY=JSON` in argument order, splitting only at the first equals sign. Each value is one JSON scalar. Last assignment to a declared key wins. Example `--set 'label="trial A"'`. Apply missing defaults, reject unknowns and validate the [effective inputs](inputs-outputs.md).
-3. Reserve a fresh ID and optional `--name` alias, freeze the effective bytes and save transfer state. In human mode, report the local reference and the verified publisher email from the description used for this submission on stderr. Explain that inputs pass through the service to that publisher's worker. Flush the notice before the first upload request, or before submission when there are no files. Upload only the snapshot. Persist the exact request and retry key before asking for acceptance.
-4. Save the receipt and print the local ID, alias, run path, server ID and selected version. Default completion is acceptance. `--wait` continues as `collect RUN --wait` and returns its result, including partial files.
+1. Read a fresh authorized description of the active version. If
+   `--expect-version VERSION_ID` is supplied, compare it with the description's
+   `version_id`. On mismatch, report both IDs in a non-retryable
+   `version_changed` error and exit 1.
+2. Check `online` from the same description. If false, report that the share is
+   closed to new runs and exit 1 immediately, including with `--wait`. In JSON
+   emit one local `error` with code `share_offline` and `retryable: true`.
+   Perform both checks before reading or freezing inputs, allocating a local
+   run or alias, changing the workspace default, uploading or posting a
+   submission. Any invitation redemption has already happened.
+3. Read `inputs/` or `--inputs DIR` using the selected version. A missing
+   implicit root means empty inputs. An explicit missing directory is invalid.
+   Parse optional `parameters.json` as a JSON object.
+4. Apply repeated `--set KEY=JSON` in argument order, splitting only at the first equals sign. Each value is one JSON scalar. Last assignment to a declared key wins. Example `--set 'label="trial A"'`. Apply missing defaults, reject unknowns and validate the [effective inputs](inputs-outputs.md).
+5. Reserve a fresh ID and optional `--name` alias, freeze the effective bytes and save transfer state. In human mode, report the local reference and the verified publisher email from the description used for this submission on stderr. Explain that inputs pass through the service to that publisher's worker. Flush the notice before the first upload request, or before submission when there are no files. Upload only the snapshot. Persist the exact request and retry key before asking for acceptance.
+6. Save the receipt and print the local ID, alias, run path, server ID and selected version. Default completion is acceptance. `--wait` continues as `collect RUN --wait` and returns its result, including partial files.
 
-Bind the fresh request to the selected version through admission. If the
-selected version is no longer active at admission, surface the service's
-`version_changed` error. To use the newly active version, review its description
-and start a fresh submission. See [run admission](../behaviour/runs.md#admission).
+Bind the fresh request to the selected version. At admission the service
+rechecks that version and availability. If the selected version is no longer
+active, surface `version_changed`. To use the newly active version, review
+its description and start a fresh submission. If admission returns
+`share_offline`, report the local reference and retain the prepared request
+and snapshot for `submit --resume RUN`. See [run admission](../behaviour/runs.md#admission).
 
-After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Resume accepts `--wait` with optional `--require-success`, and global options. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. A finalized local collection can be verified again. A new `submit` always allocates a different identity. [Recovery](../behaviour/recovery.md)
+After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Resume accepts `--wait` with optional `--require-success`, and global options. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. If the receipt is missing and acceptance may have committed, replay the saved request and key before any availability check. A finalized local collection can be verified again. Each fresh run uses a new identity. [Recovery](../behaviour/recovery.md)
 
 #### Require a successful run
 

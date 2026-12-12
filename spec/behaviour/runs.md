@@ -4,9 +4,12 @@ Local preparation, server execution, cancellation, reporting and collection have
 
 ## Admission
 
+The CLI [checks availability before preparing fresh inputs](../interfaces/cli.md#submit).
+The service makes the admission decision at commit.
+
 1. Authenticate the active account and check the operation scope. Parse a strictly bounded, well-formed request. Identify the logical mutation by account, operation and idempotency key. Compare the canonical original request before applying defaults. Serialize attempts for that key.
 2. On matching committed acceptance return the original Receipt before checking mutable access, active version, lease or input expiry. A changed request under the same key conflicts. An expired run returns `run_expired`. Never create another run in either case.
-3. For a fresh request recheck private access, exact active version and a live, ready worker lease with `draining: false`. Apply declared defaults, validate the effective object, slots and the caller's verified immutable input references. Lock against access changes, activation, drain, lease closure and cleanup through commit. Reject a stale version, even if its interface is identical. If the drain commits first, return `409 share_offline` with no accepted run.
+3. For a fresh request recheck private access, exact active version and a live, ready worker lease with `draining: false`. Apply declared defaults, validate the effective object, slots and the caller's verified immutable input references. Lock against access changes, activation, drain, lease closure and cleanup through commit. Reject a stale version, even if its interface is identical. Return `409 share_offline` with no accepted run if the share has no live, ready lease accepting submissions.
 4. Commit the pin, effective input record, file attachments, queue row and immutable receipt together. A lost response is recovered via step 2. Before commit there is no accepted run and invalid submissions consume no execution capacity.
 
 The accepted identity includes service, share, version, worker and submitter. Claim binds at most one assignment. Execute only from the pinned release. Reusing an idempotency key for `submit --resume` is mandatory. Giving the same data to a new `submit` intentionally produces another run.

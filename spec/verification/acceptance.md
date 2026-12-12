@@ -163,6 +163,20 @@ or accepted runs. Repeat with the ID from `describe` and require that version
 in the receipt. An invalid UUID or use of `--expect-version` with `--resume`
 exits 2 before network mutation.
 
+With an authorized description reporting `online: false`, run fresh `submit`
+and `--json submit --wait` against valid file inputs. Verify exit 1 immediately
+after the description and a message that the share is closed to new runs. In
+JSON, check `share_offline` and `retryable: true`. Observe zero input reads,
+workspace writes, uploads and submission requests. A version mismatch on the
+same closed share still reports `version_changed`.
+
+Repeat with `online: true`. Pause the fresh submission after file upload,
+close admission and let the request reach the admission check. Require a
+service `409 share_offline`, zero accepted runs and the prepared local record
+intact. Edit the working inputs, reopen admission on the same version and
+resume by local ID. Require one accepted run with the original frozen inputs
+and request key.
+
 #### CL-05
 
 **[Report status and structured output](../interfaces/cli.md#automation)**
@@ -185,7 +199,11 @@ in the output directory during inspection. Require exit 2 if `--watch` and
 
 **[Resume an ambiguous submission](../behaviour/recovery.md)**
 
-Drop the acceptance response after commit, edit and remove the editable inputs, revoke the grant and close the lease. Resume with --wait using the local ID. Recover the same receipt without a second run. Damaging a pending frozen byte blocks upload.
+Drop the acceptance response after commit, edit and remove the editable inputs,
+revoke the grant and close the lease. Resume with `--wait` using the local ID.
+Verify the exact acceptance request and key are replayed before any
+availability check. Recover the same receipt without a second run. Damaging
+a pending frozen byte blocks upload.
 
 ### Execution and recovery
 
@@ -199,8 +217,9 @@ unready lease, reconcile an empty assignment list and become ready. An empty
 claim returns `204`. Submit successfully while ready and claim the run using
 the same credential and live lease.
 
-Check fresh admission after explicit lease release and, separately, after
-abrupt loss plus 60 seconds. Both offline submissions fail without acceptance.
+Send a valid fresh submission directly to the service after explicit lease
+release and, separately, after abrupt loss plus 60 seconds. Both requests
+return `409 share_offline` without acceptance.
 A delayed write from the old generation cannot mutate its successor.
 
 #### WK-02
