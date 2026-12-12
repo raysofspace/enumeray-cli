@@ -235,8 +235,9 @@ paths:
       operationId: renewLease
       summary: Acquire, renew, change readiness or close admission for a drain
       tags: [Workers]
-      description: Renew every 20 seconds. Setting draining true requires a live generation and closes admission
-        at commit for the remainder of that generation. An expired or released lease ID cannot be revived.
+      description: Renew every 20 seconds. Set the share's waiting-run limit when acquiring a generation.
+        Setting draining true closes admission for the remainder of the live generation.
+        An expired or released lease ID cannot be revived.
       security:
         - {Worker: []}
       requestBody:
@@ -414,7 +415,7 @@ paths:
       summary: Accept or replay a version-pinned invocation
       tags: [Runs]
       description: Under one transaction recheck the grant, active version, ready worker lease with draining false,
-        effective values and immutable file links. Consult accepted keys before fresh admission.
+        effective values, immutable file links and waiting-run capacity. Consult accepted keys before fresh admission.
       x-user-scopes: ['runs:write']
       security:
         - {User: []}
@@ -431,6 +432,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Receipt'}
+        '409': {$ref: '#/components/responses/Failure'}
         default: {$ref: '#/components/responses/Failure'}
   /runs/{run_id}:
     parameters:
@@ -803,6 +805,11 @@ components:
             message: The worker lease expired.
             retryable: true
             request_id: 550e8400-e29b-41d4-a716-446655440030
+        - error:
+            code: queue_full
+            message: The share's waiting queue is full.
+            retryable: true
+            request_id: 550e8400-e29b-41d4-a716-446655440031
     Account:
       type: object
       additionalProperties: false
@@ -1027,27 +1034,50 @@ components:
           type: boolean
           const: true
           description: Close admission on the current live lease. Omission preserves its drain flag.
+        max_queued:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 4294967295
+          description: Set the share's waiting-run limit on acquisition. Null clears it. Omission keeps the saved value.
+      if:
+        required: [max_queued]
+      then:
+        properties:
+          ready: {const: false}
+        not: {required: [draining]}
       examples:
         - lease_id: 550e8400-e29b-41d4-a716-446655440040
           ready: false
         - lease_id: 550e8400-e29b-41d4-a716-446655440040
           ready: true
           draining: true
+        - lease_id: 550e8400-e29b-41d4-a716-446655440041
+          ready: false
+          max_queued: 10
+        - lease_id: 550e8400-e29b-41d4-a716-446655440042
+          ready: false
+          max_queued: null
     Lease:
       type: object
       additionalProperties: false
-      required: [lease_id, ready, draining, expires_at]
+      required: [lease_id, ready, draining, max_queued, expires_at]
       properties:
         lease_id: {$ref: '#/components/schemas/Id'}
         ready: {type: boolean}
         draining:
           type: boolean
           description: Admission is closed for the rest of this lease generation when true.
+        max_queued:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 4294967295
+          description: Effective waiting-run limit for the bound share. Null means unlimited.
         expires_at: {$ref: '#/components/schemas/Timestamp'}
       examples:
         - lease_id: 550e8400-e29b-41d4-a716-446655440040
           ready: true
           draining: true
+          max_queued: 10
           expires_at: '2026-07-26T14:01:00Z'
     File:
       type: object
@@ -1382,6 +1412,7 @@ components:
         - share_conflict
         - digest_conflict
         - share_offline
+        - queue_full
         - version_changed
         - trial_required
         - worker_bound

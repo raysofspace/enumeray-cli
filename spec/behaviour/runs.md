@@ -10,9 +10,30 @@ The service makes the admission decision at commit.
 1. Authenticate the active account and check the operation scope. Parse a strictly bounded, well-formed request. Identify the logical mutation by account, operation and idempotency key. Compare the canonical original request before applying defaults. Serialize attempts for that key.
 2. On matching committed acceptance return the original Receipt before checking mutable access, active version, lease or input expiry. A changed request under the same key conflicts. An expired run returns `run_expired`. Never create another run in either case.
 3. For a fresh request recheck private access, exact active version and a live, ready worker lease with `draining: false`. Apply declared defaults, validate the effective object, slots and the caller's verified immutable input references. Lock against access changes, activation, drain, lease closure and cleanup through commit. Reject a stale version, even if its interface is identical. Return `409 share_offline` with no accepted run if the share has no live, ready lease accepting submissions.
-4. Commit the pin, share display name, effective input record, file attachments, queue row and immutable receipt together. A lost response is recovered via step 2. Before commit there is no accepted run and invalid submissions consume no execution capacity.
+4. Check the [waiting-run limit](#waiting-run-limit) for the share.
+5. Commit the pin, share display name, effective input record, file attachments, queue row and immutable receipt together. A lost response is recovered via step 2. Before commit there is no accepted run and invalid submissions consume no execution capacity.
 
 The accepted identity includes service, share, version, worker and submitter. Claim binds at most one assignment. Execute only from the pinned release. Reusing an idempotency key for `submit --resume` is mandatory. Giving the same data to a new `submit` intentionally produces another run.
+
+## Waiting-run limit
+
+An author can set a limit on accepted runs waiting for a worker claim with
+[`share --max-queued`](../interfaces/cli.md#share). Count every accepted run
+for that share whose state is `queued` and which has no assignment. The count
+spans versions and submitters. A committed claim or pre-assignment
+cancellation frees one place. Assignments awaiting launch, including jobs in
+an external scheduler's queue, are already claimed.
+
+Serialize the count and insertion with other fresh admissions, claims,
+pre-assignment cancellations and limit changes. At or above the configured
+limit, return retryable `409 queue_full` before accepting the run or attaching
+its inputs. Preserve the prepared upload references under their usual
+[expiry rules](retention.md). The same request and key can be retried when
+capacity opens. An accepted key still recovers its original receipt.
+
+Continue claiming and processing all previously accepted runs after lowering
+the limit. Fresh admissions resume when the waiting count drops below the
+new limit. With the limit unset, the usual admission rules apply.
 
 ## Execution
 

@@ -77,6 +77,22 @@ enumeray share . --max-parallel 1
 
 Two invited colleagues can submit to the share. The worker claims the earlier run and leaves the other queued until the first execution is confirmed finished. If the solver uses Slurm, waiting in Slurm's queue already occupies the slot. The worker keeps the saved limit when the author restarts with `enumeray share .`.
 
+## Limit a share's waiting queue
+
+The author of a solver with one licence starts it with one job slot and
+ten waiting places.
+
+```sh
+enumeray share . --max-parallel 1 --max-queued 10
+```
+
+With one run claimed and ten accepted runs waiting, a new submission
+reports a full queue. The recipient can retry the prepared run later with
+`enumeray submit --resume RUN`. Once a worker claims one of the waiting
+runs or its submitter cancels it, the service can admit another run.
+An ordinary restart keeps the limit. To remove it, restart with
+`--max-queued unlimited`.
+
 ## Finish queued work before maintenance
 
 The author opts in when starting the worker.

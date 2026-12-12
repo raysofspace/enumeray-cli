@@ -93,7 +93,10 @@ Redemption is atomic and single-use. After a lost reply the same account present
 | `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
 | `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
 
-Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Pin the version, worker, share display name, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
+Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Apply the [share's waiting-run limit](../behaviour/runs.md#waiting-run-limit) in the same transaction. Pin the version, worker, share display name, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
+For a valid fresh submission at the limit return `409 queue_full` with
+`retryable: true`. The description's `online` field reports the lease's
+availability. The service checks waiting capacity at admission.
 
 `GET /runs` requires `runs:read`. Bind the list to the authenticated account's
 immutable submitter ID in this service. Include only that account's retained
@@ -138,6 +141,24 @@ All calls originate at the host. A signed-in owner obtains a worker credential. 
 3. Before becoming ready, page through all assigned work and reconcile it with the local journal and [execution evidence](execution.md). Include scheduler jobs and work pinned to older versions. Read or repair existing assignments while recovering. Hold new claims and admission. Recover release digests and quarantine uncertain launches. If the lease is lost during normal service, reacquire from the beginning. During a drain, follow the shutdown protocol.
 4. Set `ready: true` under the same lease only when reconciliation is complete. A live ready lease permits claims of accepted work pinned to the worker. Fresh admissions and activations also require `draining: false`. Renew independently of long polls, execution and byte transfers. Releasing or losing the lease closes admission and fences future service writes. It never implicitly cancels jobs or reassigns them.
 5. On shutdown [drain or detach](../behaviour/workers.md#draining-on-shutdown), then close the lease and preserve evidence. If release cannot reach the service, expiry supplies the bound. A restarted process uses a new generation after the prior one closes. A stale call returns `409 stale_lease`. Never rely on a client's clock or an old success response as launch permission.
+
+### Configure the waiting-run limit
+
+The bound worker can set the share's saved `max_queued` in the
+`PUT /worker/lease` acquisition request with `ready: false` and the drain
+flag omitted. An integer sets the [limit](../behaviour/runs.md#waiting-run-limit).
+Explicit null clears it. Omission uses the saved setting, initially null.
+Validate the worker binding and lease generation, and commit the setting
+and new lease together before becoming ready. Every successful lease
+response includes the effective `max_queued`.
+
+After a lost acquisition reply, repeat the saved request with the same
+lease ID. A matching setting on that live generation renews it and reports
+its current readiness and drain state. A different setting on a live
+generation returns `409 invalid_transition` with `retryable: false`.
+Renew and change readiness with `max_queued` omitted after acquisition
+is confirmed. Closing a lease preserves the share's saved limit.
+A closed or expired generation returns `409 stale_lease`.
 
 ### Close admission for a drain
 
@@ -227,7 +248,7 @@ Responses outside the success codes in OpenAPI carry `Error`, including an opaqu
 | 403 | `forbidden` for missing scope, disabled authority or an invalid invitation, including wrong recipient, expiration or revocation |
 | 404 | `not_found` for absent or inaccessible private resources, including unknown runs, unpublished versions and foreign blobs |
 | 405 | `method_not_allowed` with `Allow` listing supported methods |
-| 409 | `key_conflict`, `in_progress`, `share_conflict`, `digest_conflict`, `share_offline`, `version_changed`, `trial_required`, `worker_bound`, `stale_lease`, `already_granted`, `cancellation_unsupported`, `invalid_transition`, `revision_conflict`, `log_conflict`, `result_final`, `part_conflict`, `parts_missing` or `blob_conflict` for a failed state precondition |
+| 409 | `key_conflict`, `in_progress`, `share_conflict`, `digest_conflict`, `share_offline`, `queue_full`, `version_changed`, `trial_required`, `worker_bound`, `stale_lease`, `already_granted`, `cancellation_unsupported`, `invalid_transition`, `revision_conflict`, `log_conflict`, `result_final`, `part_conflict`, `parts_missing` or `blob_conflict` for a failed state precondition |
 | 410 | `cursor_expired`, `key_expired`, `upload_expired`, `blob_expired` or `run_expired`, each requiring the specific recovery above |
 | 413 | `limit_exceeded` for a byte, entry or configured quota bound |
 | 415 | `unsupported_media_type` for incorrect content type or encoding |
@@ -236,7 +257,7 @@ Responses outside the success codes in OpenAPI carry `Error`, including an opaqu
 | 429 | `rate_limited` with integer `Retry-After` seconds |
 | 500, 503 | `internal_error` or `unavailable`. A `503` includes integer `Retry-After` seconds |
 
-`retryable` means the identical logical request can be retried after a transient fault, including `in_progress`, `share_offline`, quota throttling or a transient service failure. Honor `Retry-After` before retrying with exponential backoff and jitter. Refresh expired credentials once. For `stale_lease`, key or digest conflicts and other permanent errors stop the failing operation and reconcile its specific state. Never regenerate a run key automatically.
+`retryable` means the identical logical request can be retried after a transient fault, including `in_progress`, `share_offline`, `queue_full`, quota throttling or a transient service failure. Honor `Retry-After` before retrying with exponential backoff and jitter. Refresh expired credentials once. For `stale_lease`, key or digest conflicts and other permanent errors stop the failing operation and reconcile its specific state. Never regenerate a run key automatically.
 
 ## Meter exchange
 

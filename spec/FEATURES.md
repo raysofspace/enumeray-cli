@@ -1,6 +1,6 @@
 # Enumeray 2 feature catalogue
 
-The baseline has **35 capabilities**. Each row owns an observable requirement and points to its detailed contract and acceptance test. IDs are permanent. Change status only with reviewable evidence for the paired revisions. A passing example alone does not qualify a feature.
+The baseline has **36 capabilities**. Each row owns an observable requirement and points to its detailed contract and acceptance test. IDs are permanent. Change status only with reviewable evidence for the paired revisions. A passing example alone does not qualify a feature.
 
 | Status | Evidence required |
 | --- | --- |
@@ -52,6 +52,7 @@ The baseline has **35 capabilities**. Each row owns an observable requirement an
 | RN-01 | [Admit atomically and replay](behaviour/runs.md#admission) | [Case](verification/acceptance.md#rn-01) | Specified |
 | RN-02 | [Cancel durably](behaviour/runs.md#cancellation) | [Case](verification/acceptance.md#rn-02) | Specified |
 | RN-03 | [Distinguish outcome and delivery](behaviour/runs.md#delivery) | [Case](verification/acceptance.md#rn-03) | Specified |
+| RN-04 | [Limit waiting runs per share](behaviour/runs.md#waiting-run-limit) | [Case](verification/acceptance.md#rn-04) | Specified |
 | LG-01 | [Reconnect logs and report truncation](behaviour/logging.md) | [Case](verification/acceptance.md#lg-01) | Specified |
 
 ## Files and protocol

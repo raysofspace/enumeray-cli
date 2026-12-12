@@ -8,7 +8,8 @@ Run one foreground process to share a program. Submit once per new run. The two 
 enumeray [-C DIR] [--json] COMMAND
 enumeray [-h | --help | --version]
 
-share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT] [--drain-on-stop]
+share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT]
+      [--max-queued LIMIT] [--drain-on-stop]
 describe SHARE
 init SHARE [PATH]
 submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
@@ -58,7 +59,16 @@ replacement version after activation. [Update procedure](../behaviour/sharing.md
 
 `--name` supplies a display name on successful activation. Without it, preserve the current display name, using the manifest name initially. `--with` creates a private invitation after activation, writes it exclusively and reports its path. If invitation creation or handoff fails, report the completed activation and the failed step separately. Preserve the active serving loop and provide the `access invite` recovery command. A fatal start failure exits 1 or 2. By default Ctrl+C closes admission, detaches safely and exits 130. [Sharing lifecycle](../behaviour/sharing.md)
 
-`--max-parallel COUNT` sets the number of job slots for the bound share. Use ASCII decimal digits for an integer from 1 through 4,294,967,295. An invalid value exits 2 before changing local or service state. The first start defaults to two slots. Later starts keep the saved limit unless given a new count. The worker applies the limit across versions of the share. When all slots are occupied, recipients can still submit and their work stays queued under the existing admission rules. See the [capacity rules](../behaviour/workers.md#parallel-job-limit).
+`--max-parallel COUNT` sets the number of job slots for the bound share. Use ASCII decimal digits for an integer from 1 through 4,294,967,295. An invalid value exits 2 before changing local or service state. The first start defaults to two slots. Later starts keep the saved limit unless given a new count. The worker applies the limit across versions of the share. Admitted runs wait in the service queue when all slots are occupied. See the [capacity rules](../behaviour/workers.md#parallel-job-limit).
+
+`--max-queued LIMIT` caps the number of accepted runs waiting to be claimed
+for this share. Use ASCII decimal digits for an integer from 1 through
+4,294,967,295, or the literal `unlimited` to clear the cap. Invalid values
+exit 2 before local or service changes. By default a new share has no cap.
+Restart the worker with the flag to set or clear the saved limit. An
+ordinary restart uses the last committed limit. Report the effective limit
+with the share's ready announcement. See the [admission rules](../behaviour/runs.md#waiting-run-limit)
+and [lease configuration](api.md#configure-the-waiting-run-limit).
 
 With `--drain-on-stop`, the first Ctrl+C while serving an active version
 closes admission and keeps the worker running for all accepted work, including
@@ -109,8 +119,12 @@ Bind the fresh request to the selected version. At admission the service
 rechecks that version and availability. If the selected version is no longer
 active, surface `version_changed`. To use the newly active version, review
 its description and start a fresh submission. If admission returns
-`share_offline`, report the local reference and retain the prepared request
-and snapshot for `submit --resume RUN`. See [run admission](../behaviour/runs.md#admission).
+`share_offline` or `queue_full`, report the local reference and retain the
+prepared request and snapshot for `submit --resume RUN`. For `queue_full`,
+report that the waiting queue is full and exit 1 immediately, including with
+`--wait`. In JSON emit one `error` with `queue_full`, `retryable: true`, the
+service request ID and the local reference. Use the same behavior if a
+resumed submission is refused. See [run admission](../behaviour/runs.md#admission).
 
 After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Resume accepts `--wait` with optional `--require-success` and `--wait-timeout`, and global options. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. If the receipt is missing and acceptance may have committed, replay the saved request and key before any availability check. A finalized local collection can be verified again. Each fresh run uses a new identity. [Recovery](../behaviour/recovery.md)
 
@@ -260,7 +274,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 
 | Command or event | Required data |
 | --- | --- |
-| `share` live | `ready` with `share, version_id, name, online` when first available and again when a different version becomes active. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
+| `share` live | `ready` with `share, version_id, name, online, max_queued` when first available and again when a different version becomes active. A null `max_queued` uses the ordinary admission rules. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
 | `submit` in submission or resume mode | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. When a timed wait expires with collection pending, emit one `pending` record with `local_id, path, receipt, observation, collection`. Read `observation` and `collection` from the saved run record. `observation` is null until a `Run` has been saved. |

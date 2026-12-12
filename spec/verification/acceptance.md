@@ -465,6 +465,35 @@ finalizing the result, resume with both wait options and `--require-success`.
 Require the usual `success_required` exit 1 after verifying the partial
 result, with the original receipt.
 
+#### RN-04
+
+**[Limit waiting runs per share](../behaviour/runs.md#waiting-run-limit)**
+
+Start with `share --max-parallel 1 --max-queued 2`. Leave one assignment
+in `queued` while it awaits a confirmed start and one run unassigned.
+Submit two valid fresh requests as different grantees for the last waiting
+place. Require one accepted receipt and one `409 queue_full` with
+`retryable: true`. Check the refused request has neither an accepted run
+nor attached inputs. Confirm the already assigned run used only a job slot.
+A caller without a grant receives the ordinary access denial.
+
+Run `submit --wait` against the full queue and require exit 1, one JSON
+`error` event and a prepared local run reference. Replay a committed key
+while full and recover the same receipt. Race a claim and, separately,
+pre-assignment cancellation against admission at the limit. Test both commit
+orders. Once a place opens, use `submit --resume` and check exactly one
+acceptance for that key. Require the original request, frozen inputs and
+verified uploads to be reused.
+
+Restart with the flag omitted and confirm the saved limit in the ready
+response. Lower the cap to one with two runs still waiting, including one
+from a previous version. Verify both still run in usual order and fresh
+admissions resume only below the new limit. Restart with
+`--max-queued unlimited` and observe null and ordinary admission. Reject
+invalid CLI values before mutation, verify an exact repeated acquisition
+after a lost reply and reject a stale generation's attempt to change the
+limit.
+
 #### LG-01
 
 **[Reconnect logs and report truncation](../behaviour/logging.md)**
