@@ -98,7 +98,12 @@ When cancellation stops the process during its sleep, the confirmed outcome is `
 
 Use a site-approved submission host with built-in `/usr/bin/python3`, working `sbatch`, `squeue`, `sacct` and `scancel`, Slurm accounting, and a shared filesystem for the staged version and run workspace. The compute node needs `sh` and `awk`. Set the site's account and partition in [count.sbatch](slurm/author/count.sbatch) before sharing if the defaults are unsuitable. The sample requests one node and one task for at most three minutes.
 
-The [wrapper](slurm/author/slurm.py) writes a durable per-run intent before `sbatch`. To test a lost reply on a disposable scheduler, let submission succeed and suppress the `sbatch` response. Restart the worker on the same state. Require a single job under the original UUID, owner and cluster, and the same three-line count. An ambiguous lookup yields `unknown`. Releasing a second job or cancelling a different allocation fails the scenario.
+The [wrapper](slurm/author/slurm.py) writes a durable per-run intent before `sbatch`.
+If the OS rejects starting `sbatch`, the wrapper preserves that failure so repeated
+status reads report `failed`. The local example verifier also exercises a fake
+`sbatch` with an uncertain reply using a private command path.
+
+To test a lost reply on a disposable scheduler, let submission succeed and suppress the `sbatch` response. Restart the worker on the same state. Require a single job under the original UUID, owner and cluster, and the same three-line count. An ambiguous lookup yields `unknown`. Releasing a second job or cancelling a different allocation fails the scenario.
 
 ## Failure, retry and collection
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.12
-"""Compare the seven local reference programs with their specified output trees."""
+"""Check the local reference programs and the Slurm reference wrapper."""
 
 import json
 import os
@@ -100,6 +100,57 @@ class LocalExamples(unittest.TestCase):
                 with self.subTest(example=name, case=case), tempfile.TemporaryDirectory() as root:
                     self.check_example(EXAMPLES / name, case, Path(root).resolve())
                     print(f"{name} ({case}) passed", flush=True)
+
+    def test_slurm_submission_evidence(self):
+        for command_available, expected in ((False, "failed"), (True, "unknown")):
+            with self.subTest(command_available=command_available), tempfile.TemporaryDirectory() as root:
+                root = Path(root).resolve()
+                release = root / "release"
+                stage_project(EXAMPLES / "slurm", release)
+                run = root / "run"
+                for directory in ("inputs", "work", "state", "outputs", "logs"):
+                    (run / directory).mkdir(parents=True)
+                commands = root / "commands"
+                commands.mkdir()
+                stubs = {"squeue": "exit 0\n", "sacct": "exit 0\n"}
+                if command_available:
+                    stubs["sbatch"] = (
+                        "printf '%s\\n' attempt >> \"$TOOL_RUN_DIR/state/backend-attempts\"\n"
+                        "exit 1\n"
+                    )
+                for name, body in stubs.items():
+                    command = commands / name
+                    command.write_text("#!/bin/sh\n" + body)
+                    command.chmod(0o700)
+
+                env = {
+                    "HOME": str(run),
+                    "PATH": str(commands),
+                    "TOOL_RUN_ID": str(uuid.uuid4()),
+                    "TOOL_RUN_DIR": str(run),
+                    "TOOL_MODEL_DIR": str(release),
+                }
+
+                def invoke(script, *arguments, check=True):
+                    return subprocess.run(
+                        [sys.executable, "-B", release / script, *arguments],
+                        cwd=run / "work", env=env, stdin=subprocess.DEVNULL,
+                        capture_output=True, check=check, timeout=10,
+                    )
+
+                invoke("run", run / "inputs", run / "outputs")
+                for _ in range(2):
+                    self.assertEqual(json.loads(invoke("status", run).stdout), {"state": expected})
+                duplicate = invoke("run", run / "inputs", run / "outputs", check=False)
+                self.assertNotEqual(duplicate.returncode, 0)
+                attempts = run / "state/backend-attempts"
+                if command_available:
+                    self.assertEqual(attempts.read_text(), "attempt\n")
+                else:
+                    self.assertFalse(attempts.exists())
+                    receipt = run / "state/slurm-receipt.json"
+                    receipt.write_text('{"id":"123","cluster":"fixture"}')
+                    self.assertEqual(json.loads(invoke("status", run).stdout), {"state": "unknown"})
 
     def check_example(self, example, case, root):
         release = root / "release"

@@ -48,24 +48,48 @@ Without `hooks` the entrypoint **is the job**. It must remain attached until its
 
 ## External execution
 
-Declaring `hooks.status` makes the entrypoint a **launcher**. It receives the same two paths and has the same environment. The author wrapper must persist its own submission intent under `state/`, using exclusive, durable creation before the scheduler call. Include a correlation key derived from the run UUID and enough site evidence to disambiguate recycled IDs. Persist the scheduler receipt before returning. Limit the launcher to 120 seconds or the remaining trial budget, whichever is shorter. Stop the launcher at its deadline and reconcile using `status`. This deadline applies only to the submission process. A successful launcher exit acknowledges the attempt. A timeout, nonzero exit or missing reply can still follow successful submission. Reconcile through `status` after the launcher exits or becomes unreachable. The launcher must preserve conclusive evidence of a definitive rejection so `status` can return `failed`.
+Declaring `hooks.status` makes the entrypoint a **launcher**. It receives the
+same two paths and environment. The author chooses the execution backend and
+supplies the launcher and hooks. Backend commands, job handles and accounting
+stay in the author wrapper and its private state. The worker and service use
+the same execution contract for every backend.
+
+Before contacting the backend, persist an exclusive, durable submission
+intent under `state/`. Include a correlation key derived from the run UUID
+and enough site evidence to distinguish recycled IDs. Persist any backend
+receipt before returning. Limit the launcher to 120 seconds or the remaining
+trial budget, whichever is shorter. Stop the launcher at its deadline and
+reconcile using `status`. This deadline applies to submission.
+
+A successful launcher exit acknowledges the attempt. A timeout, nonzero exit
+or missing reply can still follow successful submission. Reconcile the original
+intent through `status` after the launcher exits or becomes unreachable. If
+the wrapper can prove that submission never started or was definitively
+rejected, preserve that proof under the original intent and return `failed`
+from `status`, including after restart. A local error proven to occur before
+the submission command could start is sufficient evidence. If submission may
+have taken place, a missing reply or empty backend lookup leaves the run
+`unknown` until there is definitive evidence.
 
 Run each hook from `work/` with **one** argument, the absolute `TOOL_RUN_DIR`, closed stdin, the same controlled environment and the same pinned release. Serialize hook calls for a run. Repeated calls must be safe. Hook diagnostics go to owner-only diagnostics. Reserve `status` stdout for its protocol. Bound each `status` and `cancel` call to 30 seconds and each `fetch` call to 120 seconds, subject to any shorter remaining trial deadline. Terminate an overrun hook, retaining all correlation records.
 
 | Hook | Successful return | Failure or uncertainty |
 | --- | --- | --- |
-| `status` | Exit 0 and emit one UTF-8 JSON object with exactly one key, for example `{"state":"running"}`. Accept only the six states below. | Malformed data, extra values, unavailable accounting, timeout or nonzero exit yields `unknown`. Retry observation with bounded backoff. |
+| `status` | Exit 0 and emit one UTF-8 JSON object with exactly one key, for example `{"state":"running"}`. Accept only the six states below. | Malformed data, extra values, missing backend evidence, timeout or nonzero exit yields `unknown`. Retry observation with bounded backoff. |
 | `cancel` | After a durable request, target the exact live job. Exit 0 acknowledges delivery. Poll `status` until terminal. | A missing hook disables external cancellation once assigned. A lost reply or nonzero exit requires another observation. Retry delivery only for the same verified live job if still requested. |
 | `fetch` | After confirmed termination, atomically materialize available results into `outputs/` and exit 0. Omission means results are already accessible. | Retry transient failures in the original workspace. Preserve the observed outcome and leave the result pending until reconciliation. For definitive partial availability, install only retained files and return 0 for normal inventory validation. |
 
-`queued` means the scheduler accepted pending work. `running` means observed live execution. `unknown` means the wrapper cannot prove the current state. `succeeded`, `failed` and `cancelled` are immutable claims based on authoritative terminal evidence. Report only changes. Progression from uncertainty to any evidenced state is possible. The cancellation hook cannot announce a terminal outcome. Configure external programs to append to the two log files, or have the wrapper copy captured output with durable byte offsets. Never forward the status protocol into user logs.
+`queued` means the backend accepted pending work. `running` means observed live execution. `unknown` means the wrapper cannot prove the current state. `succeeded`, `failed` and `cancelled` are immutable claims based on authoritative terminal evidence. Report only changes. Progression from uncertainty to any evidenced state is possible. The cancellation hook cannot announce a terminal outcome. Configure external programs to append to the two log files, or have the wrapper copy captured output with durable byte offsets. Never forward the status protocol into user logs.
 
 ### Slurm correlation
 
-The [reference wrapper](../examples/slurm/author/slurm.py) assumes an approved submission host, a shared execution tree across nodes, a single allocation per invocation and accessible accounting. It performs the following operations entirely inside the author's project.
+The [Slurm reference wrapper](../examples/slurm/author/slurm.py) implements the
+generic hooks with a site-approved submission host, a shared execution tree,
+one allocation per invocation and accessible accounting. It performs the
+following operations in the author's project.
 
 1. Persist the submitter UID, an earliest search time and `enumeray-<TOOL_RUN_ID>` before invoking `sbatch --parsable`. Direct both streams to the run logs and preserve the returned allocation ID and cluster.
-2. On recovery query both live jobs and accounting for that UID and exact name. Require one matching cluster and allocation, consistent with any receipt. Persist the handle. Absent, contradictory or ambiguous evidence means `unknown`. Never issue another scheduler submission to discover whether the first worked.
+2. If the OS proves `sbatch` could not start, retain the launch failure and report `failed` through `status`. When submission may have reached Slurm, query both live jobs and accounting for the original UID and exact name. Require one matching cluster and allocation, consistent with any receipt. Persist the handle. Absent, contradictory or ambiguous evidence means `unknown`. Never issue another scheduler submission to discover whether the first worked.
 3. Recheck allocation identity, UID, name and current live state before cancellation. Target the verified cluster and job ID with ownership and name filters. If completion won, use its accounting result.
 4. Distinguish scheduler wait from execution. Confirm the terminal allocation and applicable steps, time bounds, exit codes and absence of remaining live work. A successful report requires a completed allocation and successful recorded steps. A missing queue row alone proves nothing.
 

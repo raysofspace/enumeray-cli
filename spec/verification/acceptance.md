@@ -354,6 +354,15 @@ Disconnect the CLI after started.txt appears, edit the candidate into an invalid
 
 Exercise queued, running, malformed status, unknown, then terminal. An ambiguous launcher exit never starts another job. Confirm status and cancel receive exactly one run path. Interrupt fetch, retry it in the same workspace and verify stable output bytes.
 
+Use a controlled external launcher to exercise submission failure. First,
+prove the submission command never started and persist the failure under
+the original intent. Require `failed` from the status hook before and after
+a restart, with zero backend starts. Separately let submission start and
+lose its reply. Return `unknown` while the original outcome is unconfirmed,
+including when a backend lookup returns nothing. Recover only the original
+job when authoritative evidence appears. Check one submission attempt and
+verify that the worker observes both outcomes through the generic status hook.
+
 With `--max-parallel 1`, accept two jobs. Keep the first job queued in the
 external scheduler, then report unknown. Confirm the second remains unassigned
 through both observations. Confirm the first job has ended and observe one

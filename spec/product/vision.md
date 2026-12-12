@@ -14,7 +14,7 @@ enumeray submit SHARE --wait
 
 ## Goals
 
-* Keep the program in its working environment. Both parties initiate outbound HTTPS. The execution host needs no externally reachable port, public IP, reverse tunnel or recipient login.
+* Keep the program in its working environment. The author chooses how it runs and can use the same file interface and hooks with different execution backends. Both parties initiate outbound HTTPS. The execution host needs no externally reachable port, public IP, reverse tunnel or recipient login.
 * Make a file-based program usable across languages and disciplines. Any author who can adapt it to two directory arguments can expose it. The recipient needs no scheduler account, interpreter, compiler or source checkout.
 * Require at most one authored Enumeray configuration per side. `publication.json` is required. `inputs/parameters.json` is optional when defaults suffice. Program files, data and optional dependency locks remain ordinary files.
 * Make retries distinguishable from new work. Preserve actual input bytes, selected version, identity, logs, outcome and verified results through disconnections.
@@ -26,7 +26,7 @@ enumeray submit SHARE --wait
 | --- | --- |
 | Signed-in individual owners and recipients | Private, verified-email invitations and explicit revocation. A reference identifies a share. It grants no access. |
 | Foreground worker on the owner's trusted host | One persistent worker identity per share. Concurrent runs get separate workspaces. Host or site provides dependencies and isolation. |
-| Direct processes and external jobs | A real Slurm wrapper on an approved submission host with shared storage qualifies the external interface. Other adapters use the same hooks. |
+| Direct processes and external jobs | Authors choose the backend and supply its launcher and hooks. Slurm on an approved submission host with shared storage is the reference qualification for the external interface. |
 | File and parameter exchange | Structured scalars, file and directory slots, resumable verified transfers, retained partial results. A service may be wrapped as a finite file-to-file invocation. |
 | Human and scripted use | CLI and authenticated HTTP API. The service stores metadata and transferred data. Source and fixtures remain with the author. |
 

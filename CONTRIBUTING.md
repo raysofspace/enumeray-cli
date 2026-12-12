@@ -40,7 +40,8 @@ scripts/verify.sh full
   invalid records, and exact meter bytes. It runs offline after installation.
 - `rust` runs format, lint, locked build and process tests.
 - `examples` compiles the C++ fixture and runs the seven local examples,
-  including default, failure, cancellation, trial and directory cases. The
+  including default, failure, cancellation, trial and directory cases. It also
+  checks the reference Slurm wrapper with disposable command fixtures. The
   [bounded Slurm journey](spec/verification/acceptance.md#bounded-slurm-journey)
   requires a separate approved host.
 
