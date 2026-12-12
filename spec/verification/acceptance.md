@@ -35,9 +35,15 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
 
 ## Bounded Slurm journey
 
-Run the [wrapper](../examples/README.md#slurm-submission-host) through the same two-account commands on an approved disposable cluster with accounting, a shared directory and the sample's three-minute job limit. Record the original launch intent, allocation, cluster, UID and final evidence. Expect exactly `3` and LF. Repeat after accepting the job but dropping the submission reply and restarting the sharing process. Assert one scheduler submission, one matching allocation and a recovered handle.
+Run the [wrapper](../examples/README.md#slurm-submission-host) through the same two-account commands on an approved disposable cluster with accounting, a shared directory and the sample's three-minute job limit. Use `--wait --require-success` for submission. Record the original launch intent, allocation, cluster, UID and final evidence. Require exit 0 and exactly `3` and LF in the verified `count.txt`. Repeat after accepting the job but dropping the submission reply and restarting the sharing process. Assert one scheduler submission, one matching allocation and a recovered handle.
 
 Hold a bounded job at a barrier. Deliver cancellation once before releasing the job and once after a separately confirmed completion. Verify the matched allocation in each case, one actual cancellation in the first case, no signal to another job and the true terminal outcome in both. Simulate ambiguous accounting separately and require unknown with zero new submissions. Clean up only the identified fixture jobs.
+
+For a separate run, share a disposable variant whose batch script writes
+`count.txt` and then exits nonzero. Submit with `--wait --require-success`.
+Require the original allocation's confirmed failure, an incomplete result,
+verified collection of `count.txt` and CLI exit 1. Compare the collected file
+with the same expected count.
 
 ## Feature cases
 
@@ -141,7 +147,7 @@ Omit the threshold, then override it twice, ending at 120. Verify canonical valu
 
 **[Submit and collect in one command](../interfaces/cli.md#submit)**
 
-Execute the [canonical meter journey](#canonical-meter-journey) with no `init`. Observe the publisher notice before any upload, including when `submit` redeems the invitation. Compare the exact receipt, snapshot and output bytes. Repeat without SHARE. The second ID and key differ. With a saved default, an explicit alternate share changes only its own run. In a separate empty workspace, complete the [first run from raw readings](#first-run-from-raw-readings) using the published instructions.
+Execute the [canonical meter journey](#canonical-meter-journey) with no `init`. Observe the publisher notice before any upload, including when `submit` redeems the invitation. Compare the exact receipt, snapshot and output bytes. Repeat without SHARE using `--wait --require-success`. Require exit 0 and a different ID and key. With a saved default, an explicit alternate share changes only its own run. In a separate empty workspace, complete the [first run from raw readings](#first-run-from-raw-readings) using the published instructions.
 
 From a workspace with valid inputs, submit with `--expect-version` and a
 well-formed UUID that differs from the active version ID. Require exit 1 and
@@ -155,7 +161,7 @@ exits 2 before network mutation.
 
 **[Report status and structured output](../interfaces/cli.md#automation)**
 
-Parse every finite invocation as exactly one JSON object and live output one event at a time, including non-UTF-8 logs. Exercise exits 0, 1, 2, 3 and 130. Watch a failed program to terminal state. The status command succeeds and the run reports failure.
+Parse every finite invocation as exactly one JSON object and live output one event at a time, including non-UTF-8 logs. Exercise exits 0, 1, 2, 3 and 130. Watch a failed program to terminal state. The status command succeeds and the run reports failure. Supplying `--require-success` without `--wait` exits 2 before mutation for fresh and resumed submissions.
 
 #### CL-06
 
@@ -213,7 +219,7 @@ Exercise queued, running, malformed status, unknown, then terminal. An ambiguous
 
 **[Qualify real Slurm recovery](../examples/README.md#slurm-submission-host)**
 
-Use the bounded Slurm procedure below. Prove one allocation for the original intent, recovery after a lost reply and both terminal outcomes in cancellation races.
+Use the [bounded Slurm journey](#bounded-slurm-journey). Prove one allocation for the original intent, recovery after a lost reply, both terminal outcomes in cancellation races and the `--require-success` exit codes after verified collection.
 
 #### RN-01
 
@@ -232,6 +238,15 @@ Race claim with cancellation. Pre-claim cancellation returns a closed log and fi
 **[Distinguish outcome and delivery](../behaviour/runs.md#delivery)**
 
 Delay manifest delivery after termination. A watch exits, a nonwaiting collection returns 3 and a waiting one stays pending. Publish a verified failed partial result, then collect with exit 0. Preserve failed, complete=false and collection=verified independently.
+
+Submit the failing recovery fixture with `--wait --require-success`. Require exit
+1 after collecting the exact partial digest. In JSON, require one `error` with
+`code: "success_required"`, `retryable: false`, the receipt, run path, failed
+observation, `result.complete: false` and `collection: "verified"`. Resume that
+run with both flags and require the same outcome, receipt and bytes with one
+acceptance and launch. Also run a successful program that omits a required
+output. Require exit 1 with `state: "succeeded"`, `result.complete: false`
+and a verified collection.
 
 #### LG-01
 

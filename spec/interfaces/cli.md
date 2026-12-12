@@ -12,8 +12,9 @@ share [PATH] [--name NAME] [--with EMAIL]
 describe SHARE
 init SHARE [PATH]
 submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
-       [--invite-file PATH] [--expect-version VERSION_ID] [--wait]
-submit --resume RUN [--wait]
+       [--invite-file PATH] [--expect-version VERSION_ID]
+       [--wait [--require-success]]
+submit --resume RUN [--wait [--require-success]]
 status [RUN] [--watch]
 logs [RUN] [--follow] [--stream stdout|stderr|all]
 cancel [RUN] [--wait]
@@ -74,7 +75,20 @@ selected version is no longer active at admission, surface the service's
 `version_changed` error. To use the newly active version, review its description
 and start a fresh submission. See [run admission](../behaviour/runs.md#admission).
 
-After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Only `--wait` and global options are compatible. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. A finalized local collection can be verified again. A new `submit` always allocates a different identity. [Recovery](../behaviour/recovery.md)
+After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Resume accepts `--wait` with optional `--require-success`, and global options. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. A finalized local collection can be verified again. A new `submit` always allocates a different identity. [Recovery](../behaviour/recovery.md)
+
+#### Require a successful run
+
+`--require-success` requires `--wait` on a fresh or resumed submission. It
+uses the normal wait and collection flow, including for external execution.
+Propagate collection errors and interruptions. After collection, exit 0 only
+if the final observation has `state: "succeeded"` and `result.complete: true`,
+and local `collection` is `"verified"`.
+
+If collection succeeds and the check fails, keep the collected files and
+record, report the outcome, completeness and run path, and exit 1 with
+`success_required`. In JSON, emit one `error` event with the completed
+submission's receipt and collection fields, and set `retryable: false`.
 
 ### status
 
@@ -119,7 +133,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `share` live | `ready` with `share, version_id, name, online`. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change. |
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
-| `submit` | `local_id, path, receipt` (Receipt). With wait also include the collect fields. |
+| `submit` | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. |
 | `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. |
 | `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |
 | `cancel` | `local_id, observation` (Run), including cancellation and outcome. |
@@ -142,7 +156,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | Code | Meaning |
 | --- | --- |
 | 0 | Requested operation completed. Inspect execution, cancellation and result flags separately. An unsuccessful program may still collect successfully. |
-| 1 | Operational error, including denial, network exhaustion, missing state, corruption, unsupported cancellation or filesystem conflict. |
+| 1 | Operational error, including denial, network exhaustion, missing state, corruption, unsupported cancellation or filesystem conflict. Also used for `success_required` after collection. |
 | 2 | Invalid invocation, selection, project definition, runtime requirement or effective inputs. |
 | 3 | Non-waiting collection pending. |
 | 130 | User interruption. Preserve identity, committed state and all resumable transfers. |

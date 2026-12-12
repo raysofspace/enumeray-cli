@@ -112,6 +112,16 @@ enumeray logs partial --stream stderr
 
 The program exits 1 after the digest. The CLI successfully collects the declared partial output and exits 0. Status shows `failed` with an incomplete result. Stderr contains `Stopped after writing the digest`. Compare `outputs/digest.txt` against `../expected/digest.txt`. The file `outputs/finished.txt` must be absent.
 
+A script that needs a successful and complete result can request the extra
+check.
+
+```sh
+enumeray submit --name strict-partial --set fail=true --wait --require-success
+```
+
+This command saves the same partial digest and exits 1. The error reports
+where to find the collected files. See [submit success criteria](../interfaces/cli.md#require-a-successful-run).
+
 To exercise delivery ambiguity, run the following on a test deployment that drops the acceptance response after committing it and blocks subsequent retries until released. Interrupt the waiting CLI after the drop, edit the original input, restore connectivity and resume.
 
 ```sh
