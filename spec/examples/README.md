@@ -123,6 +123,26 @@ diff -r "$RUN_DIR/outputs" export/outputs
 cmp "$RUN_DIR/run.json" export/run.json
 ```
 
+## Output limits for shared programs
+
+Plan the declared outputs for each run around the service's
+[transfer caps](../interfaces/api.md#transfer-protocol). A published result
+can include up to 10,000 entries, with directories counted as entries, and
+up to 1 TiB of file contents. Individual files can be up to
+167,772,160,000 bytes.
+
+If valid output exceeds the entry or byte limit, the worker selects entries
+from required slots first, then considers optional entries. It uses a fixed
+path order within each group. For example, an output tree with 10,001 eligible entries whose bytes fit
+keeps 10,000 entries. The author sees a warning in `enumeray share` with
+the run ID, the cap, and the retained and omitted counts. Its private
+diagnostics identify the omitted paths.
+
+The recipient can see the incomplete result with `enumeray status RUN --outputs`
+and collect the verified files. A script using `--wait --require-success`
+receives exit 1 after the available files are collected.
+[Selection rule](../behaviour/transfers.md#apply-aggregate-output-limits)
+
 ## Live logs and cancellation
 
 In `long-running/recipient/`, start a longer run. Wait for `started`, then interrupt **log following** with Ctrl+C. The follower exits 130.

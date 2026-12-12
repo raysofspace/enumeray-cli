@@ -23,7 +23,8 @@ A transfer is an internal step of submission, execution or collection. Both side
 ### Limit checks
 
 1. The recipient CLI checks the complete input inventory. The worker checks
-   the complete output inventory it intends to publish. Check the length of
+   the complete output inventory it intends to publish after
+   [applying the aggregate limits](#apply-aggregate-output-limits). Check the length of
    each file, the entry count and the total file length before the first upload
    reservation for that inventory. Bound local snapshot storage while reading
    the entries.
@@ -57,6 +58,35 @@ the relative path, observed length and per-file cap to the owner. Verify and
 finalize the remaining eligible inventory under the normal transfer limits.
 Apply the [completeness rules](../interfaces/inputs-outputs.md#inventory-and-finalization)
 to the omitted file.
+
+### Apply aggregate output limits
+
+After applying the safe path, declaration and per-file rules, consider
+eligible entries from required output slots first, including descendants
+of required directory slots. Then consider eligible entries from optional
+slots. Within each group, use ascending unsigned UTF-8 bytes of the relative
+path. This visits a directory before its descendants.
+
+A candidate can be retained only when it is a top-level output or its
+parent is retained. Include it only if it fits both the entry count and
+total byte caps. Check the remaining allowances before copying file bytes. Continue scanning so a later entry can
+still fit. Apply the normal safe staging and verification rules to each
+candidate that fits. Charge one entry for each included directory or
+file and count the full file length at each retained file path. Use the
+usual inventory path order when serializing the manifest.
+
+Freeze the selection and record omitted relative paths and the limiting
+reason in the worker's private output journal before reserving uploads.
+Use the same frozen inventory and bytes when retrying delivery. Temporary
+storage or upload failures follow the ordinary pending and retry rules.
+
+If an aggregate cap causes omissions, finalize the verified selection with
+`complete: false`. When the snapshot is recorded, report a warning in the
+author's `share` diagnostics with the run ID, the limits reached, the
+eligible and retained entry counts and byte totals, and the omitted entry
+count. Include the location of the private diagnostics listing the omitted
+paths and reasons. The service validates the bounded manifest as submitted
+before attaching any outputs.
 
 ## Download, collect and export
 

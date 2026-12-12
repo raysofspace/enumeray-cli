@@ -71,6 +71,8 @@ ordinary restart uses the last committed limit. Report the effective limit
 with the share's ready announcement. See the [admission rules](../behaviour/runs.md#waiting-run-limit)
 and [lease configuration](api.md#configure-the-waiting-run-limit).
 
+When an output cap causes omissions, show the [output limit warning](../behaviour/transfers.md#apply-aggregate-output-limits) on the author's diagnostic stream. Use stderr in human and JSON modes. See the [author guidance](../examples/README.md#output-limits-for-shared-programs).
+
 With `--drain-on-stop`, the first Ctrl+C while serving an active version
 closes admission and keeps the worker running for all accepted work, including
 unassigned queued runs. Once every accepted run has a confirmed terminal state,

@@ -684,6 +684,29 @@ archive. Require a finalized result containing only the report with
 `state: "succeeded"`, `complete: false`, verified report bytes and exit 1.
 Repeat with an optional archive slot and require the same incomplete result.
 
+Use a successful fixture with required `z-report.txt` and an optional
+`a-details/` directory of 9,999 tiny files named `f0001.txt` through
+`f9999.txt`. The output has 10,001 eligible entries including the directory.
+Require the report, directory and first 9,998 children, even when the
+filesystem enumerates them in reverse order. Require the usual sorted
+manifest. Verify the author warning names the run and entry cap, reports
+one omission, and points to private diagnostics identifying `a-details/f9999.txt`. Observe zero reservations
+for that file. Repeat at a nested directory boundary and verify all retained
+entries have their parents.
+
+Separately exercise the byte cap with synthetic lengths. Leave a positive
+byte allowance smaller than the per-file cap after selecting required
+outputs. Use the remaining allowance plus one byte for the first optional
+file, the exact allowance for the next, and a zero-byte file after that.
+Require the last two files to fit. Check the byte-limit warning and omitted
+path and keep each file's size within its individual cap.
+
+Interrupt delivery after the selection is frozen, change the output tree
+and resume. Require the same retained paths, bytes and omissions. Finalize
+with `state: "succeeded"` and `complete: false`. Collect exactly the retained
+files and verify them. With `--wait --require-success`, require exit 1
+with `success_required` after verification.
+
 #### IO-06
 
 **[Expire and reclaim safely](../behaviour/retention.md)**
