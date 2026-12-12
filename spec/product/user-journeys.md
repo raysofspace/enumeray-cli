@@ -143,6 +143,28 @@ outputs and closed the logs.
 * If only the download stopped, use `enumeray collect RUN --wait`. An existing file with different bytes must be moved aside by its owner before collection can finish.
 * If the author stops sharing, new submissions fail once admission closes. Restart `enumeray share .` with the same project and worker state. Reconcile assigned work before admitting more. A lost scheduler reply can leave an unknown run requiring operator evidence.
 
+## Recover results on another machine
+
+Lee loses the original workspace and signs in to the same service on a new
+machine. From an empty directory, run
+
+```sh
+enumeray auth login
+enumeray runs
+```
+
+Find the intended run by the share name and submission time. Use its listed
+ID to recover the retained result.
+
+```sh
+enumeray collect --run-id RUN_ID --output meter-results
+```
+
+Read `meter-results/outputs/exceptions.csv` and the saved `result.json`.
+If the output is still pending, add `--wait` to the collection command. If
+the share is offline or Lee's grant has been revoked, the accepted run stays
+accessible to Lee through its retention period.
+
 ## Upgrade without disturbing existing work
 
 The author edits `run.py`, stops the foreground worker, and runs

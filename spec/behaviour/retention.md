@@ -16,5 +16,6 @@ Expose the recorded UTC deadline as `Run.expires_at` after terminal
 confirmation, result finalization and log closure have all committed.
 Before then, the field is `null`. The deadline is based on the last of
 those service commits. Reads and downloads preserve the recorded deadline.
+`GET /runs` lists retained runs only and omits expired runs on every page.
 
 A successful download, an offline worker, access revocation or cancellation request has no independent cleanup effect. On authorized retrieval after expiry, return `410 run_expired`. Preserve already verified local bytes and the last trustworthy receipt. Operators must distinguish active storage from encrypted backups. Restoring a backup must reapply expiry, revocation and tombstones before allowing access or admission.

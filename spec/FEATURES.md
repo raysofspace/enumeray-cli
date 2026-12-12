@@ -1,6 +1,6 @@
 # Enumeray 2 feature catalogue
 
-The baseline has **34 capabilities**. Each row owns an observable requirement and points to its detailed contract and acceptance test. IDs are permanent. Change status only with reviewable evidence for the paired revisions. A passing example alone does not qualify a feature.
+The baseline has **35 capabilities**. Each row owns an observable requirement and points to its detailed contract and acceptance test. IDs are permanent. Change status only with reviewable evidence for the paired revisions. A passing example alone does not qualify a feature.
 
 | Status | Evidence required |
 | --- | --- |
@@ -35,6 +35,7 @@ The baseline has **34 capabilities**. Each row owns an observable requirement an
 | CL-05 | [Report status and structured output](interfaces/cli.md#automation) | [Case](verification/acceptance.md#cl-05) | Specified |
 | CL-06 | [Resume an ambiguous submission](behaviour/recovery.md) | [Case](verification/acceptance.md#cl-06) | Specified |
 | CL-07 | [Validate inputs before submitting](interfaces/cli.md#validate-inputs-before-submitting) | [Case](verification/acceptance.md#cl-07) | Specified |
+| CL-08 | [Recover a result from another machine](interfaces/cli.md#collect-by-service-run-id) | [Case](verification/acceptance.md#cl-08) | Specified |
 
 ## Execution and recovery
 

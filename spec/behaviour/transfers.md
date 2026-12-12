@@ -66,6 +66,22 @@ to the omitted file.
 4. For a full collection, recreate every directory entry and verify the resulting expected tree. A partial failure preserves already verified files and the outstanding journal. Mark the canonical record verified only after every entry is materialized. `--output` selects a distinct, non-overlapping root. Export from the verified bundle under the same rules and install the receipt last. An export failure does not invalidate canonical data.
 5. Serialize concurrent collectors per run and destination. Advisory locks supplement exclusive file installation. A repeated collection rehashes existing files and never launches work. A conflicting local edit must be moved aside by its owner. No collection or export deletes remote bytes.
 
+### Recover a result by service run ID
+
+Start from an authorized run observation with a terminal outcome and finalized
+manifest. Use the same safe traversal, range verification and durable
+installation rules as [download and collect](#download-collect-and-export).
+Authenticate each blob request through the selected run's output inventory.
+
+Accept an absent or empty destination, or one with a matching private journal
+or [result record](../interfaces/workspace.md#recovered-results). Preflight
+the whole manifest, the destination tree and its record before writing.
+Reject conflicting files and a mismatched origin, account, run identity or
+finalized inventory. Reverify matching files and saved ranges. Request only
+missing bytes. Write the result record last with an atomic no-replacement
+install. If a valid record already exists, preserve that point-in-time
+record and verify the whole output tree before reporting success.
+
 ### Selective collection
 
 Validate the whole finalized manifest, then preflight the destination for

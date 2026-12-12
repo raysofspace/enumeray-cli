@@ -297,6 +297,34 @@ After a successful check, remove a required input and reopen the same version
 for submission. A fresh submit rechecks the input and fails before uploading
 or accepting a run.
 
+#### CL-08
+
+**[Recover a result from another machine](../interfaces/cli.md#collect-by-service-run-id)**
+
+Submit to two shares as one recipient using separate workspaces. Include a
+pending run and a finalized run. For the finalized run's share, have the
+publisher rename it, revoke the grant and stop the worker. Sign in as
+the original submitter from a new home and empty directory. Require `runs`
+to show the original share names, timestamps, state and result availability
+across workspaces. Verify the list reads metadata only. Check that the CLI
+reports the service ID needed by recovery even though the original workspace
+is absent.
+
+Use one-item pages and hold the listing across a new acceptance and an
+expiry. Require stable newest-first order, including for two equal acceptance
+times. Skip expired entries on continuation and show the newer run only on a
+fresh listing. A different account, including the share owner, cannot list
+or collect the recipient's runs. Reject a cursor transferred to that account.
+
+Select the finalized run from the listing. Collect by service UUID into a
+fresh destination. Interrupt a download after a verified checkpoint and
+resume the same command. Verify byte equality and the matching [result
+record](../interfaces/workspace.md#recovered-results). Confirm one admission
+and launch overall. Try a conflicting destination and preserve its contents.
+Collect a pending run without waiting and require exit 3 before creating
+output paths. Require `410 run_expired` for direct collection once retention
+ends and preserve existing local files.
+
 ### Execution and recovery
 
 #### WK-01

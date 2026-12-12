@@ -391,6 +391,24 @@ paths:
               schema: {$ref: '#/components/schemas/Result'}
         default: {$ref: '#/components/responses/Failure'}
   /runs:
+    get:
+      operationId: listRuns
+      summary: List the submitter's retained runs
+      tags: [Runs]
+      description: Return a snapshot of the caller's own accepted runs, newest first. Omit expired runs on every page.
+      x-user-scopes: ['runs:read']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Cursor'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: A page of run summaries.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RunPage'}
+        default: {$ref: '#/components/responses/Failure'}
     post:
       operationId: submitRun
       summary: Accept or replay a version-pinned invocation
@@ -1165,6 +1183,48 @@ components:
                 size: 22
                 sha256: 58ec5d3472615203c5b7a685782b1471d642bc8001223a61bd4526e5cf8a111f
                 blob_id: 550e8400-e29b-41d4-a716-446655440004
+    RunSummary:
+      description: The authenticated submitter's retained run metadata at list snapshot time.
+      type: object
+      additionalProperties: false
+      required: [run_id, share, share_name, version_id, accepted_at, state, result_ready, expires_at]
+      properties:
+        run_id: {$ref: '#/components/schemas/Id'}
+        share: {$ref: '#/components/schemas/ShareRef'}
+        share_name:
+          description: Display name recorded at acceptance.
+          $ref: ./schemas/publication.schema.json#/$defs/label
+        version_id: {$ref: '#/components/schemas/Id'}
+        accepted_at: {$ref: '#/components/schemas/Timestamp'}
+        state: {type: string, enum: [queued, running, unknown, succeeded, failed, cancelled]}
+        result_ready:
+          type: boolean
+          description: A finalized result exists, including an incomplete or empty one.
+        expires_at:
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+    RunPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/RunSummary'}
+        next_cursor: {type: [string, 'null'], minLength: 1, maxLength: 2048}
+      examples:
+        - items:
+            - run_id: 550e8400-e29b-41d4-a716-446655440003
+              share: sh_92d03b4f20fc4b2396c3b319d255f1b3
+              share_name: Meter readings
+              version_id: 550e8400-e29b-41d4-a716-446655440001
+              accepted_at: '2026-12-11T09:00:05Z'
+              state: succeeded
+              result_ready: true
+              expires_at: '2027-01-10T09:00:10Z'
+          next_cursor: null
     Assignment:
       description: The worker verifies the version digest and reuses the assignment workspace. Revision orders execution
         reports. Next offset orders log records.

@@ -236,6 +236,15 @@ def check_meter(validators, components):
                     sha256=hashlib.sha256(content).hexdigest())
 
     require(record["inputs"] == [file_entry(inputs / "readings.csv")], "Meter snapshot drift")
+    recovered_schema = validators["recovered-result.schema.json"]
+    recovered = {key: record[key] for key in ("schema_version", "service", "user_id", "observation")}
+    recovered_schema.validate(recovered)
+    pending = dict(recovered["observation"], result=None)
+    require(not recovered_schema.is_valid(dict(recovered, observation=pending)),
+            "A pending run qualified as a recovered result record")
+    require(not recovered_schema.is_valid(dict(recovered, receipt=record["receipt"])),
+            "A recovered result record accepted local submission metadata")
+
     result = record["observation"]["result"]
     require(result["complete"] and record["collection"] == "verified", "Incomplete meter result")
     for entries, path in ((record["request"]["entries"], inputs / "readings.csv"),

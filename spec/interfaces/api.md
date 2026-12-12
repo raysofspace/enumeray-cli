@@ -18,7 +18,7 @@ The [OpenAPI 3.1 contract](openapi.yaml) defines every request, response, parame
 | Owner | `shares:manage` | Reserve or recover the owner's share, register and activate its versions, manage recipients and issue its worker token. |
 | Owner or recipient | `shares:read` | Redeem a valid invitation as its intended recipient. Describe a published version only as owner or current grantee. |
 | Submitter | `runs:write` | Stage own inputs and submit to accessible shares. Request cancellation of one's own accepted runs. |
-| Submitter | `runs:read` | Inspect own runs and logs and read their retained output bytes. |
+| Submitter | `runs:read` | List and inspect own retained runs, and read their logs and output bytes. |
 | Bound worker | `Worker` scheme | Lease, claim and reconcile work for exactly one share. Read assigned inputs and upload logs and outputs under that assignment. |
 
 The worker uses a short-lived `enumeray-worker` audience credential, never the owner's bearer. A worker ID alone grants nothing. Worker tokens cannot access user or management operations. User tokens cannot call `/worker/*`. Shared file endpoints authorize the relevant user scope **or** a worker token and the active `X-Lease-Id`. Recheck resource ownership on each part, continuation and download. A share owner has no general HTTP access to recipients' run records. The author's machine necessarily sees the work it executes.
@@ -83,16 +83,33 @@ Generate 32 cryptographically random bytes encoded as unpadded base64url. The pr
 
 Redemption is atomic and single-use. After a lost reply the same account presenting the same consumed token while its grant is active can recover that grant. Another principal, a revoked grant or a rotated token cannot redeem it. Serialize revocation with activation of access and with fresh submissions. Revocation prevents new admission and new access to the interface. An authenticated submitter retains own accepted-run rights through retention.
 
-## Submit, inspect, cancel and follow
+## Submit, list, inspect, cancel and follow
 
 | Method and path | Request and successful response | Semantics |
 | --- | --- | --- |
 | `POST /runs` | `Submission` → `201 Receipt` | Require a durable `Idempotency-Key`. A successful replay returns the original acceptance receipt. |
+| `GET /runs` | `cursor`, `limit` → `200 RunPage` | List the signed-in submitter's own retained runs across shares. |
 | `GET /runs/{run_id}` | Empty → `200 Run` | Current outcome, cancellation, times, log closure, nullable final manifest and recorded expiry. Poll this resource for collection. |
 | `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
 | `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
 
-Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Pin the version, worker, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed. The CLI lists workspace-local runs from saved records. This protocol has no cross-workspace run catalogue.
+Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Pin the version, worker, share display name, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
+
+`GET /runs` requires `runs:read`. Bind the list to the authenticated account's
+immutable submitter ID in this service. Include only that account's retained
+accepted runs, including runs whose share is offline, has changed version or
+has revoked the submitter's grant. Sort by descending `accepted_at`, then
+descending `run_id`. Snapshot summaries on the first page under the normal
+[pagination rules](#logs-and-pagination). Omit runs that expire before a page
+is returned and advance the cursor past them, even if a page has zero items.
+
+Each `RunSummary` includes the share reference and its display name at
+acceptance, the pinned version, the run ID, acceptance time, state,
+`result_ready` and the recorded deadline. `result_ready` is true exactly when
+the snapshot has a finalized result, including an empty or incomplete one.
+Use `GET /runs/{run_id}` for the current observation and manifest before
+collection. Listing is read-only and carries no input records or output
+manifests. The submitter rule still applies on every run and blob read.
 
 A pre-assignment cancellation atomically excludes claim, sets `state: "cancelled"` and `cancellation: "confirmed"`, closes logs and finalizes `{"complete":false,"entries":[]}`. After assignment, record `requested` durably when cancellation is supported. Preserve `requested` through worker outages. Reports of cancellation set `confirmed`. A competing success or failure sets `superseded`. An assigned job without cancellation support reports `unsupported` and rejects cancellation with `409 cancellation_unsupported`. A repeated request for a terminal run returns its actual state. `none` means no recorded request or disposition.
 
@@ -154,7 +171,7 @@ After the program and optional fetch complete, upload eligible outputs for this 
 
 ## Logs and pagination
 
-* `limit` is 1–100, default 100. Access and assignment listings snapshot their authorized rows on the first request. Return `next_cursor: null` at the end. Bind every opaque cursor to caller, resource, filters and worker generation where applicable. A list snapshot expires in 15 minutes. On `410 cursor_expired` restart the list and deduplicate by identity. Recheck authorization on each page. For assignment pages stop before the next item would exceed 16 MiB of serialized response data. Always return at least one item when available, even if it alone exceeds that soft target. An invalid or foreign cursor yields `400 invalid_cursor`.
+* `limit` is 1–100, default 100. Access, run and assignment listings snapshot their authorized rows on the first request. Return `next_cursor: null` at the end. Bind every opaque cursor to caller, resource, filters and worker generation where applicable. A list snapshot expires in 15 minutes. On `410 cursor_expired` restart the list and deduplicate by identity. Recheck authorization on each page. For assignment pages stop before the next item would exceed 16 MiB of serialized response data. Always return at least one item when available, even if it alone exceeds that soft target. An invalid or foreign cursor yields `400 invalid_cursor`.
 * Log `offset` starts at zero and increases by one per record across stdout and stderr. Encode 1–65,536 bytes per record as standard padded RFC 4648 base64. Up to 100 consecutive records fit a batch. Accept exact duplicate prefixes, reject gaps or changed data and append only the unseen suffix atomically. `next_offset` is the first uncommitted record. `close: true` seals both streams only after a terminal observation. It can accompany the last records or an empty batch. Repeat a lost close safely.
 * The combined log budget is 1 GiB of decoded payload. Reserve the final 30 bytes. If another byte would exceed the ordinary budget, split the data at the boundary, emit a final stderr record containing exactly `[enumeray: log limit reached]\n` with one LF, and set `truncated_at` in that batch to the marker's global offset. The service checks the limit and marker before committing the flag. Keep draining program pipes while discarding excess. Reject further appends beyond the marker. Closing remains explicit. Acknowledgements and pages report `truncated_at` as that offset or `null`. A program printing this text by itself sets no flag.
 * `GET /runs/{run_id}/logs` defaults to `stream=all` and `wait=0`. Capture a high-water offset at the first page. `next_cursor` identifies both the next scanned offset and this boundary, even for an empty page. A filter may skip offsets. Set `snapshot_end` after scanning to the boundary. Finite readers stop there. A following reader presents that cursor again to open the next bounded snapshot. `closed` means both streams are sealed and no later matching record remains. Log cursors live as long as their retained logs.

@@ -17,10 +17,12 @@ submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
 submit [SHARE] --validate-only [--inputs DIR] [--set KEY=JSON]...
        [--expect-version VERSION_ID]
 submit --resume RUN [--wait [--require-success] [--wait-timeout DURATION]]
+runs
 status [RUN] [--watch | --outputs]
 logs [RUN] [--follow] [--stream stdout|stderr|all]
 cancel [RUN] [--wait]
 collect [RUN] [--output DIR | --file OUTPUT_PATH] [--wait]
+collect --run-id RUN_ID [--output DIR] [--wait]
 
 auth login
 auth status
@@ -37,6 +39,7 @@ Global `-C DIR` selects an existing directory before resolving relative command 
 
 * `SHARE` is the opaque reference printed on activation, e.g. `sh_0123456789abcdef0123456789abcdef`. A display name, path or URL cannot select a share.
 * `VERSION_ID` is a canonical lower-case UUID such as the `version_id` reported by `describe`. Reject an invalid ID as an invocation error.
+* `RUN_ID` is a canonical lower-case service run UUID, such as a run ID printed by `runs`. An invalid UUID is an invocation error.
 * `RUN` is an exact workspace-local ID or alias. No prefix, directory timestamp, global search or implicit most recent run. When one run is required and the count differs from one, report available references with exit 2. An explicit unknown or ambiguous reference also exits 2.
 * A display `NAME` is a nonblank string of 1–120 characters without control characters. A run alias follows [workspace rules](workspace.md#identity). A mailbox must satisfy the [access rules](../behaviour/access.md).
 * `PATH` and `DIR` may be absolute or relative. The CLI must detect unsafe paths and collisions **before** replacing or transmitting any affected file.
@@ -170,6 +173,16 @@ record, report the outcome, completeness and run path, and exit 1 with
 `success_required`. In JSON, emit one `error` event with the completed
 submission's receipt and collection fields, and set `retryable: false`.
 
+### runs
+
+List the signed-in account's retained accepted runs on the configured service.
+Use [the run listing API](api.md#submit-list-inspect-cancel-and-follow) and
+read every page in newest-first order. Show each run's service ID, share name
+at submission, share reference, acceptance time, execution state and result
+availability. Show the UTC download deadline when set. An empty list exits 0.
+The command works from any directory and reads neither result files nor local
+workspace records.
+
 ### status
 
 Without a target, list every local run in directory order, including interrupted preparations and submissions. With a target, report one. Include local phase, receipt if any, version, observed execution and cancellation, timestamps, log closure, result availability, completeness and local collection status. When a refresh fails, mark that observation stale, retain the last data and exit 1. An empty workspace returns an empty list successfully.
@@ -195,7 +208,7 @@ Require one accepted run. Return the recorded cancellation and observed state. R
 
 ### collect
 
-Require one accepted run. If execution is unfinished or the result is unfinalized, return 3 immediately unless `--wait` was supplied. Wait through unknown execution while observations remain available. Once terminal and finalized, a full collection verifies and installs every retained entry in `outputs/` and updates `run.json`, even after failure or cancellation. Reconcile retries against existing bytes. A file conflict exits 1 and preserves both the destination and resumable state.
+For a workspace-local collection, require one accepted run. If execution is unfinished or the result is unfinalized, return 3 immediately unless `--wait` was supplied. Wait through unknown execution while observations remain available. Once terminal and finalized, a full collection verifies and installs every retained entry in `outputs/` and updates `run.json`, even after failure or cancellation. Reconcile retries against existing bytes. A file conflict exits 1 and preserves both the destination and resumable state.
 
 `--output DIR` additionally creates a separate export containing `DIR/outputs/` and `DIR/run.json`. The same conflict policy applies. A failed export preserves canonical collection. Repeating the command can complete the export. [Transfer rules](../behaviour/transfers.md)
 
@@ -209,6 +222,23 @@ directory, creating any needed parent directories. Report its local path on
 success. Use the normal conflict and resume rules. A later full collection
 verifies the entire inventory and can reuse the selected file. See
 [selective collection](../behaviour/transfers.md#selective-collection).
+
+#### Collect by service run ID
+
+`collect --run-id RUN_ID` uses the signed-in submitter's access to the run on
+the configured service. Resolve it through `GET /runs/{run_id}` before
+creating output paths. Fetch the finalized inventory through the normal
+wait and collection rules. Return pending with exit 3 for an unfinished
+run unless `--wait` is supplied. Report an inaccessible run or expired
+result using the service error.
+
+Put the verified output tree and its [result record](workspace.md#recovered-results)
+in `--output DIR` or, by default, `./RUN_ID/`. The destination is a results
+directory for that execution. A fresh directory and an existing recovery
+directory matching that run are supported. Resume the same command after
+an interruption. Report the execution outcome, completeness and absolute
+destination on success. Use a valid service UUID with this mode. Conflicting
+workspace-local selectors and `--file` exit 2 before network or file changes.
 
 ## Account and access
 
@@ -235,10 +265,12 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
 | `submit` in submission or resume mode | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. When a timed wait expires with collection pending, emit one `pending` record with `local_id, path, receipt, observation, collection`. Read `observation` and `collection` from the saved run record. `observation` is null until a `Run` has been saved. |
 | `submit --validate-only` | `result` with `share, version_id, online` from the checked description. The `command` field is `submit`. |
+| `runs` | `runs` array of `RunSummary` values in service order. |
 | `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response. The inventory is in `observation.result` and the nullable deadline is in `observation.expires_at`. |
 | `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |
 | `cancel` | `local_id, observation` (Run), including cancellation and outcome. |
-| `collect` | `local_id, observation, collection, path` and optional `export` path. On successful `--file` collection also include `file_path`, the absolute path of the selected local file. Pending reports the normal run fields with unfinished collection. |
+| `collect` with a workspace-local run | `local_id, observation, collection, path` and optional `export` path. On successful `--file` collection also include `file_path`, the absolute path of the selected local file. Pending reports the normal run fields with unfinished collection. |
+| `collect --run-id` | `run_id, observation, collection, path`. Use the `collect` command field. `collection` is `"verified"` on success and `"absent"` when a result is pending. |
 | `auth` operations | `service, signed_in` and, if signed in, `user_id, email`. |
 | `access invite`, `list`, `accept`, `revoke` | `share` and respectively `path, expires_at`, `items` array, `email` or `email`. |
 | Help, version | `help` string or `version, api_major`. |

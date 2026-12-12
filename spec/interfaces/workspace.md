@@ -70,6 +70,22 @@ selected file is missing or has changed in a verified bundle, mark the
 collection partial. A full collection rechecks the entire inventory before
 promoting `collection` to `verified`.
 
-Write each update to a restricted sibling temporary file, flush and sync it, atomically rename and sync its parent. Protect against concurrent stale observations by merging under the run lock and rejecting regressions. Rebuild the index from visible records. Incomplete staging directories can be quarantined before any network transfer. Missing transfer cache can be reconstructed by inspecting known reservations or rehashing local files. Losing `run.json` after possible acceptance is an identity failure. Report the damaged path, preserve evidence and recover the record from backup before retrying.
+Write each update to a restricted sibling temporary file, flush and sync it, atomically rename and sync its parent. Protect against concurrent stale observations by merging under the run lock and rejecting regressions. Rebuild the index from visible records. Incomplete staging directories can be quarantined before any network transfer. Missing transfer cache can be reconstructed by inspecting known reservations or rehashing local files. Losing `run.json` after possible acceptance is an identity failure. Report the damaged path, preserve evidence and recover the record from backup before retrying the submission.
 
 Export the verified tree as `DIR/outputs/` and a point-in-time copy of `DIR/run.json`. Never export credentials, journals or editable inputs. The record includes submitted parameters and file names. Protect the export as user data.
+
+## Recovered results
+
+Collection by service run ID makes a results directory with `outputs/` and
+`result.json`. [The result record schema](schemas/recovered-result.schema.json)
+binds the recovered files to the service, signed-in submitter and
+point-in-time terminal observation. Publish the record after verifying every
+retained entry. A recovered result is independent of the original workspace
+and its frozen inputs.
+
+Keep unfinished downloads in a protected journal under the client's
+[local state base](configuration.md), keyed by the normalized absolute
+destination. Bind the journal to the origin, account, run ID and destination
+identity. Serialize writers to the same destination with its lock. Preserve
+checkpointed ranges and installed files across interruption. The journal
+stays outside the results directory.
