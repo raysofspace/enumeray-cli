@@ -212,7 +212,16 @@ workspace records.
 
 Without a target, list every local run in directory order, including interrupted preparations and submissions. With a target, report one. Include local phase, receipt if any, version, observed execution and cancellation, timestamps, log closure, result availability, completeness and local collection status. When a refresh fails, mark that observation stale, retain the last data and exit 1. An empty workspace returns an empty list successfully.
 
-`--watch` requires one accepted run. Emit the initial observation and changes until terminal execution. Do not wait for final files. Use the same rule for an already terminal run. Ctrl+C ends observation only.
+Use the [merged run observation](workspace.md#merge-run-observations) for
+status, cancellation waits and collection decisions, including
+`submit --wait`. A delayed older reply uses the newer saved observation
+for reporting. Apply the usual refresh failure rules when an observation
+cannot be obtained or the service reports an access or expiry error.
+
+`--watch` requires one accepted run. Emit its initial merged observation,
+then emit only revisions higher than the last emitted until terminal
+execution. Do not wait for final files. Use the same rule for an already
+terminal run. Ctrl+C ends observation only.
 
 `--outputs` selects one run using the normal `RUN` rules and adds its finalized
 output inventory to the human-readable status. Show whether the result is
@@ -255,7 +264,10 @@ the configured service. Resolve it through `GET /runs/{run_id}` before
 creating output paths. Fetch the finalized inventory through the normal
 wait and collection rules. Return pending with exit 3 for an unfinished
 run unless `--wait` is supplied. Report an inaccessible run or expired
-result using the service error.
+result using the service error. For repeated reads within this invocation,
+keep the highest valid observation using the [revision comparison](workspace.md#merge-run-observations).
+A saved recovery record remains a point-in-time record of the verified
+files.
 
 Put the verified output tree and its [result record](workspace.md#recovered-results)
 in `--output DIR` or, by default, `./RUN_ID/`. The destination is a results

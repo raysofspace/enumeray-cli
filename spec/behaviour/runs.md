@@ -48,7 +48,25 @@ new limit. With the limit unset, the usual admission rules apply.
 
 Assignment and launch are distinct. A queued external job may already have a scheduler ID. Loss of lease makes the nonterminal state of assigned work unknown until fresh evidence arrives. An unassigned run stays queued and pinned. A transport failure at the recipient marks the local observation stale without modifying the server.
 
-Record `accepted_at` on admission, `started_at` when launch time is known, `finished_at` only on confirmed termination. Preserve an unknown start as null, including pre-start cancellation. Keep actual service, supervisor or scheduler times when established. For state-only hooks leave an unproven start null and persist the first authoritative terminal observation time as `finished_at` when the true finish is unavailable. Reuse that timestamp on retry. Clock differences do not authorize a state transition. The service orders reports by assignment revision. Replays neither advance the revision nor reopen a terminal run.
+Record `accepted_at` on admission, `started_at` when launch time is known, `finished_at` only on confirmed termination. Preserve an unknown start as null, including pre-start cancellation. Keep actual service, supervisor or scheduler times when established. For state-only hooks leave an unproven start null and persist the first authoritative terminal observation time as `finished_at` when the true finish is unavailable. Reuse that timestamp on retry. Clock differences do not authorize a state transition. The service orders worker reports by assignment revision. Replays preserve that revision and confirmed terminal outcomes.
+
+## Observation order
+
+The service initializes `observation_revision` to zero when accepting a
+run. Advance it by one in the same transaction whenever another field in
+the public `Run` changes. One commit advances it once, even when it changes
+execution, cancellation, delivery and expiry together. A revision identifies
+one complete `Run` value for that run ID.
+
+Reads, exact replays and writes that leave the public fields identical
+preserve the current revision. Log data advances the log offset. Log
+closure, result finalization and recording the expiry affect the `Run`.
+Worker execution reports continue to use their assignment's revision.
+
+Record lease-induced changes to `unknown` with their revision before
+exposing an observation of the affected run. Order this change with recovery
+evidence and terminal reports. Never reuse or wrap a revision. An increment
+outside the wire range fails atomically with a service integrity error.
 
 ## Cancellation
 

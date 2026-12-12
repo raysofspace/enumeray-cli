@@ -1222,15 +1222,20 @@ components:
         complete: {type: boolean}
         entries: {$ref: '#/components/schemas/Entries'}
     Run:
-      description: Execution state, cancellation, log closure and finalization are independent observations.
+      description: A service-issued snapshot of execution, cancellation, delivery and retention.
       type: object
       additionalProperties: false
-      required: [run_id, share, version_id, state, cancellation, accepted_at, started_at, finished_at, logs_closed,
-        result, expires_at]
+      required: [run_id, share, version_id, observation_revision, state, cancellation, accepted_at, started_at,
+        finished_at, logs_closed, result, expires_at]
       properties:
         run_id: {$ref: '#/components/schemas/Id'}
         share: {$ref: '#/components/schemas/ShareRef'}
         version_id: {$ref: '#/components/schemas/Id'}
+        observation_revision:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: Per-run service revision. Start at zero and advance once per commit that changes this observation.
         state: {type: string, enum: [queued, running, unknown, succeeded, failed, cancelled]}
         cancellation: {type: string, enum: [none, requested, unsupported, confirmed, superseded]}
         accepted_at: {$ref: '#/components/schemas/Timestamp'}
@@ -1257,6 +1262,7 @@ components:
         - run_id: 550e8400-e29b-41d4-a716-446655440003
           share: sh_92d03b4f20fc4b2396c3b319d255f1b3
           version_id: 550e8400-e29b-41d4-a716-446655440001
+          observation_revision: 4
           state: succeeded
           accepted_at: '2026-12-11T09:00:05Z'
           cancellation: none

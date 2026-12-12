@@ -206,6 +206,19 @@ def check_meter(validators, components):
     for key in ("run_id", "accepted_at"):
         require(record["observation"][key] == record["receipt"][key], f"Meter {key} mismatch")
 
+    observation = record["observation"]
+    initial = dict(observation, observation_revision=0, state="queued", started_at=None,
+                   finished_at=None, logs_closed=False, expires_at=None, result=None)
+    schema.validate(dict(record, observation=initial, collection="absent"))
+    missing_revision = dict(observation)
+    del missing_revision["observation_revision"]
+    require(not schema.is_valid(dict(record, observation=missing_revision)),
+            "Run schema accepted an observation without a revision")
+    for invalid in (None, -1, 0.5, "4", True, 9007199254740992):
+        malformed = dict(observation, observation_revision=invalid)
+        require(not schema.is_valid(dict(record, observation=malformed)),
+                f"Run schema accepted an invalid observation revision {invalid!r}")
+
     guide = (INTERFACES / "api.md").read_text().split("## Meter exchange", 1)[1]
     blocks = re.findall(r"^```json\n(.*?)^```", guide, re.S | re.M)
     examples = [parse_json(block) for block in blocks]

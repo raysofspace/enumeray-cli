@@ -74,9 +74,31 @@ selected file is missing or has changed in a verified bundle, mark the
 collection partial. A full collection rechecks the entire inventory before
 promoting `collection` to `verified`.
 
-Write each update to a restricted sibling temporary file, flush and sync it, atomically rename and sync its parent. Protect against concurrent stale observations by merging under the run lock and rejecting regressions. Rebuild the index from visible records. Incomplete staging directories can be quarantined before any network transfer. Missing transfer cache can be reconstructed by inspecting known reservations or rehashing local files. Losing `run.json` after possible acceptance is an identity failure. Report the damaged path, preserve evidence and recover the record from backup before retrying the submission.
+Write each update to a restricted sibling temporary file, flush and sync it, atomically rename and sync its parent. Rebuild the index from visible records. Incomplete staging directories can be quarantined before any network transfer. Missing transfer cache can be reconstructed by inspecting known reservations or rehashing local files. Losing `run.json` after possible acceptance is an identity failure. Report the damaged path, preserve evidence and recover the record from backup before retrying the submission.
 
 Export the verified tree as `DIR/outputs/` and a point-in-time copy of `DIR/run.json`. Never export credentials, journals or editable inputs. The record includes submitted parameters and file names. Protect the export as user data.
+
+### Merge run observations
+
+Validate the `Run` schema and match its identity to the local receipt
+under the configured service and account. Perform service reads outside
+the run lock. Before applying the observation, lock the run and reread
+its saved record. Compare [service revisions](../behaviour/runs.md#observation-order)
+when the record has a saved observation.
+
+* Use the first valid observation when the record has none.
+* For a lower revision, keep and use the newer saved observation.
+* At the same revision, treat identical canonical JSON as a repeat. Treat
+  differing content as a revision conflict.
+* For a higher revision, store the complete observation. It may skip
+  revisions and may resolve `unknown` to `running`. It must preserve fixed
+  identity, any confirmed terminal state, known start and finish times,
+  closed logs, a finalized result and a recorded expiry.
+
+On a revision conflict, including an attempt to regress a fixed fact,
+preserve the saved observation and collected files. Report the local error
+`revision_conflict` with exit 1 and `retryable: false`. Update collection
+state only under the normal local verification rules.
 
 ## Recovered results
 

@@ -53,6 +53,34 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
    second share has no new input reservation, accepted run or launch and
    that no new local digest run exists.
 
+## Out-of-order run observations
+
+1. Submit a long-running job with the first claim held. Require revision
+   zero before releasing the claim. Once running, let the service read observation N for
+   one CLI `status RUN` and hold the reply. Expire the worker lease while
+   the program continues running. A second status invocation in the same
+   workspace must see and save `unknown` at N + 1, even if background
+   expiry cleanup is pending. Deliver the held reply. The first invocation
+   reports the saved `unknown` and preserves N + 1 in the run record.
+2. Recover the same assignment under a live lease. Report fresh evidence
+   of `running` and require N + 2 with the same start time and one launch.
+   Deliver a delayed N + 1 observation after saving N + 2. Require
+   `status --watch` to report the recovery without repeating an older
+   observation.
+3. Test terminal confirmation, result finalization and log closure as
+   separate commits. Require one revision increment for each and require
+   the expiry in the revision of the last commit. An ordinary log append
+   and an identical report replay preserve the public revision. Hold a
+   pending `status RUN --outputs` reply until `collect` saves a verified
+   collection. Require the late status to report the saved finalized
+   inventory and preserve the verified collection. Separately cancel
+   before assignment and require one revision increment for its atomic
+   state, log and result changes.
+4. Inject a valid-shaped reply with the same revision and different
+   content. Require exit 1 with `revision_conflict` and preserved record
+   and files. Repeat with a higher revision that changes a finalized
+   result. An identical observation at the saved revision is safe to replay.
+
 ## External execution journey
 
 Use a bounded job in a real environment chosen by the author. Run the
@@ -309,6 +337,9 @@ In JSON, compare the selected run's `observation.result` and
 in the output directory during inspection. Require exit 2 if `--watch` and
 `--outputs` are combined.
 
+Exercise [out-of-order run observations](#out-of-order-run-observations)
+with concurrent status and watch requests against the same workspace.
+
 #### CL-06
 
 **[Resume an ambiguous submission](../behaviour/recovery.md)**
@@ -509,7 +540,9 @@ Require the usual `success_required` exit 1 after verifying the partial
 result, with the original receipt.
 
 Run the [two-share handoff](#two-share-handoff) to verify the strict result
-boundary when one share's output becomes another share's input.
+boundary when one share's output becomes another share's input. Check
+[out-of-order run observations](#out-of-order-run-observations) across lease
+loss, recovery and independent delivery commits.
 
 #### RN-04
 

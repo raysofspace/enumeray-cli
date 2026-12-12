@@ -47,6 +47,7 @@
     "run_id": "550e8400-e29b-41d4-a716-446655440003",
     "share": "sh_92d03b4f20fc4b2396c3b319d255f1b3",
     "version_id": "550e8400-e29b-41d4-a716-446655440001",
+    "observation_revision": 4,
     "state": "succeeded",
     "accepted_at": "2026-12-11T09:00:05Z",
     "cancellation": "none",

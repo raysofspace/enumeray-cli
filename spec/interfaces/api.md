@@ -110,7 +110,7 @@ Redemption is atomic and single-use. After a lost reply the same account present
 | --- | --- | --- |
 | `POST /runs` | `Submission` → `201 Receipt` | Require a durable `Idempotency-Key`. A successful replay returns the original acceptance receipt. |
 | `GET /runs` | `cursor`, `limit` → `200 RunPage` | List the signed-in submitter's own retained runs across shares. |
-| `GET /runs/{run_id}` | Empty → `200 Run` | Current outcome, cancellation, times, log closure, nullable final manifest and recorded expiry. Poll this resource for collection. |
+| `GET /runs/{run_id}` | Empty → `200 Run` | Current observation with its revision, outcome, cancellation, times, log closure, nullable final manifest and recorded expiry. Poll this resource for collection. |
 | `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
 | `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
 
@@ -134,6 +134,12 @@ the snapshot has a finalized result, including an empty or incomplete one.
 Use `GET /runs/{run_id}` for the current observation and manifest before
 collection. Listing is read-only and carries no input records or output
 manifests. The submitter rule still applies on every run and blob read.
+
+Every `Run`, including a `Run` embedded in a worker response, carries the
+service's [observation revision](../behaviour/runs.md#observation-order).
+Read the revision and the full observation from the same committed snapshot.
+Treat an exhausted revision range as `500 internal_error` and preserve lease
+fencing.
 
 A pre-assignment cancellation atomically excludes claim, sets `state: "cancelled"` and `cancellation: "confirmed"`, closes logs and finalizes `{"complete":false,"entries":[]}`. After assignment, record `requested` durably when cancellation is supported. Preserve `requested` through worker outages. Reports of cancellation set `confirmed`. A competing success or failure sets `superseded`. An assigned job without cancellation support reports `unsupported` and rejects cancellation with `409 cancellation_unsupported`. A repeated request for a terminal run returns its actual state. `none` means no recorded request or disposition.
 
@@ -207,7 +213,7 @@ work pinned to an earlier version.
 
 Claim serializes with pre-assignment cancellation. Select one eligible run in ascending `accepted_at, run_id` order and create one immutable `assignment_id`. Return that identity, the current `run`, immutable effective `submission`, release `digest`, execution `revision` and `next_offset`. Reinspect the assignment before acting on a recovered or repeated claim. The worker must check its binding, pinned digest and inputs, persist launch intent and reconcile any previous intent before deciding to launch. A lost claim or launcher reply grants no authority to launch twice.
 
-Start at revision zero. An execution report uses the next consecutive revision. Accept an identical repeat as a read of current state. Reject a gap, changed history, conflicting terminal report or backward transition without trusted recovery evidence. State `queued` can also describe an assigned scheduler job awaiting start. `unknown` can resolve to confirmed queued, running or terminal evidence. Leave `started_at` null when a start cannot be established. For state-only external completion, use the first authoritative terminal observation as `finished_at` when no trustworthy end time is available. Service-generated uncertainty after a lease loss does not consume a worker revision. Fresh evidence resolving that uncertainty must advance the revision, even if the state matches the last worker report.
+Start the assignment's worker revision at zero. An execution report uses the next consecutive worker revision. Accept an identical repeat as a read of current state. Reject a gap, changed history, conflicting terminal report or backward transition without trusted recovery evidence. State `queued` can also describe an assigned scheduler job awaiting start. `unknown` can resolve to confirmed queued, running or terminal evidence. Leave `started_at` null when a start cannot be established. For state-only external completion, use the first authoritative terminal observation as `finished_at` when no trustworthy end time is available. Service-generated uncertainty after a lease loss does not consume a worker revision. Fresh evidence resolving that uncertainty must advance the revision, even if the state matches the last worker report.
 
 After the program and optional fetch complete, upload eligible outputs for this assignment. The service verifies the terminal observation, paths, ownership, file lengths, checksums and [completeness rules](inputs-outputs.md#inventory-and-finalization) before committing a result. Identical retries return the stored result. A conflicting replacement fails `409 result_final`. Publishing a result and closing logs may finish in either order. The worker can recover until both are committed.
 
