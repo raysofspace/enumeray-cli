@@ -14,6 +14,8 @@ init SHARE [PATH]
 submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
        [--invite-file PATH] [--expect-version VERSION_ID]
        [--wait [--require-success] [--wait-timeout DURATION]]
+submit [SHARE] --validate-only [--inputs DIR] [--set KEY=JSON]...
+       [--expect-version VERSION_ID]
 submit --resume RUN [--wait [--require-success] [--wait-timeout DURATION]]
 status [RUN] [--watch | --outputs]
 logs [RUN] [--follow] [--stream stdout|stderr|all]
@@ -103,6 +105,26 @@ its description and start a fresh submission. If admission returns
 and snapshot for `submit --resume RUN`. See [run admission](../behaviour/runs.md#admission).
 
 After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Resume accepts `--wait` with optional `--require-success` and `--wait-timeout`, and global options. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. If the receipt is missing and acceptance may have committed, replay the saved request and key before any availability check. A finalized local collection can be verified again. Each fresh run uses a new identity. [Recovery](../behaviour/recovery.md)
+
+#### Validate inputs before submitting
+
+`submit --validate-only` uses the ordinary share selection and
+`--expect-version` check with a fresh authorized description. It works while
+the share is closed to new runs. Sign in as the owner or accept the invitation
+first. Use only the flags in this mode's grammar and the global flags. Reject
+conflicting flags with exit 2 before reading inputs or changing state.
+
+Read `parameters.json` and compute the [effective parameters](inputs-outputs.md#effective-values)
+in memory as for a fresh submission. Check the selected input root and
+inventory using the same [safe traversal and slot rules](../behaviour/transfers.md#freeze-before-sending).
+Apply the [per-file and inventory limits](../behaviour/transfers.md#limit-checks)
+to metadata from safely opened entries. The author program checks the data
+contents when it runs.
+
+Exit 0 when the checks pass. Report the share, checked version and availability
+from that description. Report invalid inputs with exit 2 and identify the
+affected parameter or path when available. Keep the workspace and service
+access read-only. Actual submission validates the version and inputs again.
 
 #### Limit the wait for collection
 
@@ -206,7 +228,8 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `share` live | `ready` with `share, version_id, name, online`. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
-| `submit` | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. When a timed wait expires with collection pending, emit one `pending` record with `local_id, path, receipt, observation, collection`. Read `observation` and `collection` from the saved run record. `observation` is null until a `Run` has been saved. |
+| `submit` in submission or resume mode | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. When a timed wait expires with collection pending, emit one `pending` record with `local_id, path, receipt, observation, collection`. Read `observation` and `collection` from the saved run record. `observation` is null until a `Run` has been saved. |
+| `submit --validate-only` | `result` with `share, version_id, online` from the checked description. The `command` field is `submit`. |
 | `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response. The inventory is in `observation.result` and the nullable deadline is in `observation.expires_at`. |
 | `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |
 | `cancel` | `local_id, observation` (Run), including cancellation and outcome. |

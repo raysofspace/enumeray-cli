@@ -218,6 +218,27 @@ Verify the exact acceptance request and key are replayed before any
 availability check. Recover the same receipt without a second run. Damaging
 a pending frozen byte blocks upload.
 
+#### CL-07
+
+**[Validate inputs before submitting](../interfaces/cli.md#validate-inputs-before-submitting)**
+
+With an authorized meter description reporting `online: false`, check an
+recipient directory with no saved binding. Run
+`enumeray --json submit SHARE --validate-only --set max_kwh=-1 --set max_kwh=120`.
+Require exit 0 and one result with the share, checked version ID and `online: false`.
+Compare the workspace before and after and verify that no run, default
+binding, snapshot, upload reservation or submission is created.
+
+Repeat separately with a missing `readings.csv`, an invalid parameter and a
+link in place of the regular input file. Require exit 2 and the path or parameter.
+Supply a different expected version and require exit 1 with `version_changed`
+before input traversal. Combining validation mode with `--wait` or
+`--invite-file` exits 2 before network mutation.
+
+After a successful check, remove a required input and reopen the same version
+for submission. A fresh submit rechecks the input and fails before uploading
+or accepting a run.
+
 ### Execution and recovery
 
 #### WK-01

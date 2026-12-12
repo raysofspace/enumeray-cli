@@ -53,6 +53,20 @@ enumeray -C experiment submit --set max_kwh=120 --wait
 Open the collected `exceptions.csv` in the printed run directory. The report
 has header `meter_id,kwh` and only one data row, `M-02,143`.
 
+## Check a prepared workspace
+
+Lee has accepted the invitation and wants to check the meter inputs before
+the author reopens the share.
+
+```sh
+enumeray -C experiment submit --validate-only --set max_kwh=120
+```
+
+If `inputs/readings.csv` is missing, the CLI identifies it. Once the files
+and parameters pass, the CLI reports the checked version and whether the
+share is accepting runs. Lee can later submit the same inputs and use that
+version ID with `--expect-version`.
+
 ## Share a solver with one licence
 
 The author starts the worker in the solver project.
