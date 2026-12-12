@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "Meter readings check",
-  "description": "Report meter readings above a chosen threshold.",
+  "description": "Save a UTF-8 CSV named readings.csv with the header meter_id,kwh. Each row after the header contains a meter ID and its consumption in kWh. On success, exceptions.csv uses the same header and lists readings strictly above max_kwh, which defaults to 100.",
   "runtime": { "python": "3.12" },
   "entrypoint": "run.py",
   "source": ["run.py"],

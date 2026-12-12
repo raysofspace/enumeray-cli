@@ -47,7 +47,7 @@ Use `PATH` or `.`. Require a trusted host and writable private state. Lock the p
 
 ### describe
 
-Read the current authorized description including reference, version, name, description, availability, cancellation capability, parameters, defaults, required slots and declared outputs. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
+Read the current authorized description including reference, version, name, availability, cancellation capability, parameters, defaults, required slots and declared outputs. Show the version's [recipient guidance](publication.md#recipient-guidance) from `description`. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
 
 ### init
 

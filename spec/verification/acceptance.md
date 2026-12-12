@@ -13,6 +13,23 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
 3. Compare the entire CSV, including final LF, to [exceptions.csv](../examples/meter-readings/expected/exceptions.csv). The only data row is `M-02,143`. Validate [run.json](../interfaces/schemas/run.schema.json) and compare the semantic fields with the [reference record](meter-run.json), substituting runtime IDs and times. Recompute file sizes and hashes independently.
 4. Repeat with an empty parameter object and require both M-02 and M-03. Repeat with the original snapshot after an acceptance fault and verify the original input bytes and single run. Revoke the grant, confirm fresh denial and collect an existing run. Stop the worker and test offline admission separately as the owner.
 
+### First run from raw readings
+
+1. Share the canonical meter project with an invited recipient. Give the
+   recipient a clean workspace, the share reference, the private invitation
+   file and three raw readings. M-01 recorded 82 kWh, M-02 recorded 143 kWh and
+   M-03 recorded 110 kWh.
+2. As the recipient, redeem with `enumeray access accept --invite-file PATH`,
+   inspect with `enumeray describe SHARE` and scaffold with `enumeray init SHARE`.
+   Confirm that the description gives the input file name, CSV header, units
+   and report semantics. Use only the published guidance and raw readings to
+   write the three input rows in order.
+3. Run `enumeray submit --set max_kwh=120 --wait`. Require one new run with
+   `state: "succeeded"`, `result.complete: true` and `collection: "verified"`. Compare
+   `outputs/exceptions.csv` byte for byte with the [reference report](../examples/meter-readings/expected/exceptions.csv).
+   Require the header `meter_id,kwh` and only the data row `M-02,143`, each
+   terminated by LF.
+
 ## Bounded Slurm journey
 
 Run the [wrapper](../examples/README.md#slurm-submission-host) through the same two-account commands on an approved disposable cluster with accounting, a shared directory and the sample's three-minute job limit. Record the original launch intent, allocation, cluster, UID and final evidence. Expect exactly `3` and LF. Repeat after accepting the job but dropping the submission reply and restarting the sharing process. Assert one scheduler submission, one matching allocation and a recovered handle.
@@ -77,7 +94,7 @@ Try a private description, run log, result blob, upload part and worker claim as
 
 **[Inspect and initialize](../interfaces/cli.md#init)**
 
-Describe the offline meter version after access is granted. Initialize twice over a user-edited file. Preserve existing bytes and defaults, identify missing values, leave optional slots absent and create zero runs. A conflicting binding fails before any write.
+Use the [first run from raw readings](#first-run-from-raw-readings) to inspect the published instructions and scaffold the input. Describe the offline meter version after access is granted. Initialize twice over a user-edited file. Preserve existing bytes and defaults, identify missing values, leave optional slots absent and create zero runs. A conflicting binding fails before any write.
 
 #### CL-02
 
@@ -95,7 +112,7 @@ Omit the threshold, then override it twice, ending at 120. Verify canonical valu
 
 **[Submit and collect in one command](../interfaces/cli.md#submit)**
 
-Execute the canonical meter journey below with no init. Compare the exact receipt, snapshot and output bytes. Repeat without SHARE. The second ID and key differ. With a saved default, an explicit alternate share changes only its own run.
+Execute the [canonical meter journey](#canonical-meter-journey) with no `init`. Compare the exact receipt, snapshot and output bytes. Repeat without SHARE. The second ID and key differ. With a saved default, an explicit alternate share changes only its own run. In a separate empty workspace, complete the [first run from raw readings](#first-run-from-raw-readings) using the published instructions.
 
 #### CL-05
 

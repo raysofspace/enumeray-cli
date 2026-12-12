@@ -37,6 +37,15 @@ Validate with [publication.schema.json](schemas/publication.schema.json) and the
 
 `name`, `description`, the input and output contracts, and derived capabilities may be shown to authorized users. Keep source paths and contents, fixture contents, host settings, environment and hook internals on the execution host. Manage access through the service. Store credentials in the secure credential store. Every default, label and description is visible to recipients.
 
+## Recipient guidance
+
+Use `description` to explain how an invited recipient can prepare their own
+data and interpret the outputs. For files with a required format, give the
+headers, units and conventions a recipient needs. Explain how the main
+parameters affect the result. The [meter publication](../examples/meter-readings/author/publication.json)
+shows this guidance. `enumeray describe SHARE` presents the text for the active
+version.
+
 ## Stage a candidate
 
 1. Open a regular manifest beneath the project root. Resolve each source root independently. Reject overlaps between source roots, the manifest and the smoke fixture. Reject paths outside the root, missing declarations and unsupported nodes, including links inside selected directories. Include necessary parent directories, excluding their unselected siblings.
