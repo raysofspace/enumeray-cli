@@ -61,6 +61,14 @@ Sign in two subjects on one issuer. Refresh the first token during a transfer. I
 
 Start the same project twice, in sequence, then rename it. All observations give one reference. Another owner using identical source gets an independent reference. A concurrent start cannot displace the healthy worker.
 
+With a disposable project and a run accepted before launch, withhold the
+active staged release and restart with the same binding and worker state.
+Require the previous version to report offline and an owner diagnostic
+naming the unavailable release. The accepted run retains its pin and never
+launches from the working copy. Restore the exact release and verify the
+same share and version become ready. Repeat with an unavailable pinned
+Python interpreter, then restore the recorded runtime.
+
 #### SH-02
 
 **[Stage an immutable version](../interfaces/publication.md)**
@@ -82,6 +90,15 @@ the replacement worker keeps its slot occupied until it has definitive evidence.
 #### SH-04
 
 **[Activate conditionally and pin work](../behaviour/sharing.md#activation-and-availability)**
+
+Publish a release, then edit its entrypoint in the project to produce distinct
+output bytes with the same input and output slots. Stop the worker and restart
+from the same project. Verify admission is closed after lease release and
+through recovery. With two job slots, pause the candidate trial. Require
+the same share reference and a `ready` event for the original version.
+Accept and finish a run using the original staged bytes while the trial is
+still paused. Complete the trial and activate the candidate. Verify a new
+`ready` event and a later run using the edited bytes and new version ID.
 
 Pause one accepted run before claim and one after launch. Record the first
 version ID from `describe`. In a recipient workspace with valid file inputs,

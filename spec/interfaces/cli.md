@@ -46,7 +46,12 @@ Global `-C DIR` selects an existing directory before resolving relative command 
 
 ### share
 
-Use `PATH` or `.`. Require a trusted host and writable private state. Lock the project binding. On restart recover previously accepted work and the last usable release before reading any edited files. To publish, validate [publication.json](publication.md), resolve the runtime, stage the declared release, run any required trial and activate. Print the stable share reference, active version, display name and availability as soon as ready. Continue serving in the foreground. An already serving process rejects a second local instance.
+Use `PATH` or `.`. Require a trusted host and writable private state. Lock the project binding. To publish, validate [publication.json](publication.md), resolve the runtime, stage the declared release, run any required trial and activate. Print the stable share reference, active version, display name and availability as soon as ready. Continue serving in the foreground. An already serving process rejects a second local instance.
+
+To update, stop and restart `share` in the same project with its private
+state. Resume the usable active release before reading the edited project.
+Report the restored active version when it becomes available and report the
+replacement version after activation. [Update procedure](../behaviour/sharing.md#publish-an-update)
 
 `--name` supplies a display name on successful activation. Without it, preserve the current display name, using the manifest name initially. `--with` creates a private invitation after activation, writes it exclusively and reports its path. If invitation creation or handoff fails, report the completed activation and the failed step separately. Preserve the active serving loop and provide the `access invite` recovery command. A fatal start failure exits 1 or 2. By default Ctrl+C closes admission, detaches safely and exits 130. [Sharing lifecycle](../behaviour/sharing.md)
 
@@ -225,7 +230,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 
 | Command or event | Required data |
 | --- | --- |
-| `share` live | `ready` with `share, version_id, name, online`. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
+| `share` live | `ready` with `share, version_id, name, online` when first available and again when a different version becomes active. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
 | `submit` in submission or resume mode | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. When a timed wait expires with collection pending, emit one `pending` record with `local_id, path, receipt, observation, collection`. Read `observation` and `collection` from the saved run record. `observation` is null until a `Run` has been saved. |

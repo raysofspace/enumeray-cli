@@ -145,7 +145,18 @@ outputs and closed the logs.
 
 ## Upgrade without disturbing existing work
 
-The author changes source, starts the candidate from the same project and checks its trial. A failed trial preserves the active pointer. A successful activation selects the new version for subsequent requests. Previously accepted work uses its original release.
+The author edits `run.py`, stops the foreground worker, and runs
+`enumeray share .` again from the same project on the same host. Keep the
+project binding and private worker storage. The old release contains its
+own staged copy of `run.py`.
+
+The share is closed to new runs during restart and recovery. Once the saved
+release and runtime are ready, the same share accepts work on the old version
+while the worker tests the edited program. A failed trial leaves the old
+version serving. After activation, new submissions use the new version.
+Previously accepted runs, including jobs still queued, use their original
+release. If the worker reports the old release or runtime is missing, restore
+the matching private release or runtime to reopen that version.
 
 A recipient can inspect the active version and require that version for a fresh run.
 

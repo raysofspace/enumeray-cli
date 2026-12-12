@@ -4,11 +4,37 @@
 
 On first share, create a private project binding under a lock, with a cryptographically random 128-bit reference and worker UUID. Reserve it for the authenticated owner. An exact owner retry recovers the reservation. A collision with someone else's reference is a conflict. An account change never takes over a binding. On subsequent starts check the recorded service, owner, worker and active version before resuming.
 
-On restart recover the previously pinned releases and assignments before opening the editable manifest. A broken edit must never obstruct log delivery, cancellation or reconciliation. If the previous release can still serve, retain its lease and report a candidate error.
-
 Validate [publication.json](../interfaces/publication.md) before activation. Copy declared files and fixtures into a new private staging directory, verify the bytes and runtime, derive the [version digest](../interfaces/publication.md#version-identity) and atomically install the immutable release. Recheck a pre-existing release before reuse. Detect substitution during traversal. A changed, unreadable or unsafe tree fails staging.
 
-Send the digest, smoke requirement and public description to the service. It validates the public contract independently, rejects a differing projection for an existing digest, and reserves a version and, if required, a trial UUID. Persist the exact candidate and expected active version for activation. The owner authenticates the worker for [reconciliation](workers.md). When a previous version exists, keep its verified release available during a candidate trial.
+Send the digest, smoke requirement and public description to the service. It validates the public contract independently, rejects a differing projection for an existing digest, and reserves a version and, if required, a trial UUID. Persist the exact candidate and expected active version for activation. The owner authenticates the worker for [reconciliation](workers.md).
+
+## Publish an update
+
+Edit the project, stop the foreground `share` process and run `share` again
+from the same project with its binding and private worker state. Wait for the
+first process to exit before restarting. The restarted worker uses the same
+share reference. Each activated version has its own immutable staged release
+under the [private worker state](../interfaces/workspace.md#author-project).
+Editing source in the project leaves those installed bytes intact.
+
+* Admission closes when the previous process releases its lease or its lease
+  expires, or earlier if the author requested a [drain](workers.md#draining-on-shutdown).
+  The next process acquires a new lease with `ready=false` and reconciles prior
+  assignments before reading the edited manifest. It can recover execution,
+  cancellation, logs and results for assigned work during this interval.
+* Verify the digest of the active staged release and its [recorded runtime](../interfaces/execution.md#invocation).
+  Once the [readiness checks](workers.md#session-protocol) pass, restore
+  admission to the active version. Then stage and test the edited project as
+  a candidate while the active release continues serving. A broken edit or
+  failed trial leaves that release available as long as it remains usable.
+* If the active staged release or runtime is unavailable, leave that version
+  offline and identify the affected version and missing or invalid dependency
+  as appropriate. Continue safe reconciliation and reporting. Recover the
+  matching staged release and runtime to resume serving that version.
+
+Activation selects the version for new submissions. Previously accepted runs,
+including queued runs, keep their original pin and use the matching release. See
+[activation and availability](#activation-and-availability).
 
 ## Trial
 
