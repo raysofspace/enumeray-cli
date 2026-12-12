@@ -92,6 +92,18 @@ enumeray collect baseline --output baseline-export --wait
 
 Use a job with the corresponding parameter. Stop following with Ctrl+C to issue another command. Cancellation can race with completion. Inspect the actual outcome and result completeness. `status comparison --outputs` shows the available paths and file sizes before collection. It reports pending if the result inventory is still being prepared after execution ends. Each run keeps its own inputs and outputs. A bare `collect` now requires a target.
 
+## Limit a script's wait for collection
+
+```sh
+enumeray --json submit --name batch --wait --wait-timeout 10m
+```
+
+The ten minutes start when the CLI saves the receipt. If collection is still
+pending at the deadline, the script gets exit 3 and a `pending` record with
+the accepted run's local reference. The job continues. The script can later
+run `enumeray collect batch --wait` to collect that run and reuse any verified
+downloads.
+
 ## Collect one output file
 
 With access to the share and prepared inputs for the

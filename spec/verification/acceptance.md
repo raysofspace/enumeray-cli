@@ -177,11 +177,24 @@ intact. Edit the working inputs, reopen admission on the same version and
 resume by local ID. Require one accepted run with the original frozen inputs
 and request key.
 
+Run `enumeray --json submit --wait --wait-timeout 1s` with a controlled
+monotonic clock. Delay the acceptance reply longer than one second. After the receipt
+is saved, keep the run queued and hold the first status response. Require one
+second of collection budget after saving the receipt, then exit 3 and one
+`pending` record with the original receipt, local ID, path, null observation
+and absent collection. Observe no cancellation. Resume with both wait options.
+Allow the run to finish and collect within its new budget. Require exit 0 with
+the same receipt, with one acceptance and launch across the invocations.
+
 #### CL-05
 
 **[Report status and structured output](../interfaces/cli.md#automation)**
 
 Parse every finite invocation as exactly one JSON object and live output one event at a time, including non-UTF-8 logs. Exercise exits 0, 1, 2, 3 and 130. Watch a failed program to terminal state. The status command succeeds and the run reports failure. Supplying `--require-success` without `--wait` exits 2 before mutation for fresh and resumed submissions.
+
+For both fresh and resumed submissions, reject `--wait-timeout` without
+`--wait`, and reject `0s`, `10`, `1.5m` and `4294967296s` as timeout values.
+Require exit 2 before mutation.
 
 Inspect a single accepted run with `status RUN --outputs` before and after
 result finalization. Require a pending indication before finalization. For a
@@ -327,6 +340,12 @@ acceptance and launch. Also run a successful program that omits a required
 output. Require exit 1 with `state: "succeeded"`, `result.complete: false`
 and a verified collection.
 
+Run the failing fixture with `--wait --wait-timeout 1s --require-success`. Hold
+result finalization until the budget expires and require exit 3. After
+finalizing the result, resume with both wait options and `--require-success`.
+Require the usual `success_required` exit 1 after verifying the partial
+result, with the original receipt.
+
 #### LG-01
 
 **[Reconnect logs and report truncation](../behaviour/logging.md)**
@@ -372,6 +391,12 @@ accepted records and their attachments remain intact.
 **[Verify downloads and exports](../behaviour/transfers.md#download-collect-and-export)**
 
 Break the second range, alter the saved prefix and resume. Reject a wrong Content-Range and digest. Restore correct bytes and complete without downloading verified files again. Race creation of a conflicting destination. Preserve its bytes, canonical output and receipt. After removal, export successfully.
+
+On a waiting submission with a finalized result, block the download after
+one range is durably checkpointed. Let the wait budget expire. Require exit 3,
+the original receipt and no partially downloaded file at its final path.
+Use `collect RUN --wait` and verify that it requests only missing ranges
+and installs the expected bytes after full verification.
 
 On a finalized directory example run with no local outputs, use
 `collect RUN --file digests/nested/top.txt`. Compare the selected file with the

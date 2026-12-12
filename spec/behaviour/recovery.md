@@ -6,7 +6,7 @@ Separate a failed transport attempt from the logical action. Before each side ef
 
 Apply [HTTP replay rules](../interfaces/api.md#replay-and-concurrent-mutations). Retry transport interruption, retryable 5xx and rate limits with exponential delays starting at 250 ms, doubling to a 10-second ceiling with full jitter. Respect a longer `Retry-After`. Refresh expired authorization once. Never downgrade TLS, follow a credentialed cross-origin redirect, retry validation or permission failures blindly, or substitute a fresh mutation key.
 
-Bound each ordinary connection attempt to ten seconds and each stalled response to 60 seconds without progress. A finite operation returns exit 1 after five consecutive failed attempts with its local reference, last trustworthy observation and recovery action. Waiting and following can wait indefinitely for **healthy** pending observations. Apply the same failure budget to a sustained service outage and preserve the cursor or journal. A foreground worker keeps reconciling with capped backoff while enforcing lease loss locally. Ctrl+C interrupts waits, independent of server state.
+Bound each ordinary connection attempt to ten seconds and each stalled response to 60 seconds without progress. A finite operation returns exit 1 after five consecutive failed attempts with its local reference, last trustworthy observation and recovery action. Waiting and following can wait indefinitely for **healthy** pending observations when no [collection deadline](../interfaces/cli.md#limit-the-wait-for-collection) applies. Apply the same failure budget to a sustained service outage and preserve the cursor or journal. A foreground worker keeps reconciling with capped backoff while enforcing lease loss locally. Ctrl+C interrupts waits, independent of server state.
 
 ## Decision table
 
@@ -23,7 +23,7 @@ Bound each ordinary connection attempt to ten seconds and each stalled response 
 | Worker session lost | Fence old writes and reconcile all assignments under a new generation. | When the service reports unknown, submit fresh evidence at the **next** execution revision even when local state has not changed. |
 | Cancellation or terminal report response lost | Inspect durable cancellation and execution revision. | Reissue the same request or observation. The actual terminal outcome wins. |
 | Log batch or result response lost | Compare acknowledged offset, immutable manifest and server state. | Replay missing records or identical finalization. A conflict requires operator investigation. |
-| Collection or export interrupted | Reopen the private journal, verify installed bytes and saved ranges. | Resume missing ranges and recreate directories, preserving every differing local file. |
+| Collection or export interrupted or the wait budget expires | Reopen the private journal, verify installed bytes and saved ranges. | Resume missing ranges and recreate directories, preserving every differing local file. |
 | Lost worker evidence or changed release | Preserve the assignment and all surviving records. | Restore the matching state or establish final outcome independently. Keep unknown until proven. |
 
 ## Operator reconciliation

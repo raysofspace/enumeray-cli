@@ -13,8 +13,8 @@ describe SHARE
 init SHARE [PATH]
 submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
        [--invite-file PATH] [--expect-version VERSION_ID]
-       [--wait [--require-success]]
-submit --resume RUN [--wait [--require-success]]
+       [--wait [--require-success] [--wait-timeout DURATION]]
+submit --resume RUN [--wait [--require-success] [--wait-timeout DURATION]]
 status [RUN] [--watch | --outputs]
 logs [RUN] [--follow] [--stream stdout|stderr|all]
 cancel [RUN] [--wait]
@@ -102,15 +102,41 @@ its description and start a fresh submission. If admission returns
 `share_offline`, report the local reference and retain the prepared request
 and snapshot for `submit --resume RUN`. See [run admission](../behaviour/runs.md#admission).
 
-After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Resume accepts `--wait` with optional `--require-success`, and global options. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. If the receipt is missing and acceptance may have committed, replay the saved request and key before any availability check. A finalized local collection can be verified again. Each fresh run uses a new identity. [Recovery](../behaviour/recovery.md)
+After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Resume accepts `--wait` with optional `--require-success` and `--wait-timeout`, and global options. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. If the receipt is missing and acceptance may have committed, replay the saved request and key before any availability check. A finalized local collection can be verified again. Each fresh run uses a new identity. [Recovery](../behaviour/recovery.md)
+
+#### Limit the wait for collection
+
+`--wait-timeout DURATION` requires `--wait` on a fresh or resumed submission.
+Use a positive integer in ASCII decimal followed by `s`, `m` or `h`, for
+example `10m`. The converted duration must fit in an unsigned 32-bit count
+of seconds. Reject invalid values or use without `--wait` with exit 2 before
+local or service mutation.
+
+Measure elapsed time with a monotonic clock. Start the budget when the CLI
+saves the acceptance receipt or loads an existing accepted record on resume.
+The budget starts after input preparation, upload and acceptance recovery.
+It covers waiting for the run and its results, obtaining the local collection
+lock, downloads and verification. Bound collection requests and retry delays
+by the remaining time. If a retry would start after the deadline, let the
+budget expire without sending it.
+
+When the budget expires, stop collection requests and reads. Preserve the
+receipt and verified download progress. Finish any atomic local update
+already underway before releasing local locks. If this invocation has
+finished verified collection, return its normal result. Otherwise exit 3
+with collection pending and report the local run reference. The accepted
+run continues under the normal execution and retention rules. Use
+`collect RUN --wait` to continue. An operational failure or interrupt
+observed before the deadline uses its usual exit status.
 
 #### Require a successful run
 
 `--require-success` requires `--wait` on a fresh or resumed submission. It
 uses the normal wait and collection flow, including for external execution.
-Propagate collection errors and interruptions. After collection, exit 0 only
-if the final observation has `state: "succeeded"` and `result.complete: true`,
-and local `collection` is `"verified"`.
+Propagate collection errors, interruptions and a pending exit 3 from
+`--wait-timeout`. After collection, exit 0 only if the final observation has
+`state: "succeeded"` and `result.complete: true`, and local `collection` is
+`"verified"`.
 
 If collection succeeds and the check fails, keep the collected files and
 record, report the outcome, completeness and run path, and exit 1 with
@@ -180,7 +206,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `share` live | `ready` with `share, version_id, name, online`. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
-| `submit` | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. |
+| `submit` | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. When a timed wait expires with collection pending, emit one `pending` record with `local_id, path, receipt, observation, collection`. Read `observation` and `collection` from the saved run record. `observation` is null until a `Run` has been saved. |
 | `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response. The inventory is in `observation.result` and the nullable deadline is in `observation.expires_at`. |
 | `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |
 | `cancel` | `local_id, observation` (Run), including cancellation and outcome. |
@@ -205,5 +231,5 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | 0 | Requested operation completed. Inspect execution, cancellation and result flags separately. An unsuccessful program may still collect successfully. |
 | 1 | Operational error, including denial, network exhaustion, missing state, corruption, unsupported cancellation or filesystem conflict. Also used for `success_required` after collection. |
 | 2 | Invalid invocation, selection, project definition, runtime requirement or effective inputs. |
-| 3 | Non-waiting collection pending. |
+| 3 | Collection pending after a non-waiting `collect` or an expired `submit --wait-timeout`. |
 | 130 | User interruption. Preserve identity, committed state and all resumable transfers. |
