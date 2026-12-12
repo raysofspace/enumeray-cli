@@ -5,7 +5,7 @@ Every operation authenticates the principal and checks the requested object, act
 | Participant | Allowed |
 | --- | --- |
 | Owner | Reserve and activate their share, bind its worker, inspect the interface, manage invitations and grants, submit and manage their own runs. |
-| Verified recipient | Redeem a valid invitation. While granted, inspect the private description, stage inputs and submit. |
+| Verified recipient | Redeem a valid invitation. While granted, inspect the private description and publisher identity, stage inputs and submit. |
 | Submitter | Observe, request cancellation and collect their own accepted runs through retention, even after revocation or supersession. |
 | Bound worker | Use the current lease to handle only its share's assignments, read assigned inputs and upload logs and outputs. No account management. |
 | Other users | No share discovery, description, grants, blob access or run visibility. |

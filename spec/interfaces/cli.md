@@ -12,7 +12,7 @@ share [PATH] [--name NAME] [--with EMAIL]
 describe SHARE
 init SHARE [PATH]
 submit [SHARE] [--name NAME] [--inputs DIR] [--set KEY=JSON]...
-       [--invite-file PATH] [--wait]
+       [--invite-file PATH] [--expect-version VERSION_ID] [--wait]
 submit --resume RUN [--wait]
 status [RUN] [--watch]
 logs [RUN] [--follow] [--stream stdout|stderr|all]
@@ -33,6 +33,7 @@ Uppercase terms stand for a single shell argument. Brackets mean optional and `.
 Global `-C DIR` selects an existing directory before resolving relative command paths. Default is the caller's current directory. `--json` selects the [automation contract](#automation). Both global flags work before or after a subcommand. Normal commands need no confirmation after sign-in. Never infer a different account or origin from an argument.
 
 * `SHARE` is the opaque reference printed on activation, e.g. `sh_0123456789abcdef0123456789abcdef`. A display name, path or URL cannot select a share.
+* `VERSION_ID` is a canonical lower-case UUID such as the `version_id` reported by `describe`. Reject an invalid ID as an invocation error.
 * `RUN` is an exact workspace-local ID or alias. No prefix, directory timestamp, global search or implicit most recent run. When one run is required and the count differs from one, report available references with exit 2. An explicit unknown or ambiguous reference also exits 2.
 * A display `NAME` is a nonblank string of 1–120 characters without control characters. A run alias follows [workspace rules](workspace.md#identity). A mailbox must satisfy the [access rules](../behaviour/access.md).
 * `PATH` and `DIR` may be absolute or relative. The CLI must detect unsafe paths and collisions **before** replacing or transmitting any affected file.
@@ -47,11 +48,15 @@ Use `PATH` or `.`. Require a trusted host and writable private state. Lock the p
 
 ### describe
 
-Read the current authorized description including reference, version, name, description, availability, cancellation capability, parameters, defaults, required slots and declared outputs. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
+Read the current authorized description including reference, version, name, availability, cancellation capability, parameters, defaults, required slots and declared outputs. Show the publisher's verified email in human output. The JSON description includes the publisher's account ID and verified email. Show the version's [recipient guidance](publication.md#recipient-guidance) from `description`. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
 
 ### init
 
 Fetch the description and prepare `PATH` or `.`. Create missing parents, default binding, `inputs/`, a JSON object of available defaults, empty required directory templates and empty required file templates. Report created and preserved paths and inputs to fill. Empty files are valid data, so always draw attention to placeholders. Skip optional slots. Preflight incompatible bindings, unsafe paths and file/directory conflicts. Preserve existing editable bytes even if validation will later fail. Repetition is safe. No run is created.
+
+On successful initialization, include the nonempty `description` from the
+version used to prepare the workspace in the human-readable report. Keep its
+line breaks so recipients can copy worked examples.
 
 ## Submission
 
@@ -59,10 +64,15 @@ Fetch the description and prepare `PATH` or `.`. Create missing parents, default
 
 Use explicit `SHARE` or the saved workspace default. If both are missing exit 2. With `--invite-file`, require the selected share and configured origin to match the private file and redeem before describing. A fresh explicit share overrides a saved default for this run only. Save the first default when its first local snapshot commits.
 
-1. Select the active version. Read `inputs/` or `--inputs DIR`. A missing implicit root means empty inputs. An explicit missing directory is invalid. Parse optional `parameters.json` as a JSON object.
+1. Read the authorized description of the active version. If `--expect-version VERSION_ID` is supplied, compare it with the description's `version_id`. On mismatch, report both IDs in a non-retryable `version_changed` error and exit 1 before creating a local run, freezing inputs or making any upload request. Then read `inputs/` or `--inputs DIR` using the selected version. A missing implicit root means empty inputs. An explicit missing directory is invalid. Parse optional `parameters.json` as a JSON object.
 2. Apply repeated `--set KEY=JSON` in argument order, splitting only at the first equals sign. Each value is one JSON scalar. Last assignment to a declared key wins. Example `--set 'label="trial A"'`. Apply missing defaults, reject unknowns and validate the [effective inputs](inputs-outputs.md).
-3. Reserve a fresh ID and optional `--name` alias, freeze the effective bytes and save transfer state. Report the local reference on stderr before network transfer in human mode. Upload only the snapshot. Persist the exact request and retry key before asking for acceptance.
+3. Reserve a fresh ID and optional `--name` alias, freeze the effective bytes and save transfer state. In human mode, report the local reference and the verified publisher email from the description used for this submission on stderr. Explain that inputs pass through the service to that publisher's worker. Flush the notice before the first upload request, or before submission when there are no files. Upload only the snapshot. Persist the exact request and retry key before asking for acceptance.
 4. Save the receipt and print the local ID, alias, run path, server ID and selected version. Default completion is acceptance. `--wait` continues as `collect RUN --wait` and returns its result, including partial files.
+
+Bind the fresh request to the selected version through admission. If the
+selected version is no longer active at admission, surface the service's
+`version_changed` error. To use the newly active version, review its description
+and start a fresh submission. See [run admission](../behaviour/runs.md#admission).
 
 After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Only `--wait` and global options are compatible. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. A finalized local collection can be verified again. A new `submit` always allocates a different identity. [Recovery](../behaviour/recovery.md)
 

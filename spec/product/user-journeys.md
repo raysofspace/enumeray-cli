@@ -6,7 +6,7 @@ The working examples live in [examples](../examples/README.md). Commands in this
 
 1. The author runs the [meter program](../examples/meter-readings/author/publication.json) locally and confirms the fixture. They install any dependencies and give the worker a dedicated, writable state location.
 2. In `meter-readings/author/`, run `enumeray share . --with lee@example.org`. Enumeray stages only declared files, tests the candidate, activates it and prints a reference and private invitation path. Keep the process running.
-3. Send Lee the reference and the invitation file through a private channel. The file is a secret. If creation fails after activation, use `enumeray access invite SHARE lee@example.org` in another terminal. Inspect the active version before retrying.
+3. Send Lee the reference and the invitation file through a private channel. The file is a secret. Granted recipients can see the publisher's verified email. If creation fails after activation, use `enumeray access invite SHARE lee@example.org` in another terminal. Inspect the active version before retrying.
 4. An unrelated account trying the reference or file receives no interface or run access. The owner can inspect `enumeray access list SHARE` and revoke a pending or accepted invitation with `enumeray access revoke SHARE lee@example.org`.
 
 ## Run with existing inputs
@@ -17,19 +17,30 @@ Lee has `inputs/readings.csv` and `inputs/parameters.json` in the [recipient dir
 enumeray submit SHARE --invite-file PATH --wait
 ```
 
-The CLI redeems the invitation, describes the active version, validates and freezes the inputs, uploads, submits, waits and collects. Read the reported run directory. At `max_kwh = 120` the report has header `meter_id,kwh` and exactly one data row, `M-02,143`. Compare with the [expected file](../examples/meter-readings/expected/exceptions.csv). Lee can remove the invitation file after successful redemption. `enumeray submit --wait` creates a second run using the saved share.
+The CLI redeems the invitation, reads the active description and freezes the validated inputs. Before sending them, it reports the publisher's verified email and explains that the inputs go through the service to the publisher's worker. After collection, read the reported run directory. At `max_kwh = 120` the report has header `meter_id,kwh` and exactly one data row, `M-02,143`. Compare with the [expected file](../examples/meter-readings/expected/exceptions.csv). Lee can remove the invitation file after successful redemption. `enumeray submit --wait` creates a second run using the saved share.
 
 ## Start with an empty workspace
 
-Lee can instead redeem the invitation first, inspect capabilities and scaffold the workspace.
+Lee has meter IDs and readings in kWh. After redeeming the invitation, Lee scaffolds a workspace.
 
 ```sh
 enumeray access accept --invite-file PATH
-enumeray describe SHARE
 enumeray init SHARE experiment
 ```
 
-Fill the reported inputs in `experiment/inputs/`. The meter example requires the CSV. The default threshold of 100 selects M-02 and M-03. `enumeray -C experiment submit --set max_kwh=120 --wait` overrides it for one run. Repeating `init` preserves Lee's edits.
+The initialization report shows the meter project's description, a two-reading
+CSV example, the submit command and the expected report. Use the example's
+header and units to fill `experiment/inputs/readings.csv` with your own readings.
+For readings of 82, 143 and 110 kWh from M-01, M-02 and M-03 respectively, the
+default threshold of 100 selects M-02 and M-03. Repeating `init` preserves
+Lee's edits. To use a threshold of 120 kWh for one run, submit with an override.
+
+```sh
+enumeray -C experiment submit --set max_kwh=120 --wait
+```
+
+Open the collected `exceptions.csv` in the printed run directory. The report
+has header `meter_id,kwh` and only one data row, `M-02,143`.
 
 ## Follow two long jobs
 
@@ -53,7 +64,20 @@ Use a job with the corresponding parameter. Stop following with Ctrl+C to issue 
 
 ## Upgrade without disturbing existing work
 
-The author changes source, starts the candidate from the same project and checks its trial. A failed trial preserves the active pointer. A successful activation selects the new version for subsequent requests. Previously accepted work uses its original release. If a submission loses the activation race before acceptance, inspect the new description and make a fresh submission explicitly.
+The author changes source, starts the candidate from the same project and checks its trial. A failed trial preserves the active pointer. A successful activation selects the new version for subsequent requests. Previously accepted work uses its original release.
+
+A recipient can inspect the active version and require that version for a fresh run.
+
+```sh
+enumeray describe SHARE
+enumeray submit SHARE --expect-version VERSION_ID --wait
+```
+
+Use the `version_id` from the description. If the CLI reports a version mismatch,
+inspect the current description. To run the new version, use its ID in
+a fresh submission from the same workspace. Edit inputs that no longer fit,
+including any values written to `parameters.json` by an earlier `init`. Running
+`init` again can add missing templates and preserves existing files.
 
 ## Operate a site
 

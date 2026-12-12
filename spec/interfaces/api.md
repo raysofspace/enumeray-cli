@@ -30,11 +30,24 @@ The worker uses a short-lived `enumeray-worker` audience credential, never the o
 | `PUT /shares/{share}` | Empty → `200 ReservedShare` | Reserve the locally generated random reference or return the owner's existing binding. Persist the reference before the first call. A collision with another owner returns `409 share_conflict`. |
 | `POST /shares/{share}/versions` | `Candidate` → `201 Version` | Validate the public contract and register the staged digest. Return the version and, when needed, a trial ID. |
 | `POST /shares/{share}/versions/{version_id}/activate` | `Activation` → `200 Description` | Atomically compare the active pointer, prove readiness and set the version and display name. |
-| `GET /shares/{share}` | Optional `version_id` → `200 Description` | Return the active or explicitly selected previously published contract. Hide unactivated candidates. Only the active version with a ready lease reports `online: true`. |
+| `GET /shares/{share}` | Optional `version_id` → `200 Description` | Return the active or explicitly selected previously published contract with the publisher identity. Hide unactivated candidates. Only the active version with a ready lease reports `online: true`. |
 | `POST /shares/{share}/invitations` | `Recipient` → `201 Invitation` | Issue a fresh private file for one address. |
 | `POST /shares/{share}/redeem` | `Redemption` → `200 Access` | Consume the token and grant access to the matching verified account. |
 | `GET /shares/{share}/access` | `cursor`, `limit` → `200 AccessPage` | List unexpired invitations and live grants by original normalized address. |
 | `POST /shares/{share}/revoke` | `Recipient` → `200 Access` | Revoke the grant and outstanding invitations by that address, including an already absent record. |
+
+### Publisher identity
+
+In each `Description`, populate `publisher.user_id` and `publisher.email` from
+the share owner's stable account UUID and verified email stored by the service.
+The publisher comes from the same owner binding for every version. A fresh
+authorized description read returns the owner's latest recorded verified email
+without a new activation.
+
+Apply the share's description authorization to these fields. Return them only
+to the owner or a current grantee. A pending invitation alone confers no
+description access. Hide the identity in denials for unrelated, unredeemed and
+revoked callers using the same private-resource error rules as for the share.
 
 ### Candidate activation
 

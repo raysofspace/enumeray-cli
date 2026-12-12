@@ -9,9 +9,29 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
 ## Canonical meter journey
 
 1. Use fresh copies of the [meter project and recipient workspace](../examples/README.md#meter-readings-and-defaults). Deny recipient access before redemption. As owner run `enumeray share . --with colleague@example.org`. Require a private file, successful staged trial and visible reference. The unrelated account cannot redeem the file.
-2. As recipient run `enumeray submit SHARE --invite-file PATH --wait` with the supplied `max_kwh` of 120. Expect exit 0, one accepted run, one execution, a complete result, verified local collection and no undeclared outputs.
+2. As recipient run `enumeray submit SHARE --invite-file PATH --wait` with the supplied `max_kwh` of 120. Require the human notice identifying the publisher and where the inputs go before the first upload request. Expect exit 0, one accepted run, one execution, a complete result, verified local collection and no undeclared outputs.
 3. Compare the entire CSV, including final LF, to [exceptions.csv](../examples/meter-readings/expected/exceptions.csv). The only data row is `M-02,143`. Validate [run.json](../interfaces/schemas/run.schema.json) and compare the semantic fields with the [reference record](meter-run.json), substituting runtime IDs and times. Recompute file sizes and hashes independently.
 4. Repeat with an empty parameter object and require both M-02 and M-03. Repeat with the original snapshot after an acceptance fault and verify the original input bytes and single run. Revoke the grant, confirm fresh denial and collect an existing run. Stop the worker and test offline admission separately as the owner.
+
+### First run from raw readings
+
+1. Share the canonical meter project with an invited recipient. Give the
+   recipient a clean workspace, the share reference, the private invitation
+   file and three raw readings. M-01 recorded 82 kWh, M-02 recorded 143 kWh and
+   M-03 recorded 110 kWh.
+2. As the recipient, redeem with `enumeray access accept --invite-file PATH`,
+   inspect with `enumeray describe SHARE` and scaffold with `enumeray init SHARE`.
+   Confirm that the description gives the input file name, CSV header, units
+   and report semantics. Require `init` to show that description with line
+   breaks intact, including the two-reading CSV, submit command and expected
+   report. Verify that `inputs/readings.csv` is an empty template. Use the
+   guidance and raw readings to fill it with all three readings in order.
+3. Run `enumeray submit --set max_kwh=120 --wait`. Require one new run with
+   `state: "succeeded"`, `result.complete: true` and `collection: "verified"`.
+   Check the frozen input CSV contains all three readings in order. Compare
+   `outputs/exceptions.csv` byte for byte with the [reference report](../examples/meter-readings/expected/exceptions.csv).
+   Require the header `meter_id,kwh` and only the data row `M-02,143`, each
+   terminated by LF.
 
 ## Bounded Slurm journey
 
@@ -51,7 +71,18 @@ Change one expected LF to CRLF, then separately add an extra output and exceed t
 
 **[Activate conditionally and pin work](../behaviour/sharing.md#activation-and-availability)**
 
-Pause one accepted run before claim and one after launch. Activate a changed release and race a stale activation. The stale attempt conflicts. Both accepted runs use the first digest. The next fresh run uses the new one.
+Pause one accepted run before claim and one after launch. Record the first
+version ID from `describe`. In a recipient workspace with valid file inputs,
+start a fresh submission requiring that version. Pause it after the input
+uploads verify and before admission. Activate a changed release with the same
+input contract and race a stale activation. The stale activation conflicts.
+Both accepted runs use the first digest. Release the paused submission and
+require `409 version_changed` with no accepted run for that request.
+
+From the same workspace, try a fresh submission expecting the first version
+again. Verify exit 1, both version IDs in the diagnostic and zero new uploads
+or runs. Run again with the newly active version's ID and the existing inputs.
+Require acceptance pinned to the new version.
 
 #### AC-01
 
@@ -69,7 +100,22 @@ Page through grants, rotate an unconsumed file and revoke a granted account. Old
 
 **[Enforce object-level privacy](../interfaces/api.md#principals-and-scopes)**
 
-Try a private description, run log, result blob, upload part and worker claim as unrelated users and as a worker for a different share. All are denied without exposing names, sizes or owner details. A grant alone confers no access to another recipient’s output.
+Use distinct verified emails and account UUIDs for the publisher and recipient.
+After the recipient redeems, require `Description.publisher` to match the
+publisher's account. Require the same private `404 not_found` before redemption,
+after revocation and for an unrelated user. Neither publisher value appears
+in the denial. Try a private description, run log, result blob and upload part
+as an unrelated user and as a worker for a different share. Try a worker claim
+as an unrelated user. All are denied without exposing names, sizes or owner
+details. A grant alone confers no access to another recipient's output.
+
+Before a queued run is assigned, use its share's worker with a live lease to
+try to inspect the assignment and read an input blob. Require denial. After
+claim, use a different worker with its own live lease to try to inspect the
+assignment, read its input or reserve an output upload for it. Require denial
+without an upload reservation or disclosure of run data. With a ready lease
+and an empty queue for the calling worker, require `204` from claim even when
+another share has queued work. Verify the other share's queue is unchanged.
 
 ### Recipient and workspace
 
@@ -77,7 +123,7 @@ Try a private description, run log, result blob, upload part and worker claim as
 
 **[Inspect and initialize](../interfaces/cli.md#init)**
 
-Describe the offline meter version after access is granted. Initialize twice over a user-edited file. Preserve existing bytes and defaults, identify missing values, leave optional slots absent and create zero runs. A conflicting binding fails before any write.
+Use the [first run from raw readings](#first-run-from-raw-readings) to verify that `init` displays the published worked example alongside the templates and creates an empty input file. Describe the offline meter version after access is granted. Check the publisher's verified email in human output and both publisher fields in JSON. Initialize twice over a user-edited file. Preserve existing bytes and defaults, identify missing values, leave optional slots absent and create zero runs. A conflicting binding fails before any write.
 
 #### CL-02
 
@@ -95,7 +141,15 @@ Omit the threshold, then override it twice, ending at 120. Verify canonical valu
 
 **[Submit and collect in one command](../interfaces/cli.md#submit)**
 
-Execute the canonical meter journey below with no init. Compare the exact receipt, snapshot and output bytes. Repeat without SHARE. The second ID and key differ. With a saved default, an explicit alternate share changes only its own run.
+Execute the [canonical meter journey](#canonical-meter-journey) with no `init`. Observe the publisher notice before any upload, including when `submit` redeems the invitation. Compare the exact receipt, snapshot and output bytes. Repeat without SHARE. The second ID and key differ. With a saved default, an explicit alternate share changes only its own run. In a separate empty workspace, complete the [first run from raw readings](#first-run-from-raw-readings) using the published instructions.
+
+From a workspace with valid inputs, submit with `--expect-version` and a
+well-formed UUID that differs from the active version ID. Require exit 1 and
+`version_changed` with both IDs in the diagnostic. In JSON, require
+`retryable: false`. Check that the mismatch creates zero local runs, uploads
+or accepted runs. Repeat with the ID from `describe` and require that version
+in the receipt. An invalid UUID or use of `--expect-version` with `--resume`
+exits 2 before network mutation.
 
 #### CL-05
 
@@ -115,7 +169,15 @@ Drop the acceptance response after commit, edit and remove the editable inputs, 
 
 **[Admit through an outbound lease](../behaviour/workers.md)**
 
-Deny inbound host traffic. Observe outbound HTTPS only. Submit successfully while ready, then release the lease and repeat after abrupt loss plus 60 seconds. Both offline submissions fail without acceptance. A delayed write from the old generation cannot mutate its successor.
+Deny inbound host traffic. Observe outbound HTTPS only. Before the share
+accepts any run, obtain the bound worker credential as its owner. Acquire an
+unready lease, reconcile an empty assignment list and become ready. An empty
+claim returns `204`. Submit successfully while ready and claim the run using
+the same credential and live lease.
+
+Check fresh admission after explicit lease release and, separately, after
+abrupt loss plus 60 seconds. Both offline submissions fail without acceptance.
+A delayed write from the old generation cannot mutate its successor.
 
 #### WK-02
 
