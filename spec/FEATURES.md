@@ -47,7 +47,7 @@ The baseline has **34 capabilities**. Each row owns an observable requirement an
 | EX-02 | [Resolve the requested runtime](interfaces/execution.md#python-resolution) | [Case](verification/acceptance.md#ex-02) | Specified |
 | EX-03 | [Supervise interrupted local work](interfaces/execution.md#local-execution) | [Case](verification/acceptance.md#ex-03) | Specified |
 | EX-04 | [Track external work through hooks](interfaces/execution.md#external-execution) | [Case](verification/acceptance.md#ex-04) | Specified |
-| EX-05 | [Qualify real Slurm recovery](examples/README.md#slurm-submission-host) | [Case](verification/acceptance.md#ex-05) | Specified |
+| EX-05 | [Qualify external execution in a real environment](interfaces/execution.md#external-execution) | [Case](verification/acceptance.md#ex-05) | Specified |
 | RN-01 | [Admit atomically and replay](behaviour/runs.md#admission) | [Case](verification/acceptance.md#rn-01) | Specified |
 | RN-02 | [Cancel durably](behaviour/runs.md#cancellation) | [Case](verification/acceptance.md#rn-02) | Specified |
 | RN-03 | [Distinguish outcome and delivery](behaviour/runs.md#delivery) | [Case](verification/acceptance.md#rn-03) | Specified |

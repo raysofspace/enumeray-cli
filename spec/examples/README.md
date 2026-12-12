@@ -6,6 +6,9 @@ Use disposable copies of the example directories. Keep program files on the auth
 
 ## One procedure for all eight examples
 
+Core qualification uses the seven direct examples below. The Slurm example
+is one way to exercise the [external execution journey](../verification/acceptance.md#external-execution-journey).
+
 Start in the chosen example's directory on each machine. Complete any preparation in the table first. The author substitutes the recipient's verified email and runs the following commands.
 
 ```sh

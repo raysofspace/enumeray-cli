@@ -26,7 +26,7 @@ enumeray submit SHARE --wait
 | --- | --- |
 | Signed-in individual owners and recipients | Private, verified-email invitations and explicit revocation. A reference identifies a share. It grants no access. |
 | Foreground worker on the owner's trusted host | One persistent worker identity per share. Concurrent runs get separate workspaces. Host or site provides dependencies and isolation. |
-| Direct processes and external jobs | Authors choose the backend and supply its launcher and hooks. Slurm on an approved submission host with shared storage is the reference qualification for the external interface. |
+| Direct processes and external jobs | Authors choose the backend and supply its launcher and hooks. Direct and external execution have separate qualification criteria. |
 | File and parameter exchange | Structured scalars, file and directory slots, resumable verified transfers, retained partial results. A service may be wrapped as a finite file-to-file invocation. |
 | Human and scripted use | CLI and authenticated HTTP API. The service stores metadata and transferred data. Source and fixtures remain with the author. |
 
@@ -36,4 +36,9 @@ Browser forms, managed execution of uploaded code, multi-tenant site workers, pu
 
 Recipients trust the author with submitted data. Owners trust the executable, wrapper and site, and must treat input contents as untrusted. The service and its storage operators are trusted with transferred bytes. Private transport and invitations do not sandbox a malicious program. Use a dedicated low-privilege account and appropriate host isolation.
 
-Completion requires the same CLI flow against local and scheduled work, including recovery from a lost reply. The [acceptance criteria](../verification/acceptance.md) define the evidence. A successful command, a successful program and a complete local collection are three independently observable facts.
+Core qualification exercises private sharing and direct execution through the
+paired product. External execution qualification uses the same CLI flow with
+a real author-supplied launcher and hooks. Record the scope of each claim
+against the [qualification criteria](../verification/acceptance.md#exit-criteria).
+A successful command, a successful program and a complete local collection are
+three independently observable facts.

@@ -33,9 +33,36 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
    Require the header `meter_id,kwh` and only the data row `M-02,143`, each
    terminated by LF.
 
+## External execution journey
+
+Use a bounded job in a real environment chosen by the author. Run the
+author's launcher and hooks through the paired CLI and service with separate
+signed-in accounts. Record the backend, its prerequisites, the hooks in use
+and the original execution identity.
+
+1. Accept a job, lose the backend's submission reply and restart the worker
+   with the same state. Use the original intent to recover the matching job.
+   Count one backend submission and one execution. If identity cannot be
+   established, observe `unknown` and preserve the original intent.
+2. Collect the result with `submit --resume RUN --wait --require-success` and
+   compare every expected byte. Repeat with a job that produces a partial
+   result before a confirmed failure. Verify the retained bytes and exit 1.
+3. Exercise cancellation before termination and after completion if the
+   workflow supplies `cancel`. Confirm that only the original job is targeted
+   and that the observed outcome wins. With no cancellation hook, exercise
+   an unsupported request after assignment. If the workflow supplies `fetch`, interrupt it and
+   verify recovery in the original workspace. Exercise result download retry
+   in either configuration. Clean up only identified test work.
+
+The chosen setup must exercise the behaviours included in the qualification
+claim. Retain the deterministic [EX-04](#ex-04) cases alongside this real
+execution evidence. A claim about a specific backend requires its own
+evidence from that backend.
+
 ## Bounded Slurm journey
 
-Run the [wrapper](../examples/README.md#slurm-submission-host) through the same two-account commands on an approved disposable cluster with accounting, a shared directory and the sample's three-minute job limit. Use `--wait --require-success` for submission. Record the original launch intent, allocation, cluster, UID and final evidence. Require exit 0 and exactly `3` and LF in the verified `count.txt`. Repeat after accepting the job but dropping the submission reply and restarting the sharing process. Assert one scheduler submission, one matching allocation and a recovered handle.
+This is one example of a real external execution test. Use it for a
+Slurm-specific qualification claim. Run the [wrapper](../examples/README.md#slurm-submission-host) through the same two-account commands on an approved disposable cluster with accounting, a shared directory and the sample's three-minute job limit. Use `--wait --require-success` for submission. Record the original launch intent, allocation, cluster, UID and final evidence. Require exit 0 and exactly `3` and LF in the verified `count.txt`. Repeat after accepting the job but dropping the submission reply and restarting the sharing process. Assert one scheduler submission, one matching allocation and a recovered handle.
 
 Hold a bounded job at a barrier. Deliver cancellation once before releasing the job and once after a separately confirmed completion. Verify the matched allocation in each case, one actual cancellation in the first case, no signal to another job and the true terminal outcome in both. Simulate ambiguous accounting separately and require unknown with zero new submissions. Clean up only the identified fixture jobs.
 
@@ -370,9 +397,12 @@ launcher invocation for the second after the terminal report commits.
 
 #### EX-05
 
-**[Qualify real Slurm recovery](../examples/README.md#slurm-submission-host)**
+**[Qualify external execution in a real environment](../interfaces/execution.md#external-execution)**
 
-Use the [bounded Slurm journey](#bounded-slurm-journey). Prove one allocation for the original intent, recovery after a lost reply, both terminal outcomes in cancellation races and the `--require-success` exit codes after verified collection.
+Use the [external execution journey](#external-execution-journey) with the
+author's launcher and hooks. Prove a single backend attempt, recovery after
+a lost reply and verified collection with accurate outcomes. Record the
+backend and exercised hooks with the qualification evidence.
 
 #### RN-01
 
@@ -509,4 +539,29 @@ Validate all operation examples and responses against OpenAPI. For every operati
 
 ## Exit criteria
 
-Run the [eight example comparisons](../examples/README.md) using the supported CLI, including both local and external execution. Exercise the [boundary cases](../behaviour/transfers.md#boundary-cases) through the real storage interface. Schema validation, direct program runs and real wrapper tests provide separate evidence. End-to-end verification requires the paired product. Retain the exact contracts and evidence alongside the tested revisions.
+Record core and external execution qualification separately for the exact
+CLI and service revisions. Both use the supported CLI, authenticated service
+and real storage. Exercise allowed, unauthorized and malformed API requests.
+For each profile retain the tested cases, environment, outcomes and exact
+contract revisions. Schema validation and direct program runs are supporting
+checks. End-to-end qualification requires evidence from the paired product.
+
+### Core qualification
+
+Run the [seven direct examples](../examples/README.md) through the paired
+product. Cover every catalogue case for private sharing, direct execution,
+transfers, recovery and the shared HTTP contract. Apply the
+[storage boundary cases](../behaviour/transfers.md#boundary-cases) and all
+relevant failure and authorization cases. External-only cases
+[EX-04](#ex-04) and [EX-05](#ex-05) belong to external qualification.
+A failing or blocked core case holds core qualification open.
+
+### External execution qualification
+
+Require the shared core evidence for the same pair. Exercise
+[EX-04](#ex-04) and [EX-05](#ex-05) and the external execution branches of the
+shared cases, including recovery, cancellation and result delivery. Use a
+real author-chosen environment for EX-05 and record which backend and hook
+capabilities were exercised. An external case that is failing or blocked
+holds the associated external claim open. Use the core evidence for claims
+about core sharing and direct execution.
