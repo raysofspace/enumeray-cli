@@ -30,4 +30,10 @@ Overrides must be absolute filesystem paths. Empty or relative XDG locations fal
 3. Validate issuer, audience, signature, time bounds and subject. Use `GET /me` to resolve the account and verified email. Save one active account per origin in the user credential store (macOS Keychain or Linux Secret Service). On hosts lacking a secure store fail with actionable guidance to configure one. Disallow cleartext fallback.
 4. Serialize refresh by origin and account, atomically replace rotated tokens and retry an expired request once with its original identity. If renewal fails, return exit 1 and preserve resumable state. `auth logout` removes the user's local login, attempts issuer revocation when supported and reports revocation failure separately. A separately issued worker token can live until its expiry.
 
-The worker uses a short-lived assignment-scoped credential obtained by the authenticated owner. Keep owner and worker secrets out of child processes, URLs, arguments, diagnostics, receipts and exported files. The invitation file is a deliberately secret, private handoff. Its format and consumption rules are in [access](../behaviour/access.md).
+The authenticated owner obtains a short-lived worker credential scoped to one
+share and its bound worker ID. The worker uses it to acquire a lease before
+claiming any work. A ready lease allows claims. To inspect an assigned run,
+read its inputs or report its results, the worker needs a live lease and that
+run's assignment to its worker ID. See the [worker session protocol](../behaviour/workers.md#session-protocol).
+
+Keep owner and worker secrets out of child processes, URLs, arguments, diagnostics, receipts and exported files. The invitation file is a deliberately secret, private handoff. Its format and consumption rules are in [access](../behaviour/access.md).

@@ -104,10 +104,18 @@ Use distinct verified emails and account UUIDs for the publisher and recipient.
 After the recipient redeems, require `Description.publisher` to match the
 publisher's account. Require the same private `404 not_found` before redemption,
 after revocation and for an unrelated user. Neither publisher value appears
-in the denial. Try a private description, run log, result blob, upload part
-and worker claim as unrelated users and as a worker for a different share.
-All are denied without exposing names, sizes or owner details. A grant alone
-confers no access to another recipient’s output.
+in the denial. Try a private description, run log, result blob and upload part
+as an unrelated user and as a worker for a different share. Try a worker claim
+as an unrelated user. All are denied without exposing names, sizes or owner
+details. A grant alone confers no access to another recipient's output.
+
+Before a queued run is assigned, use its share's worker with a live lease to
+try to inspect the assignment and read an input blob. Require denial. After
+claim, use a different worker with its own live lease to try to inspect the
+assignment, read its input or reserve an output upload for it. Require denial
+without an upload reservation or disclosure of run data. With a ready lease
+and an empty queue for the calling worker, require `204` from claim even when
+another share has queued work. Verify the other share's queue is unchanged.
 
 ### Recipient and workspace
 
@@ -161,7 +169,15 @@ Drop the acceptance response after commit, edit and remove the editable inputs, 
 
 **[Admit through an outbound lease](../behaviour/workers.md)**
 
-Deny inbound host traffic. Observe outbound HTTPS only. Submit successfully while ready, then release the lease and repeat after abrupt loss plus 60 seconds. Both offline submissions fail without acceptance. A delayed write from the old generation cannot mutate its successor.
+Deny inbound host traffic. Observe outbound HTTPS only. Before the share
+accepts any run, obtain the bound worker credential as its owner. Acquire an
+unready lease, reconcile an empty assignment list and become ready. An empty
+claim returns `204`. Submit successfully while ready and claim the run using
+the same credential and live lease.
+
+Check fresh admission after explicit lease release and, separately, after
+abrupt loss plus 60 seconds. Both offline submissions fail without acceptance.
+A delayed write from the old generation cannot mutate its successor.
 
 #### WK-02
 
