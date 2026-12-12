@@ -129,7 +129,7 @@ is returned and advance the cursor past them, even if a page has zero items.
 
 Each `RunSummary` includes the share reference and its display name at
 acceptance, the pinned version, the run ID, acceptance time, state,
-`result_ready` and the recorded deadline. `result_ready` is true exactly when
+`result_ready`, recovery and the recorded retention deadline. `result_ready` is true exactly when
 the snapshot has a finalized result, including an empty or incomplete one.
 Use `GET /runs/{run_id}` for the current observation and manifest before
 collection. Listing is read-only and carries no input records or output
@@ -143,7 +143,7 @@ fencing.
 
 A pre-assignment cancellation atomically excludes claim, sets `state: "cancelled"` and `cancellation: "confirmed"`, closes logs and finalizes `{"complete":false,"entries":[]}`. After assignment, record `requested` durably when cancellation is supported. Preserve `requested` through worker outages. Reports of cancellation set `confirmed`. A competing success or failure sets `superseded`. An assigned job without cancellation support reports `unsupported` and rejects cancellation with `409 cancellation_unsupported`. A repeated request for a terminal run returns its actual state. `none` means no recorded request or disposition.
 
-A missing start time remains `null`. A confirmed terminal state has `finished_at`. Once final, the execution outcome cannot change. A `null` result means the final inventory is pending, including after termination. A non-null empty result is final. A failed or cancelled run can retain verified partial files. A successful process can also have an incomplete result. A transport outage cannot establish that the job stopped.
+A missing start time remains `null`. A confirmed terminal state has `finished_at`. Once final, the execution outcome cannot change. A `null` result means the final inventory is pending while delivery can still recover. After recovery closure it means the inventory is unavailable. A non-null empty result is final. A failed or cancelled run can retain verified partial files. A successful process can also have an incomplete result. A transport outage cannot establish that the job stopped.
 
 ## Outbound worker
 
@@ -154,7 +154,7 @@ All calls originate at the host. A signed-in owner obtains a worker credential. 
 | `POST /shares/{share}/workers` | `WorkerBinding` → `201 WorkerCredential` | Owner only. First call binds the worker UUID permanently to this share. Issue a 15-minute bearer. |
 | `PUT /worker/lease` | `LeaseRequest` → `200 Lease` | Establish a fresh generation, renew it, change readiness or close admission for a drain. |
 | `DELETE /worker/lease` | Empty → `204` | Release the lease and fence this generation. Safe to repeat without affecting a successor. |
-| `GET /worker/assignments` | `cursor`, `limit` → `200 AssignmentPage` | Recover a stable snapshot of unfinished assignments, including terminal runs with open logs or a pending result. |
+| `GET /worker/assignments` | `cursor`, `limit` → `200 AssignmentPage` | Recover a stable snapshot of unfinished retained assignments, including terminal runs with open logs or a pending result. Read the recovery disposition before acting. |
 | `POST /worker/claim` | Empty, optional `wait` → `200 Assignment` or `204` | Claim one pinned run or report no work. Use a fresh key for each new poll. |
 | `GET /worker/assignments/{run_id}` | Empty → `200 Assignment` | Check assignment identity, next revision and log position, current result and cancellation. |
 | `PUT /worker/assignments/{run_id}/execution` | `ExecutionReport` → `200 Assignment` | Record one ordered observation under the immutable assignment. |
@@ -211,19 +211,19 @@ work pinned to an earlier version.
 
 ### Assignment and observation
 
-Claim serializes with pre-assignment cancellation. Select one eligible run in ascending `accepted_at, run_id` order and create one immutable `assignment_id`. Return that identity, the current `run`, immutable effective `submission`, release `digest`, execution `revision` and `next_offset`. Reinspect the assignment before acting on a recovered or repeated claim. The worker must check its binding, pinned digest and inputs, persist launch intent and reconcile any previous intent before deciding to launch. A lost claim or launcher reply grants no authority to launch twice.
+Claim serializes with pre-assignment cancellation. Select one eligible run in ascending `accepted_at, run_id` order and create one immutable `assignment_id`. Return that identity, the current `run`, immutable effective `submission`, release `digest`, execution `revision` and `next_offset`. Reinspect the assignment before acting on a recovered or repeated claim. A recovery-closed assignment cannot authorize a launch. The worker must check its binding, pinned digest and inputs, persist launch intent and reconcile any previous intent before deciding to launch. A lost claim or launcher reply grants no authority to launch twice.
 
 Start the assignment's worker revision at zero. An execution report uses the next consecutive worker revision. Accept an identical repeat as a read of current state. Reject a gap, changed history, conflicting terminal report or backward transition without trusted recovery evidence. State `queued` can also describe an assigned scheduler job awaiting start. `unknown` can resolve to confirmed queued, running or terminal evidence. Leave `started_at` null when a start cannot be established. For state-only external completion, use the first authoritative terminal observation as `finished_at` when no trustworthy end time is available. Service-generated uncertainty after a lease loss does not consume a worker revision. Fresh evidence resolving that uncertainty must advance the revision, even if the state matches the last worker report.
 
-After the program and optional fetch complete, upload eligible outputs for this assignment. The service verifies the terminal observation, paths, ownership, file lengths, checksums and [completeness rules](inputs-outputs.md#inventory-and-finalization) before committing a result. Identical retries return the stored result. A conflicting replacement fails `409 result_final`. Publishing a result and closing logs may finish in either order. The worker can recover until both are committed.
+After the program and optional fetch complete, upload eligible outputs for this assignment. The service verifies the terminal observation, paths, ownership, file lengths, checksums and [completeness rules](inputs-outputs.md#inventory-and-finalization) before committing a result. Identical retries return the stored result. A conflicting replacement fails `409 result_final`. Publishing a result and closing logs may finish in either order. The worker can recover delivery until both are committed or recovery closes.
 
 ## Logs and pagination
 
 * `limit` is 1–100, default 100. Access, share, run and assignment listings snapshot their authorized rows or references on the first request. Return `next_cursor: null` at the end. Bind every opaque cursor to caller, resource, filters and worker generation where applicable. A list snapshot expires in 15 minutes. On `410 cursor_expired` restart the list and deduplicate by identity. Recheck authorization on each page. For assignment pages stop before the next item would exceed 16 MiB of serialized response data. Always return at least one item when available, even if it alone exceeds that soft target. An invalid or foreign cursor yields `400 invalid_cursor`.
 * Log `offset` starts at zero and increases by one per record across stdout and stderr. Encode 1–65,536 bytes per record as standard padded RFC 4648 base64. Up to 100 consecutive records fit a batch. Accept exact duplicate prefixes, reject gaps or changed data and append only the unseen suffix atomically. `next_offset` is the first uncommitted record. `close: true` seals both streams only after a terminal observation. It can accompany the last records or an empty batch. Repeat a lost close safely.
 * The combined log budget is 1 GiB of decoded payload. Reserve the final 30 bytes. If another byte would exceed the ordinary budget, split the data at the boundary, emit a final stderr record containing exactly `[enumeray: log limit reached]\n` with one LF, and set `truncated_at` in that batch to the marker's global offset. The service checks the limit and marker before committing the flag. Keep draining program pipes while discarding excess. Reject further appends beyond the marker. Closing remains explicit. Acknowledgements and pages report `truncated_at` as that offset or `null`. A program printing this text by itself sets no flag.
-* `GET /runs/{run_id}/logs` defaults to `stream=all` and `wait=0`. Capture a high-water offset at the first page. `next_cursor` identifies both the next scanned offset and this boundary, even for an empty page. A filter may skip offsets. Set `snapshot_end` after scanning to the boundary. Finite readers stop there. A following reader presents that cursor again to open the next bounded snapshot. `closed` means both streams are sealed and no later matching record remains. Log cursors live as long as their retained logs.
-* A poll with `wait=1` through `25` waits up to that many seconds for new matching logs, stream closure or a claimable run. Return an empty `200 LogPage` or `204` claim at timeout. Record each processed page's cursor only after consuming its records. On reconnect use the last consumed cursor and deduplicate offsets.
+* `GET /runs/{run_id}/logs` defaults to `stream=all` and `wait=0`. Capture a high-water offset at the first page. `next_cursor` identifies both the next scanned offset and this boundary, even for an empty page. A filter may skip offsets. Set `snapshot_end` after scanning to the boundary. Finite readers stop there. A following reader presents that cursor again to open the next bounded snapshot. `closed` means no later matching record remains and either both streams are sealed or recovery is closed. Log cursors live as long as their retained logs.
+* A poll with `wait=1` through `25` waits up to that many seconds for new matching logs, stream or recovery closure, or a claimable run. Return an empty `200 LogPage` or `204` claim at timeout. Record each processed page's cursor only after consuming its records. On reconnect use the last consumed cursor and deduplicate offsets.
 
 ## Transfer protocol
 
@@ -241,7 +241,19 @@ After the program and optional fetch complete, upload eligible outputs for this 
 4. For an ambiguous submission, replay `POST /runs` first. A committed request wins even after the initial upload expiry. On `410 blob_expired` with no acceptance, reserve a new upload using a fresh transfer key and `restore_blob_id` for the retained reservation. Require the exact owner, target, size and digest. Reject an attached or mismatched reservation. Restore the original blob ID, verify the frozen bytes again and retry the unchanged run request. An expired upload ID alone does not establish run failure.
 5. For a full download require `200`. For `Range: bytes=START-END` or `bytes=START-` require `206`, inclusive `Content-Range` with full size, `Content-Length` and the expected full-file `X-Blob-SHA256`. Clip an oversized end to the final byte. Reject multiple ranges, invalid bounds and starts past the file with `416`. A zero-byte file uses a full read. Verify the reassembled file before installing. The [transfer specification](../behaviour/transfers.md) governs local snapshots, conflicts and resumable writes.
 
-Keep run bytes, outcome and log cursors for 30 days after the last service commit among terminal confirmation, result finalization and log closure. Unresolved work stays pinned. `Run.expires_at` contains the recorded UTC deadline once all three events commit and is null until then. Expiry returns `410 run_expired` to its authorized principal and retains a permanent acceptance tombstone. Collection or cancellation alone never initiates deletion.
+Keep run bytes, outcome and log cursors through the configured
+[retention deadline](../behaviour/retention.md#run-retention).
+`Run.expires_at` is recorded when delivery settles or recovery closes.
+
+On [recovery closure](../behaviour/retention.md#automatic-recovery-closure),
+return `409 recovery_closed` with `retryable: false` for authorized new
+run mutations, including worker reports, log appends, result finalization
+and write operations on output uploads for that run. Preserve authorized
+reads of retained details, finalized outputs and the committed log prefix.
+Return the original receipt on a valid retained submission replay, and
+the current observation when cancelling an already terminal run.
+After expiry return `410 run_expired` to the authorized principal and
+retain the permanent acceptance tombstone.
 
 ## Replay and concurrent mutations
 
@@ -275,7 +287,7 @@ Responses outside the success codes in OpenAPI carry `Error`, including an opaqu
 | 403 | `forbidden` for missing scope, disabled authority or an invalid invitation, including wrong recipient, expiration or revocation |
 | 404 | `not_found` for absent or inaccessible private resources, including unknown runs, unpublished versions and foreign blobs |
 | 405 | `method_not_allowed` with `Allow` listing supported methods |
-| 409 | `key_conflict`, `in_progress`, `share_conflict`, `digest_conflict`, `share_offline`, `queue_full`, `version_changed`, `trial_required`, `worker_bound`, `stale_lease`, `already_granted`, `cancellation_unsupported`, `invalid_transition`, `revision_conflict`, `log_conflict`, `result_final`, `part_conflict`, `parts_missing` or `blob_conflict` for a failed state precondition |
+| 409 | `key_conflict`, `in_progress`, `share_conflict`, `digest_conflict`, `share_offline`, `queue_full`, `version_changed`, `trial_required`, `worker_bound`, `stale_lease`, `already_granted`, `cancellation_unsupported`, `invalid_transition`, `revision_conflict`, `log_conflict`, `result_final`, `recovery_closed`, `part_conflict`, `parts_missing` or `blob_conflict` for a failed state precondition |
 | 410 | `cursor_expired`, `key_expired`, `upload_expired`, `blob_expired` or `run_expired`, each requiring the specific recovery above |
 | 413 | `limit_exceeded` for a byte, entry or configured quota bound |
 | 415 | `unsupported_media_type` for incorrect content type or encoding |

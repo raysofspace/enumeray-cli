@@ -206,7 +206,8 @@ List the signed-in account's retained accepted runs on the configured service.
 Use [the run listing API](api.md#submit-list-inspect-cancel-and-follow) and
 read every page in newest-first order. Show each run's service ID, share name
 at submission, share reference, acceptance time, execution state and result
-availability. Show the UTC download deadline when set. An empty list exits 0.
+availability. Show the recovery state and UTC recovery deadline when open,
+and the UTC download deadline when set. An empty list exits 0.
 The command works from any directory and reads neither result files nor local
 workspace records.
 
@@ -219,40 +220,44 @@ status, cancellation waits and collection decisions, including
 `submit --wait`. A delayed older reply uses the newer saved observation
 for reporting. Apply the usual refresh failure rules when an observation
 cannot be obtained or the service reports an access or expiry error.
+Show the UTC recovery deadline while recovery is open. If recovery is closed,
+show that disposition and the recorded download deadline with the execution state.
 
 `--watch` requires one accepted run. Emit its initial merged observation,
 then emit only revisions higher than the last emitted until terminal
-execution. Do not wait for final files. Use the same rule for an already
-terminal run. Ctrl+C ends observation only.
+execution or recovery closure. Do not wait for final files. Use the same
+rule when the run is already terminal or recovery is closed. Ctrl+C ends observation only.
 
 `--outputs` selects one run using the normal `RUN` rules and adds its finalized
 output inventory to the human-readable status. Show whether the result is
 complete and list each path and kind in manifest order, with the size in bytes
-for each file. Report a finalized empty inventory explicitly. When a result is
-pending, report that status and finish the observation. Show the recorded
+for each file. Report a finalized empty inventory explicitly. With no
+finalized inventory, report delivery as pending while recovery remains
+possible and as unavailable after recovery closes. Show the recorded
 `expires_at` timestamp in UTC as the download deadline. If no deadline has
 been set, say so. Use run metadata without downloading file contents.
 Apply the usual stale observation rules.
 
 ### logs
 
-Require one accepted run. Replay retained bytes in service order. Default `--stream all` forwards stdout and stderr separately, with diagnostics clearly distinguished. The other selectors emit only the selected stream to its corresponding descriptor. Without `--follow`, drain through the initial high-water mark. `--follow` continues to terminal execution and closed streams. Resume disrupted reads by cursor. Report missing history explicitly. Ctrl+C ends following only. [Log semantics](../behaviour/logging.md)
+Require one accepted run. Replay retained bytes in service order. Default `--stream all` forwards stdout and stderr separately, with diagnostics clearly distinguished. The other selectors emit only the selected stream to its corresponding descriptor. Without `--follow`, drain through the initial high-water mark. `--follow` continues until the service reports that the retained history is closed and drained. Resume disrupted reads by cursor. Report missing history explicitly. Ctrl+C ends following only. [Log semantics](../behaviour/logging.md)
 
 ### cancel
 
-Require one accepted run. Return the recorded cancellation and observed state. Repetition is safe. Queued work without an assignment can finalize immediately. For assigned work with no cancellation capability, report unsupported and exit 1. `--wait` observes until confirmed terminal, including normal completion winning a race. Ctrl+C leaves a recorded request durable. Cancelling a terminal run reports that outcome without mutation. [Run states](../behaviour/runs.md)
+Require one accepted run. Return the recorded cancellation and observed state. Repetition is safe. Queued work without an assignment can finalize immediately. For assigned work with no cancellation capability, report unsupported and exit 1. `--wait` observes until confirmed terminal, including normal completion winning a race. Ctrl+C leaves a recorded request durable. Cancelling a terminal run reports that outcome without mutation. If recovery closes before terminal confirmation, `cancel --wait` ends with `recovery_closed` and exit 1. [Run states](../behaviour/runs.md)
 
 ### collect
 
-For a workspace-local collection, require one accepted run. If execution is unfinished or the result is unfinalized, return 3 immediately unless `--wait` was supplied. Wait through unknown execution while observations remain available. Once terminal and finalized, a full collection verifies and installs every retained entry in `outputs/` and updates `run.json`, even after failure or cancellation. Reconcile retries against existing bytes. A file conflict exits 1 and preserves both the destination and resumable state.
+For a workspace-local collection, require one accepted run. If execution is unfinished or the result is unfinalized, return 3 immediately unless `--wait` was supplied. Wait through unknown execution while observations remain available. Once terminal and finalized, a full collection verifies and installs every retained entry in `outputs/` and updates `run.json`, even after failure or cancellation. If recovery is closed and a finalized inventory exists, collect it while it is retained. For closed recovery with `result: null`, end any collection mode with exit 1 and the local error `recovery_closed` with `retryable: false`. Use the same rule in waiting submission. Reconcile retries against existing bytes. A file conflict exits 1 and preserves both the destination and resumable state.
 
 `--output DIR` additionally creates a separate export containing `DIR/outputs/` and `DIR/run.json`. The same conflict policy applies. A failed export preserves canonical collection. Repeating the command can complete the export. [Transfer rules](../behaviour/transfers.md)
 
 #### Collect one file
 
 `--file OUTPUT_PATH` selects one regular file from the finalized result. The
-normal pending and wait rules apply. An unsafe path, missing entry or directory
-selection exits 2 before downloading file contents or changing output paths.
+normal pending, wait and recovery closure rules apply. An unsafe path, missing
+entry or directory selection exits 2 before downloading file contents or
+changing output paths.
 Verify and install the selected file under the run's canonical `outputs/`
 directory, creating any needed parent directories. Report its local path on
 success. Use the normal conflict and resume rules. A later full collection
@@ -263,10 +268,8 @@ verifies the entire inventory and can reuse the selected file. See
 
 `collect --run-id RUN_ID` uses the signed-in submitter's access to the run on
 the configured service. Resolve it through `GET /runs/{run_id}` before
-creating output paths. Fetch the finalized inventory through the normal
-wait and collection rules. Return pending with exit 3 for an unfinished
-run unless `--wait` is supplied. Report an inaccessible run or expired
-result using the service error. For repeated reads within this invocation,
+creating output paths. Use the normal pending, wait and recovery closure
+rules. Report an inaccessible run or expired result using the service error. For repeated reads within this invocation,
 keep the highest valid observation using the [revision comparison](workspace.md#merge-run-observations).
 A saved recovery record remains a point-in-time record of the verified
 files.

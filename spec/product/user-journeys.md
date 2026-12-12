@@ -179,14 +179,24 @@ The digest is verified in the usual run output directory. With other files
 still on the service, the local collection is partial. `enumeray collect tree`
 can fetch the remaining files and verify the full inventory. Use the deadline
 shown by `status tree --outputs` to decide when to collect the rest. The
-deadline appears once the service has recorded termination, finalized the
-outputs and closed the logs.
+deadline appears after the service has recorded termination, finalized the
+outputs and closed the logs, or after automatic recovery closure.
 
 ## Recover a disruption
 
 * If acceptance is uncertain, use the local ID printed by `status` with `enumeray submit --resume RUN --wait`. Changes to editable files belong to future submissions. Never create a fresh submission just to observe an earlier one.
 * If only the download stopped, use `enumeray collect RUN --wait`. An existing file with different bytes must be moved aside by its owner before collection can finish.
-* If the author stops sharing, new submissions fail once admission closes. Restart `enumeray share .` with the same project and worker state. Reconcile assigned work before admitting more. A lost scheduler reply can leave an unknown run requiring operator evidence.
+* If the author stops sharing, new submissions fail once admission closes. Restart `enumeray share .` with the same project and worker state. Reconcile assigned work before admitting more. An uncertain launch can leave a run unknown while the worker looks for reliable execution evidence.
+
+## See when recovery ends
+
+The worker for Lee's run disappears and the service reports `unknown`.
+`enumeray status RUN` shows how long the service will wait for new
+execution evidence or delivery progress. If the run's configurable
+recovery window elapses, status shows closed recovery alongside the
+last evidenced execution state. Lee can retrieve any finalized files
+and committed logs through the recorded download deadline.
+[Run retention](../behaviour/retention.md)
 
 ## Recover results on another machine
 

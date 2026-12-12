@@ -93,7 +93,7 @@ when the record has a saved observation.
 * For a higher revision, store the complete observation. It may skip
   revisions and may resolve `unknown` to `running`. It must preserve fixed
   identity, any confirmed terminal state, known start and finish times,
-  closed logs, a finalized result and a recorded expiry.
+  closed logs, a finalized result, closed recovery and a recorded expiry.
 
 On a revision conflict, including an attempt to regress a fixed fact,
 preserve the saved observation and collected files. Report the local error

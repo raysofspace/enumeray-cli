@@ -70,7 +70,8 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
 3. Test terminal confirmation, result finalization and log closure as
    separate commits. Require one revision increment for each and require
    the expiry in the revision of the last commit. An ordinary log append
-   and an identical report replay preserve the public revision. Hold a
+   outside recovery and an identical report replay preserve the public revision.
+   Hold a
    pending `status RUN --outputs` reply until `collect` saves a verified
    collection. Require the late status to report the saved finalized
    inventory and preserve the verified collection. Separately cancel
@@ -574,7 +575,8 @@ result, with the original receipt.
 Run the [two-share handoff](#two-share-handoff) to verify the strict result
 boundary when one share's output becomes another share's input. Check
 [out-of-order run observations](#out-of-order-run-observations) across lease
-loss, recovery and independent delivery commits.
+loss, recovery and independent delivery commits. Exercise
+[automatic recovery closure](#automatic-recovery-closure) in the waiting CLI commands.
 
 #### RN-04
 
@@ -711,16 +713,52 @@ with `success_required` after verification.
 
 **[Expire and reclaim safely](../behaviour/retention.md)**
 
-Advance a controlled clock across upload inactivity, unattached verification and finalized retention deadlines. Race cleanup with attachment. Referenced and unresolved bytes survive. Expired run access returns 410 and exact acceptance replay never launches again.
+Advance a controlled clock across upload inactivity, unattached verification and finalized retention deadlines. Race cleanup with attachment. Keep live references and runs without a due expiry intact. Expired run access returns 410 and exact acceptance replay never launches again.
 
 Commit terminal confirmation and the result while holding log closure.
 Require a null `Run.expires_at`. Close logs at a known server time and require
-the recorded deadline exactly 30 days later. Repeat with log closure before
+the recorded deadline exactly 30 days later under the default policy. Repeat
+with log closure before
 result finalization, and prove that the later server commit sets the
 deadline even when the reported process finish time was earlier. Download
 an output and confirm the deadline remains fixed. Verify that an authorized
 `GET /runs/{run_id}` returns the deadline just before expiry and
-`410 run_expired` at expiry.
+`410 run_expired` at expiry. Repeat normal completion with an independently
+configured retention duration and verify it takes effect for new deadlines.
+
+### Automatic recovery closure
+
+1. Configure a two-hour recovery interval and a five-day retention interval
+   on a disposable service with a controlled clock. Confirm that a run
+   queued without an assignment and a run with confirmed `running`
+   have no recovery deadline. Expire the latter's worker lease at a known
+   commit time and require `unknown` with a deadline two hours later.
+2. Exercise an exact replay, a lease renewal and status polls during that
+   window. Check that they preserve the deadline. Commit new delivery
+   progress before the deadline and require the new deadline two hours after
+   that commit. Reconfigure the durations and restart the service. Require
+   the open window and its extensions to retain the original duration,
+   and require a subsequent new window to use the new policy. Resolve a
+   separate unknown execution with fresh running evidence and check that
+   its open window clears.
+3. Control lock ordering and database time. Commit progress just before
+   the deadline in one order and require pending maintenance to observe
+   the extended deadline. In the other order, process a late write at the
+   deadline before maintenance runs. Require `409 recovery_closed`, one
+   committed closure, the preserved execution state and an expiry based
+   on the current retention setting and the closure commit. Repeat late
+   writes and cancellation. Require the same expiry and audit event.
+   Replay an accepted key and require the original receipt and no launch.
+4. Require the closed disposition and recorded timestamps in status and
+   listing. Require `status --watch` to finish and `logs --follow` to
+   emit the retained prefix before finishing. Without a finalized result,
+   require waiting submission and both collection modes to exit 1 with
+   `recovery_closed`. On the nonterminal run, require waiting cancellation
+   to finish with that same error.
+   Repeat with a terminal run that has a finalized result and stalled log
+   delivery. Verify exact result bytes remain independently collectable.
+   Changing the policy again preserves the recorded expiry. At expiry
+   require `410 run_expired` and reclamation through normal cleanup.
 
 #### AP-01
 

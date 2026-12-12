@@ -60,7 +60,8 @@ one complete `Run` value for that run ID.
 
 Reads, exact replays and writes that leave the public fields identical
 preserve the current revision. Log data advances the log offset. Log
-closure, result finalization and recording the expiry affect the `Run`.
+closure, result finalization and changes to [recovery and expiry](retention.md#automatic-recovery-closure)
+affect the `Run`.
 Worker execution reports continue to use their assignment's revision.
 
 Record lease-induced changes to `unknown` with their revision before
@@ -77,6 +78,6 @@ outside the wire range fails atomically with a service integrity error.
 
 ## Delivery
 
-Execution can finish before logs or the inventory. `logs_closed` refers to both streams. `result: null` means pending. A finalized Result is immutable and may have zero entries. Wait for execution only in watched status and waiting cancellation. Follow logs through closure. Collect once both termination and final inventory exist, independently of log closure.
+Execution can finish before logs or the inventory. `logs_closed` refers to both streams. `result: null` means pending while delivery can still recover. A finalized Result is immutable and may have zero entries. Wait for execution only in watched status and waiting cancellation. Follow logs through closure. Collect once both termination and final inventory exist, independently of log closure. When [recovery closes](retention.md#automatic-recovery-closure), report the last evidenced outcome and allow collecting any retained finalized result. A closed run with no final inventory has no collectable result.
 
 [Completeness rules](../interfaces/inputs-outputs.md#inventory-and-finalization) permit a successful program with missing outputs and a failed run with verified partial files. Collecting all available bytes sets local `collection: "verified"` in both cases. It cannot change the run outcome or the service's `complete` flag.

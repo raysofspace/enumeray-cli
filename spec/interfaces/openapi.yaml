@@ -465,7 +465,7 @@ paths:
         - {User: []}
       responses:
         '200':
-          description: Current state for the submitter. A null result is still pending.
+          description: Current state for the submitter. A null result is unavailable after recovery closes and pending otherwise.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Run'}
@@ -1221,12 +1221,25 @@ components:
       properties:
         complete: {type: boolean}
         entries: {$ref: '#/components/schemas/Entries'}
+    RunRecovery:
+      type: object
+      additionalProperties: false
+      required: [deadline, closed_at]
+      properties:
+        deadline:
+          description: Recorded UTC deadline for the recovery window.
+          $ref: '#/components/schemas/Timestamp'
+        closed_at:
+          description: UTC service commit time of automatic recovery closure. Null while recovery is open.
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
     Run:
       description: A service-issued snapshot of execution, cancellation, delivery and retention.
       type: object
       additionalProperties: false
       required: [run_id, share, version_id, observation_revision, state, cancellation, accepted_at, started_at,
-        finished_at, logs_closed, result, expires_at]
+        finished_at, logs_closed, result, recovery, expires_at]
       properties:
         run_id: {$ref: '#/components/schemas/Id'}
         share: {$ref: '#/components/schemas/ShareRef'}
@@ -1248,9 +1261,13 @@ components:
             - {$ref: '#/components/schemas/Timestamp'}
             - {type: 'null'}
         logs_closed: {type: boolean}
+        recovery:
+          description: The run's open or closed recovery window. Null outside recovery.
+          oneOf:
+            - {$ref: '#/components/schemas/RunRecovery'}
+            - {type: 'null'}
         expires_at:
-          description: Recorded UTC deadline for retained run data. Null until terminal confirmation, result
-            finalization and log closure have all committed.
+          description: Recorded UTC deadline for retained run data. Null until normal delivery settles or recovery closes.
           oneOf:
             - {$ref: '#/components/schemas/Timestamp'}
             - {type: 'null'}
@@ -1269,6 +1286,7 @@ components:
           started_at: '2026-12-11T09:00:07Z'
           finished_at: '2026-12-11T09:00:08Z'
           logs_closed: true
+          recovery: null
           expires_at: '2027-01-10T09:00:10Z'
           result:
             complete: true
@@ -1282,7 +1300,7 @@ components:
       description: The authenticated submitter's retained run metadata at list snapshot time.
       type: object
       additionalProperties: false
-      required: [run_id, share, share_name, version_id, accepted_at, state, result_ready, expires_at]
+      required: [run_id, share, share_name, version_id, accepted_at, state, result_ready, recovery, expires_at]
       properties:
         run_id: {$ref: '#/components/schemas/Id'}
         share: {$ref: '#/components/schemas/ShareRef'}
@@ -1295,6 +1313,10 @@ components:
         result_ready:
           type: boolean
           description: A finalized result exists, including an incomplete or empty one.
+        recovery:
+          oneOf:
+            - {$ref: '#/components/schemas/RunRecovery'}
+            - {type: 'null'}
         expires_at:
           oneOf:
             - {$ref: '#/components/schemas/Timestamp'}
@@ -1318,6 +1340,7 @@ components:
               accepted_at: '2026-12-11T09:00:05Z'
               state: succeeded
               result_ready: true
+              recovery: null
               expires_at: '2027-01-10T09:00:10Z'
           next_cursor: null
     Assignment:
@@ -1393,7 +1416,7 @@ components:
         truncated_at: {type: [integer, 'null'], minimum: 0, maximum: 9007199254740991}
     LogPage:
       description: The cursor always points beyond scanned records. Closed means no matching records remain and
-        both streams are sealed.
+        either both streams are sealed or recovery is closed.
       type: object
       additionalProperties: false
       required: [items, next_cursor, snapshot_end, closed, truncated_at]
@@ -1488,6 +1511,7 @@ components:
         - revision_conflict
         - log_conflict
         - result_final
+        - recovery_closed
         - part_conflict
         - parts_missing
         - blob_conflict

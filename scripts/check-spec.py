@@ -210,6 +210,15 @@ def check_meter(validators, components):
     initial = dict(observation, observation_revision=0, state="queued", started_at=None,
                    finished_at=None, logs_closed=False, expires_at=None, result=None)
     schema.validate(dict(record, observation=initial, collection="absent"))
+    recovery = {"deadline": "2027-01-10T09:00:07Z", "closed_at": None}
+    stalled = dict(initial, state="unknown", observation_revision=2, recovery=recovery)
+    schema.validate(dict(record, observation=stalled, collection="absent"))
+    closed = dict(stalled, observation_revision=3, expires_at="2027-02-09T09:00:07Z",
+                  recovery=dict(recovery, closed_at=recovery["deadline"]))
+    schema.validate(dict(record, observation=closed, collection="absent"))
+    malformed_recovery = dict(stalled, recovery={"deadline": recovery["deadline"]})
+    require(not schema.is_valid(dict(record, observation=malformed_recovery, collection="absent")),
+            "Run schema accepted a recovery window without closure state")
     missing_revision = dict(observation)
     del missing_revision["observation_revision"]
     require(not schema.is_valid(dict(record, observation=missing_revision)),
