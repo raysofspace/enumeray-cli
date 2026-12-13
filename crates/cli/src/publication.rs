@@ -4,6 +4,7 @@ use crate::{Error, Result};
 use rustix::fs::{FileType, Mode, Stat};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "linux")]
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
@@ -547,7 +548,7 @@ fn python_path(name: &str) -> Result<PathBuf> {
         .map_err(|_| Error::invalid("The requested Python interpreter does not exist"))
 }
 
-fn read_python(path: &Path, target: impl Write) -> Result<(File, String)> {
+fn read_python(path: &Path, target: impl Write) -> Result<(u64, String)> {
     use rustix::fs::{FileType, OFlags};
     if !path.is_absolute() || path.canonicalize().ok().as_deref() != Some(path) {
         return Err(Error::local(
@@ -578,14 +579,14 @@ fn read_python(path: &Path, target: impl Write) -> Result<(File, String)> {
     if size != accepted || !same_file(&before, &handle) || !same_file(&before, &current) {
         return Err(runtime_changed());
     }
-    Ok((source, sha256))
+    Ok((size, sha256))
 }
 
 struct PythonImage {
     executable: PathBuf,
     sha256: String,
     #[cfg(target_os = "linux")]
-    _source: File,
+    _sealed: File,
     #[cfg(not(target_os = "linux"))]
     snapshot: Dir,
 }
@@ -593,15 +594,40 @@ struct PythonImage {
 impl PythonImage {
     #[cfg(target_os = "linux")]
     fn open(path: &Path, _private: &Dir) -> Result<Self> {
+        use rustix::fs::{MemfdFlags, SealFlags, fchmod, fcntl_add_seals, memfd_create};
         use std::os::fd::AsRawFd;
-        let (source, sha256) = read_python(path, io::sink())?;
-        // Keep the verified inode open through execve. CLOEXEC closes it in
-        // the program, but the kernel resolves the procfd before closing it.
-        let executable = PathBuf::from(format!("/proc/self/fd/{}", source.as_raw_fd()));
+
+        let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+        let descriptor = match memfd_create("enumeray-python", flags | MemfdFlags::EXEC) {
+            Err(rustix::io::Errno::INVAL) => memfd_create("enumeray-python", flags),
+            result => result,
+        }
+        .map_err(|_| Error::local("Could not allocate a private executable image for Python"))?;
+        let mut image = File::from(descriptor);
+        let fingerprint = read_python(path, &mut image)?;
+        fchmod(&image, Mode::RUSR | Mode::XUSR)
+            .map_err(|_| Error::local("Could not protect the verified Python image"))?;
+        fcntl_add_seals(
+            &image,
+            SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL,
+        )
+        .map_err(|_| Error::local("Could not seal the verified Python image"))?;
+        image.seek(SeekFrom::Start(0))?;
+        let sealed = copy_hashed(
+            (&mut image).take(fingerprint.0.saturating_add(1)),
+            io::sink(),
+        )?;
+        if sealed != fingerprint {
+            return Err(Error::corruption());
+        }
+
+        // Resolve the sealed snapshot through its descriptor before CLOEXEC
+        // closes it in the new process. No mutable host path is reopened.
+        let executable = PathBuf::from(format!("/proc/self/fd/{}", image.as_raw_fd()));
         Ok(Self {
             executable,
-            sha256,
-            _source: source,
+            sha256: fingerprint.1,
+            _sealed: image,
         })
     }
 
@@ -616,13 +642,17 @@ impl PythonImage {
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| Error::invalid("The Python file name is not UTF-8"))?;
             let mut target = snapshot.create_file(name, Mode::RUSR | Mode::XUSR)?;
-            let (_, sha256) = read_python(path, &mut target)?;
+            let fingerprint = read_python(path, &mut target)?;
             target.sync_all()?;
             snapshot.sync()?;
-            if copy_hashed(snapshot.file(name)?, io::sink())?.1 != sha256 {
+            if copy_hashed(
+                snapshot.file(name)?.take(fingerprint.0.saturating_add(1)),
+                io::sink(),
+            )? != fingerprint
+            {
                 return Err(Error::corruption());
             }
-            Ok((snapshot.path.join(name), sha256))
+            Ok((snapshot.path.join(name), fingerprint.1))
         })();
         match result {
             Ok((executable, sha256)) => Ok(Self {
@@ -687,7 +717,9 @@ fn python_version(
         Error::invalid("The requested Python interpreter reported a different or invalid version")
     };
     if !status.success() {
-        return Err(invalid());
+        return Err(Error::invalid(
+            "The verified Python image could not start or load its installed libraries",
+        ));
     }
     capture.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
@@ -799,6 +831,29 @@ mod tests {
 
     #[test]
     fn python_probe_and_launch_stay_bound_after_atomic_replacement() {
+        check_prepared_python_survives(|root, _path| {
+            root.write_new(
+                "replacement",
+                b"#!/bin/sh\nexit 5\n",
+                Mode::RUSR | Mode::XUSR,
+            )
+            .unwrap();
+            root.rename("replacement", root, "python3.12").unwrap();
+        });
+    }
+
+    #[test]
+    fn python_probe_and_launch_stay_bound_after_in_place_rewrite() {
+        check_prepared_python_survives(|_root, path| {
+            let before = path.metadata().unwrap();
+            std::fs::write(path, b"#!/bin/sh\nexit 5\n").unwrap();
+            let after = path.metadata().unwrap();
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            assert_ne!(after.len(), before.len());
+        });
+    }
+
+    fn check_prepared_python_survives(overwrite: impl FnOnce(&Dir, &Path)) {
         let temp = std::env::temp_dir().canonicalize().unwrap();
         let root = Dir::open(&temp, false)
             .unwrap()
@@ -809,7 +864,19 @@ mod tests {
         let path = root.path.join("python3.12");
         assert!(read_python(&path, io::sink()).is_err());
         std::fs::copy(installed, &path).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         let image = PythonImage::open(&path, &root).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                (&image._sealed)
+                    .write_all(b"mutation")
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(rustix::io::Errno::PERM.raw_os_error())
+            );
+        }
         assert!(python_version(&image, &path, "3.11", &root).is_err());
         let version = python_version(&image, &path, "3.12", &root).unwrap();
         let runtime = Runtime::Python {
@@ -827,16 +894,9 @@ mod tests {
         .unwrap();
         let mut launch = runtime.command(&script, &root).unwrap();
 
-        // Both the version probe and the model invocation have selected the
-        // verified image, but have not yet spawned. Atomically replace its path.
+        // Both invocations have prepared launch images but have not yet spawned.
         std::fs::copy(&path, root.path.join("original")).unwrap();
-        root.write_new(
-            "replacement",
-            b"#!/bin/sh\nexit 5\n",
-            Mode::RUSR | Mode::XUSR,
-        )
-        .unwrap();
-        root.rename("replacement", &root, "python3.12").unwrap();
+        overwrite(&root, &path);
         assert!(runtime.command(&script, &root).is_err());
         assert_eq!(
             python_version(&image, &path, "3.12", &root).unwrap(),
