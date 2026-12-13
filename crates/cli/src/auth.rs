@@ -190,6 +190,15 @@ impl Active {
                 "The signed-in account changed. Sign in as the account required by this operation.",
             ));
         }
+        if current.sync_pending {
+            let claims = profiled_claims(&self.deployment, &current.access_token)
+                .map_err(|_| Error::local(SIGN_IN))?;
+            if Some(&claims.sub) != current.subject.as_ref()
+                || Some(claims.exp) != current.expires_at
+            {
+                return Err(Error::local(SIGN_IN));
+            }
+        }
         let mut verified_signature = false;
         if current.expired() || rejected == Some(&current.access_token) {
             let refreshed =
@@ -383,15 +392,29 @@ fn pair(deployment: &Deployment, keys: &JwkSet, reply: &Value) -> Result<TokenPa
     {
         return Err(invalid_token());
     }
+    let signature_verified = verify_signature(deployment, keys, token)?;
+    let claims = profiled_claims(deployment, token)?;
+    if claims.exp <= now() {
+        return Err(invalid_token());
+    }
+    Ok(TokenPair {
+        access_token: token.to_owned(),
+        refresh_token: refresh_token.to_owned(),
+        subject: claims.sub,
+        expires_at: claims.exp,
+        signature_verified,
+    })
+}
+
+fn profiled_claims(deployment: &Deployment, token: &str) -> Result<Claims> {
     if !token
         .rsplit_once('.')
         .is_some_and(|(_, signature)| !signature.is_empty())
     {
         return Err(invalid_token());
     }
-    let signature_verified = verify_signature(deployment, keys, token)?;
-    // The pinned TLS issuer just supplied the pair. Check its profile before saving
-    // it pending when the issuer rolled its signing key during the exchange.
+    // Check profile and identity before saving or resuming a protected pending item.
+    // Signature verification is required separately before sending it to the service.
     let claims = insecure_decode::<Claims>(token)
         .map_err(|_| invalid_token())?
         .claims;
@@ -405,7 +428,7 @@ fn pair(deployment: &Deployment, keys: &JwkSet, reply: &Value) -> Result<TokenPa
         || crate::access::mailbox(&claims.email).is_err()
         || claims.iat > now()
         || claims.nbf.is_some_and(|not_before| not_before > now())
-        || claims.exp <= now()
+        || claims.exp <= claims.iat
         || claims.jti.is_empty()
         || !claims.scope.split_ascii_whitespace().any(|scope| {
             matches!(
@@ -416,13 +439,7 @@ fn pair(deployment: &Deployment, keys: &JwkSet, reply: &Value) -> Result<TokenPa
     {
         return Err(invalid_token());
     }
-    Ok(TokenPair {
-        access_token: token.to_owned(),
-        refresh_token: refresh_token.to_owned(),
-        subject: claims.sub,
-        expires_at: claims.exp,
-        signature_verified,
-    })
+    Ok(claims)
 }
 
 fn verify_signature(deployment: &Deployment, keys: &JwkSet, token: &str) -> Result<bool> {
