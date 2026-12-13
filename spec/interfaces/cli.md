@@ -182,9 +182,21 @@ opened entries. The author program checks the data
 contents when it runs.
 
 Exit 0 when the checks pass. Report the share, checked version and availability
-from that description. Report invalid inputs with exit 2 and identify the
-affected parameter or path when available. Keep the workspace and service
-access read-only. Actual submission validates the version and inputs again.
+from that description, plus every effective parameter and its source. Use
+`set` for the last `--set` that supplies a key, `file` for a value from the
+selected input root's `parameters.json`, and `default` for a value inserted
+from the checked publication. Assign the source according to which step
+supplied the effective value, even when two sources give the same value.
+Omit optional keys for which the effective parameter object has no value.
+
+In human output, show names in ascending ASCII order with their JSON
+scalar values and source labels `--set`, `parameters.json` or
+`published default`. For example, `max_kwh = 100 (parameters.json)`
+indicates a value saved in the selected workspace.
+
+Report invalid inputs with exit 2 and identify the affected parameter or
+path when available. Keep the workspace and service access read-only.
+Actual submission validates the version and inputs again.
 
 #### Limit the wait for collection
 
@@ -352,7 +364,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
 | `submit` in submission or resume mode | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. When a timed wait expires with collection pending, emit one `pending` record with `local_id, path, receipt, observation, collection`. Read `observation` and `collection` from the saved run record. `observation` is null until a `Run` has been saved. |
-| `submit --validate-only` | `result` with `share, version_id, online` from the checked description. The `command` field is `submit`. |
+| `submit --validate-only` | `result` with `share, version_id, online` from the checked description, `parameters` (effective Parameters), and `parameter_sources` with the same keys and values `"set"`, `"file"` or `"default"`. Use empty objects for both parameter fields when there are no effective parameters. The `command` field is `submit`. |
 | `runs` | `runs` array of `RunSummary` values in service order. |
 | `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response. The inventory is in `observation.result` and the nullable deadline is in `observation.expires_at`. |
 | `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |

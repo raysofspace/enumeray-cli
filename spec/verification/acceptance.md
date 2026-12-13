@@ -463,12 +463,30 @@ a pending frozen byte blocks upload.
 
 **[Validate inputs before submitting](../interfaces/cli.md#validate-inputs-before-submitting)**
 
-With an authorized meter description reporting `online: false`, check an
-recipient directory with no saved binding. Run
+With an authorized meter description reporting `online: false`, check a
+recipient directory with no saved binding and `max_kwh` set to `120` in
+its input file. Run
 `enumeray --json submit SHARE --validate-only --set max_kwh=-1 --set max_kwh=120`.
-Require exit 0 and one result with the share, checked version ID and `online: false`.
+Require exit 0 and one result with the share, checked version ID and
+`online: false`. Require `parameters: {"max_kwh":120}` and
+`parameter_sources: {"max_kwh":"set"}`, even though the file contains the
+same value. Check the human report labels that value `--set`.
 Compare the workspace before and after and verify that no run, default
 binding, snapshot, upload reservation or submission is created.
+
+Initialize a meter workspace on a version whose default is `100` and
+fill its required input file. Publish a second version with a default of
+`150` and stop its worker.
+Validate the original workspace on the new version without `--set`.
+Require the new version ID and the effective value `100` with source
+`"file"`. Check that the human report names `parameters.json`. Use a
+separate input root with a valid meter file and an empty parameter object
+via `--inputs`. Require `150` with source `"default"` and the human label
+`published default`. Reopen the share and submit those same inputs with
+`--expect-version` set to the checked version. Compare the saved effective
+parameter object with the preview. Require empty `parameters`
+and `parameter_sources` on a successful check of a program with no
+parameters.
 
 Repeat separately with a missing `readings.csv`, an invalid parameter and a
 link in place of the regular input file. Require exit 2 and the path or parameter.

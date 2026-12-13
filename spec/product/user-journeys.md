@@ -83,9 +83,11 @@ enumeray -C experiment submit --validate-only --set max_kwh=120
 ```
 
 If `inputs/readings.csv` is missing, the CLI identifies it. Once the files
-and parameters pass, the CLI reports the checked version and whether the
-share is accepting runs. Lee can later submit the same inputs and use that
-version ID with `--expect-version`.
+and parameters pass, the CLI reports the checked version, availability
+and `max_kwh = 120 (--set)`. If an earlier `init` saved `100` and the
+publisher's current default is `150`, a check without `--set` still reports
+`max_kwh = 100 (parameters.json)`. Lee can review that value, then submit
+with the intended inputs and the checked version ID via `--expect-version`.
 
 ## Share a solver with one licence
 
