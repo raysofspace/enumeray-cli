@@ -905,12 +905,17 @@ components:
       minimum: 0
       maximum: 1099511627776
       description: Total file bytes allowed in one input or output inventory for a run.
+    ExecutionBudgetSeconds:
+      type: integer
+      minimum: 1
+      maximum: 4294967295
+      description: Running time in seconds before requesting cancellation.
     Description:
       description: Published contract, share owner identity and availability for an authorized principal.
       type: object
       additionalProperties: false
       required: [share, name, version_id, publisher, online, max_input_bytes, max_output_bytes, description, inputs,
-        outputs, can_cancel]
+        outputs, can_cancel, execution_budget_seconds]
       properties:
         share: {$ref: '#/components/schemas/ShareRef'}
         name: {$ref: ./schemas/publication.schema.json#/$defs/label}
@@ -925,6 +930,10 @@ components:
         inputs: {$ref: ./schemas/publication.schema.json#/$defs/inputs}
         outputs: {$ref: ./schemas/publication.schema.json#/$defs/outputs}
         can_cancel: {type: boolean}
+        execution_budget_seconds:
+          oneOf:
+            - {$ref: '#/components/schemas/ExecutionBudgetSeconds'}
+            - {type: 'null'}
       examples:
         - share: sh_0123456789abcdef0123456789abcdef
           name: Hello world
@@ -942,6 +951,7 @@ components:
           outputs:
             hello.txt: {media_type: text/plain, required: true}
           can_cancel: true
+          execution_budget_seconds: null
     ShareSummary:
       description: A published share visible to the caller at page read time.
       type: object
@@ -986,7 +996,7 @@ components:
         fixtures.
       type: object
       additionalProperties: false
-      required: [digest, smoke_test, description, inputs, outputs, can_cancel]
+      required: [digest, smoke_test, description, inputs, outputs, can_cancel, execution_budget_seconds]
       properties:
         digest: {$ref: '#/components/schemas/Digest'}
         smoke_test: {type: boolean}
@@ -994,6 +1004,16 @@ components:
         inputs: {$ref: ./schemas/publication.schema.json#/$defs/inputs}
         outputs: {$ref: ./schemas/publication.schema.json#/$defs/outputs}
         can_cancel: {type: boolean}
+        execution_budget_seconds:
+          oneOf:
+            - {$ref: '#/components/schemas/ExecutionBudgetSeconds'}
+            - {type: 'null'}
+      if:
+        properties:
+          execution_budget_seconds: {type: integer}
+      then:
+        properties:
+          can_cancel: {const: true}
     Version:
       description: The registration reserves a durable trial ID if a trial is required.
       type: object
@@ -1305,12 +1325,28 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/Timestamp'}
             - {type: 'null'}
+    ExecutionBudget:
+      type: object
+      additionalProperties: false
+      required: [seconds, deadline, requested_at]
+      properties:
+        seconds: {$ref: '#/components/schemas/ExecutionBudgetSeconds'}
+        deadline:
+          description: The recorded UTC execution deadline. Null before the first confirmed running observation.
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+        requested_at:
+          description: UTC service time of the first budget expiry request. Null until it commits.
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
     Run:
       description: A service-issued observation of an accepted run, including its recorded publisher.
       type: object
       additionalProperties: false
       required: [run_id, share, version_id, publisher, max_output_bytes, observation_revision, state, cancellation,
-        accepted_at, started_at, finished_at, logs_closed, result, recovery, expires_at]
+        accepted_at, started_at, finished_at, execution_budget, logs_closed, result, recovery, expires_at]
       properties:
         run_id: {$ref: '#/components/schemas/Id'}
         share: {$ref: '#/components/schemas/ShareRef'}
@@ -1336,6 +1372,11 @@ components:
         finished_at:
           oneOf:
             - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+        execution_budget:
+          description: Execution budget of the pinned version. Null when unconfigured.
+          oneOf:
+            - {$ref: '#/components/schemas/ExecutionBudget'}
             - {type: 'null'}
         logs_closed: {type: boolean}
         recovery:
@@ -1366,6 +1407,7 @@ components:
           cancellation: none
           started_at: '2026-12-11T09:00:07Z'
           finished_at: '2026-12-11T09:00:08Z'
+          execution_budget: null
           logs_closed: true
           recovery: null
           expires_at: '2027-01-10T09:00:10Z'
@@ -1464,6 +1506,10 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/Timestamp'}
             - {type: 'null'}
+        budget_expired:
+          type: boolean
+          const: true
+          description: Request ordinary cancellation after the recorded execution budget is due.
     LogRecord:
       description: One to 65,536 bytes encoded as padded RFC 4648 base64. Offset counts records across both streams.
       type: object

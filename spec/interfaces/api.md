@@ -73,7 +73,9 @@ Accepted run details use the [publisher recorded at acceptance](#publisher-on-an
 
 ### Candidate activation
 
-Send only `digest`, `smoke_test` (boolean), public `description`, `inputs`, `outputs` and `can_cancel`. Validate the [publication projection](publication.md), including semantic checks on defaults and slots. A digest already registered in this share must have the same contract or registration fails with `409 digest_conflict`. Reuse its version ID. Replaying a registration key returns the original trial ID. A deliberate new registration after a confirmed trial failure can allocate another trial ID. Only the current registration for that candidate can attest its trial. Never resolve an uncertain trial by allocating another ID.
+Send only `digest`, `smoke_test` (boolean), public `description`, `inputs`,
+`outputs`, `can_cancel` and `execution_budget_seconds`. Use null for an
+unconfigured budget and require cancellation support for a configured one. Validate the [publication projection](publication.md), including semantic checks on defaults and slots. A digest already registered in this share must have the same contract or registration fails with `409 digest_conflict`. Reuse its version ID. Replaying a registration key returns the original trial ID. A deliberate new registration after a confirmed trial failure can allocate another trial ID. Only the current registration for that candidate can attest its trial. Never resolve an uncertain trial by allocating another ID.
 
 The owner compares [the staged smoke trial](publication.md#smoke-trial) locally. Supply `trial: null` when undeclared. Otherwise require `trial_id`, the same `digest` and `outcome: "passed"`. This is a trusted owner's attestation. No program, test data, scheduler command or trial result bytes enter this API.
 
@@ -275,6 +277,33 @@ Claim serializes with pre-assignment cancellation. Select one eligible run in as
 Start the assignment's worker revision at zero. An execution report uses the next consecutive worker revision. Accept an identical repeat as a read of current state. Reject a gap, changed history, conflicting terminal report or backward transition without trusted recovery evidence. State `queued` can also describe an assigned scheduler job awaiting start. `unknown` can resolve to confirmed queued, running or terminal evidence. Leave `started_at` null when a start cannot be established. For state-only external completion, use the first authoritative terminal observation as `finished_at` when no trustworthy end time is available. Service-generated uncertainty after a lease loss does not consume a worker revision. Fresh evidence resolving that uncertainty must advance the revision, even if the state matches the last worker report.
 
 After the program and optional fetch complete, upload eligible outputs for this assignment. The service verifies the terminal observation, paths, ownership, file lengths, checksums and [completeness rules](inputs-outputs.md#inventory-and-finalization) before committing a result. Identical retries return the stored result. A conflicting replacement fails `409 result_final`. Publishing a result and closing logs may finish in either order. The worker can recover delivery until both are committed or recovery closes.
+
+### Record a budget expiry
+
+Return the pinned version's budget duration in `Run.execution_budget`.
+Use null for an unconfigured budget. Compute and persist its UTC deadline
+with the first accepted running report under the [execution budget rules](../behaviour/runs.md#execution-budget).
+The deadline and the budget request time are part of the ordered Run
+observation. Use null for each until it is recorded.
+
+When the budget is due, the worker uses the next ordered
+`ExecutionReport` with `budget_expired: true`, the evidenced execution
+state and its existing start evidence. Check the live lease and apply the
+usual assignment replay and recovery rules. For a fresh report, validate
+the next revision, require nonterminal stored and reported states, and
+compare the recorded deadline to database time under the run and assignment
+locks. An unconfigured, premature or terminal request fails with
+`409 invalid_transition` without consuming a revision. On a premature
+report, reinspect the assignment and check the same deadline again with
+bounded backoff.
+
+On the first valid expiry report, set the ordinary cancellation
+disposition to `requested` and record `execution_budget.requested_at`
+from service time. Coalesce with any pending cancellation and preserve
+the first budget request time on later reports and exact replays. Return
+the committed observation before the worker delivers cancellation to the
+original execution. Normal
+cancellation and terminal evidence rules govern the final disposition.
 
 ## Logs and pagination
 

@@ -154,6 +154,20 @@ def contracts():
             renewal = dict(acquisition, **{field: 52428800}, **incompatible)
             require(not lease_request.is_valid(renewal),
                     f"Lease request schema accepted {field} outside acquisition")
+    candidate_schema = validator(f"{API.as_uri()}#/components/schemas/Candidate")
+    description = components["Description"]["examples"][0]
+    candidate = {field: description[field] for field in ("description", "inputs", "outputs", "can_cancel")}
+    candidate.update(smoke_test=False, digest="0" * 64, execution_budget_seconds=7200)
+    candidate_schema.validate(candidate)
+    require(not candidate_schema.is_valid(dict(candidate, can_cancel=False)),
+            "Candidate schema accepted an execution budget without cancellation support")
+    candidate_schema.validate(dict(candidate, can_cancel=False, execution_budget_seconds=None))
+    report_schema = validator(f"{API.as_uri()}#/components/schemas/ExecutionReport")
+    report = dict(revision=1, state="running", started_at=None, finished_at=None)
+    report_schema.validate(report)
+    report_schema.validate(dict(report, budget_expired=True))
+    require(not report_schema.is_valid(dict(report, budget_expired=False)),
+            "Execution report accepted an explicit false budget expiry")
     print(f"Checked {len(operations)} operations, {len(components)} API schemas and local references")
     return {path.name: validator(path.as_uri()) for path in schemas}, components
 
@@ -205,6 +219,15 @@ def check_meter(validators, components):
         invalid_timeout = dict(publication, smoke_test_timeout_seconds=seconds)
         require(not publication_schema.is_valid(invalid_timeout),
                 f"Publication schema accepted invalid smoke trial timeout {seconds!r}")
+    publication_schema.validate(dict(publication, execution_budget_seconds=7200))
+    for seconds in (None, 0, -1, 0.5, 4294967296):
+        invalid_budget = dict(publication, execution_budget_seconds=seconds)
+        require(not publication_schema.is_valid(invalid_budget),
+                f"Publication schema accepted invalid execution budget {seconds!r}")
+    external = dict(publication, execution_budget_seconds=7200, hooks={"status": "status"})
+    require(not publication_schema.is_valid(external),
+            "Publication schema accepted an execution budget without a cancel hook")
+    publication_schema.validate(dict(external, hooks={"status": "status", "cancel": "cancel"}))
     without_fixture = {key: value for key, value in publication.items() if key != "smoke_test"}
     publication_schema.validate(without_fixture)
     require(not publication_schema.is_valid(dict(without_fixture, smoke_test_timeout_seconds=300)),

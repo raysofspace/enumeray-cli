@@ -167,6 +167,15 @@ the accepted run's local reference. The job continues. The script can later
 run `enumeray collect batch --wait` to collect that run and reuse any verified
 downloads.
 
+## Set a budget for a run
+
+The author of a cancellable workflow puts `"execution_budget_seconds": 7200`
+in `publication.json` before publishing. Recipients can see the two-hour
+budget in `describe`. Once a run starts, `status` shows its deadline when
+recorded. If the run reaches it, the worker requests cancellation.
+`status` reports the request and follows the actual outcome. Any
+available result files follow the ordinary collection rules.
+
 ## Chain two shared programs
 
 Lee has access to a meter check and a file digest tool shared by separate

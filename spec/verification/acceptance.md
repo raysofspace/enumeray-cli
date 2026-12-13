@@ -600,6 +600,16 @@ Recover a live direct process in the [worker-state backup case](#recover-from-a-
 
 Exercise queued, running, malformed status, unknown, then terminal. An ambiguous launcher exit never starts another job. Confirm status and cancel receive exactly one run path. Interrupt fetch, retry it in the same workspace and verify stable output bytes.
 
+Exercise a budgeted external workflow with a cancellable fixture using
+the same hooks. Keep the assigned job queued past the budget duration and
+require a null deadline. In one case return the original `started_at`
+with `running` and verify the deadline uses that start. Repeat with only
+`state` and verify the deadline starts at the first running commit while
+`Run.started_at` stays null. Verify expiry calls the existing cancel hook
+for the verified original execution and waits for terminal evidence.
+Reject an execution budget on an external publication without `hooks.cancel`
+before registration.
+
 Use a controlled external launcher to exercise submission failure. First,
 prove the submission command never started and persist the failure under
 the original intent. Require `failed` from the status hook before and after
@@ -646,6 +656,22 @@ containing a caller-supplied publisher before it creates a run.
 **[Cancel durably](../behaviour/runs.md#cancellation)**
 
 Race claim with cancellation. Pre-claim cancellation returns a closed log and finalized empty incomplete manifest. After claim, disconnect and repeat cancellation. One durable request survives. Unsupported cancellation exits 1. Natural completion remains successful with superseded disposition.
+
+Run a cancellable publication with a five-second execution budget and one
+worker slot under a controlled clock. Verify its deadline uses the proven
+start. Restart before expiry and recover the same deadline under the
+same pinned version. Reject a premature expiry report. At the deadline,
+drop the successful expiry report reply and replay it. Require one
+committed budget request time and ordinary pending cancellation. Once
+delivery is acknowledged, replay the expiry and verify it leaves that
+delivery unchanged. While execution is
+still live, keep the slot occupied. Confirm termination and collect the
+available files with the actual outcome.
+
+Race expiry against natural completion in both orders. When expiry
+wins, report the confirmed terminal outcome and the corresponding
+cancellation disposition. When a terminal report wins, preserve it
+and its finalized result. Reject an expiry report from a stale lease.
 
 #### RN-03
 

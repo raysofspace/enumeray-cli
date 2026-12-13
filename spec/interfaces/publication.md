@@ -33,6 +33,7 @@ Validate with [publication.schema.json](schemas/publication.schema.json) and the
 | `inputs` | Yes | Closed `parameters` declaration and `files` map. See [inputs and outputs](inputs-outputs.md). |
 | `outputs` | Yes | Map of declared output slots. `{}` is valid for a job whose only deliverables are its outcome and logs. |
 | `hooks` | No | A required `status` and optional `cancel` and `fetch` when present. Each is an executable file covered by `source`. Presence selects [external execution](execution.md#external-execution). |
+| `execution_budget_seconds` | No | Elapsed seconds from 1 through 4,294,967,295 after execution starts before requesting cancellation. An external workflow requires `hooks.cancel` to use this setting. See [execution budgets](../behaviour/runs.md#execution-budget). |
 | `smoke_test` | No | A fixture directory containing `inputs/` and `expected/`. Presence makes the trial an activation prerequisite. |
 | `smoke_test_timeout_seconds` | No | Time budget for the declared smoke trial in whole seconds from 1 through 4,294,967,295. Requires `smoke_test`. Default 120. |
 
@@ -68,7 +69,7 @@ Compute `SHA-256`, lower-case hexadecimal, over the UTF-8 bytes of one JSON obje
 
 A directory record has exactly `path` and `kind: "directory"`. A regular file record has `path`, `kind: "file"`, `size` (byte count), `sha256` (64 lower-case hexadecimal characters) and `executable` (boolean, true if any execute bit was set). The root has no record. These release records are local and carry no storage IDs. Arrays preserve order except for the explicitly sorted inventory.
 
-Manifest key order, whitespace, the absolute installation path, `--name` and accountholder changes to access have no effect on the digest. A changed fixture byte, script execute bit, manifest name, declared trial timeout or verified Python binary changes it. Two different shares can have the same digest and always have separate version identities. The digest covers the declared release. Site libraries and mutable external services remain the author's responsibility.
+Manifest key order, whitespace, the absolute installation path, `--name` and accountholder changes to access have no effect on the digest. A changed fixture byte, script execute bit, manifest name, declared trial timeout, execution budget or verified Python binary changes it. Two different shares can have the same digest and always have separate version identities. The digest covers the declared release. Site libraries and mutable external services remain the author's responsibility.
 
 The [executable Hello world example](../examples/hello-world/author/publication.json) supplies a digest test vector. Its LF-terminated [run file](../examples/hello-world/author/run) is 60 bytes, executable and has SHA-256 `ecfad81c9cc2bfd3ac3fb1fe7528bba79753c25a4a78a614b8a6fe2ee8b701a0`. Using the linked manifest exactly, the release digest is `d4e426d2c91f5e01109c01b50bbbd1fdc504e4d1d6328d4a7992409c9ba794ff`.
 

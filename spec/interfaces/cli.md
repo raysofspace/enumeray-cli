@@ -111,7 +111,7 @@ directory. An empty list exits 0.
 
 ### describe
 
-Read the current authorized description including reference, version, name, availability, cancellation capability, parameters, defaults, required slots, declared outputs and the effective input and output byte limits. Show the publisher's verified email and both file byte limits per run in human output. The JSON description includes the publisher's account ID and verified email. Show the version's [recipient guidance](publication.md#recipient-guidance) from `description`. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
+Read the current authorized description including reference, version, name, availability, cancellation capability, parameters, defaults, required slots, declared outputs and the effective input and output byte limits. Show the publisher's verified email, both file byte limits and any configured execution budget in human output. The JSON description includes the publisher's account ID and verified email. Show the version's [recipient guidance](publication.md#recipient-guidance) from `description`. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
 
 ### init
 
@@ -244,7 +244,9 @@ status, cancellation waits and collection decisions, including
 `submit --wait`. A delayed older reply uses the newer saved observation
 for reporting. Apply the usual refresh failure rules when an observation
 cannot be obtained or the service reports an access or expiry error.
-Show the UTC recovery deadline while recovery is open. If recovery is closed,
+For a run with an execution budget, show its deadline when recorded and
+report when the budget requested cancellation. Show the UTC recovery
+deadline while recovery is open. If recovery is closed,
 show that disposition and the recorded download deadline with the execution state.
 
 `--watch` requires one accepted run. Emit its initial merged observation,

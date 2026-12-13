@@ -78,11 +78,15 @@ Run each hook from `work/` with **one** argument, the absolute `TOOL_RUN_DIR`, c
 
 | Hook | Successful return | Failure or uncertainty |
 | --- | --- | --- |
-| `status` | Exit 0 and emit one UTF-8 JSON object with exactly one key, for example `{"state":"running"}`. Accept only the six states below. | Malformed data, extra values, missing backend evidence, timeout or nonzero exit yields `unknown`. Retry observation with bounded backoff. |
+| `status` | Exit 0 and emit one UTF-8 JSON object with only the required `state` and optional `started_at` fields. Use one of the six states below. Include `started_at` as UTC RFC 3339 ending in `Z` when the original execution's actual start is reliably known. `{"state":"running"}` is valid for a state-only hook. | Malformed data, extra values, missing backend evidence, timeout or nonzero exit yields `unknown`. Retry observation with bounded backoff. |
 | `cancel` | After a durable request, target the exact live job. Exit 0 acknowledges delivery. Poll `status` until terminal. | A missing hook disables external cancellation once assigned. A lost reply or nonzero exit requires another observation. Retry delivery only for the same verified live job if still requested. |
 | `fetch` | After confirmed termination, atomically materialize available results into `outputs/` and exit 0. Omission means results are already accessible. | Retry transient failures in the original workspace. Preserve the observed outcome and leave the result pending until reconciliation. For definitive partial availability, install only retained files and return 0 for normal inventory validation. |
 
-`queued` means the backend accepted pending work. `running` means observed live execution. `unknown` means the wrapper cannot prove the current state. `succeeded`, `failed` and `cancelled` are immutable claims based on authoritative terminal evidence. Report only changes. Progression from uncertainty to any evidenced state is possible. The cancellation hook cannot announce a terminal outcome. Configure external programs to append to the two log files, or have the wrapper copy captured output with durable byte offsets. Never forward the status protocol into user logs.
+`queued` means the backend accepted pending work. `running` means observed live execution. `unknown` means the wrapper cannot prove the current state. `succeeded`, `failed` and `cancelled` are immutable claims based on authoritative terminal evidence. Send hook observations to the service on a change or when the assignment needs fresh evidence or a budget expiry report. Progression from uncertainty to any evidenced state is possible. The cancellation hook cannot announce a terminal outcome. Any reported
+`started_at` describes the original program execution. Preserve that time
+on repeat and recovery. The [execution budget](../behaviour/runs.md#execution-budget)
+uses this evidence or the first committed running observation.
+Configure external programs to append to the two log files, or have the wrapper copy captured output with durable byte offsets. Never forward the status protocol into user logs.
 
 ### Slurm correlation
 

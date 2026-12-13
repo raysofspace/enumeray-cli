@@ -53,6 +53,34 @@ Assignment and launch are distinct. A queued external job may already have a sch
 
 Record `accepted_at` on admission, `started_at` when launch time is known, `finished_at` only on confirmed termination. Preserve an unknown start as null, including pre-start cancellation. Keep actual service, supervisor or scheduler times when established. For state-only hooks leave an unproven start null and persist the first authoritative terminal observation time as `finished_at` when the true finish is unavailable. Reuse that timestamp on retry. Clock differences do not authorize a state transition. The service orders worker reports by assignment revision. Replays preserve that revision and confirmed terminal outcomes.
 
+### Execution budget
+
+A published version can declare `execution_budget_seconds` for cancellable
+runs. Use the accepted run's pinned version. The service records one UTC
+deadline when the first confirmed `running` observation commits. Use
+the trusted actual start time plus the configured duration. For state-only
+evidence use the service commit time of that first running observation
+as the basis and leave `started_at` null. Time queued before execution
+does not consume the budget. A run that terminates before any confirmed
+running observation can finish with the deadline unset.
+
+Use the saved deadline on recovery. Time continues to elapse after that
+deadline is set, including during uncertainty or a worker outage. A lease
+change or later start evidence preserves the deadline. The live worker
+checks it while supervising the original assignment, even when execution
+state is unchanged. For an open assignment whose deadline passed during
+an outage, resume supervision under the live lease and report the
+[budget expiry](../interfaces/api.md#record-a-budget-expiry) when due. When the service confirms the resulting durable
+request, the worker delivers it through the ordinary cancellation path.
+Apply the usual checks for a verified live execution, and coalesce an
+already pending recipient request with the budget request.
+
+A cancellation acknowledgement leaves the job slot occupied. Record the
+actual evidenced outcome and release the slot under the normal
+[parallel job rules](workers.md#parallel-job-limit). Confirmed cancellation
+can produce a partial result. Completion that wins the race keeps its
+observed outcome. A smoke trial uses its own recorded deadline.
+
 ## Observation order
 
 The service initializes `observation_revision` to zero when accepting a
