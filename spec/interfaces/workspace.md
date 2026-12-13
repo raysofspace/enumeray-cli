@@ -20,6 +20,13 @@ The author supplies the [manifest](publication.md), program and any declared fix
 
 The private [state base](configuration.md) holds `workers/<worker_id>/` with an exclusive host lock, matching binding, lease and activation journal, `releases/<digest>/`, `trials/<trial_id>/` and `runs/<run_id>/`. Execution roots must be on the filesystem visible to any external job. The site's state base may select such a filesystem. Keep service credentials in the secure store and outside every execution tree. See the [execution layout](execution.md).
 
+Private worker state also records the saved `max_parallel` count for the bound share. Write the count atomically under the worker lock. See [parallel job limit](../behaviour/workers.md#parallel-job-limit) for recovery and defaults.
+
+The service saves the share's waiting-run limit and both file byte limits.
+Persist the exact lease acquisition request in the existing lease journal
+before sending it. Include the lease ID and any supplied limit settings.
+See [lease configuration](api.md#configure-input-and-output-byte-limits).
+
 ## Recipient workspace
 
 ```text
@@ -60,8 +67,87 @@ A user alias matches `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Preserve spelling and co
 
 The snapshot's file inventory excludes `parameters.json`. Its bytes are the canonical effective `parameters` object. Dropping blob IDs from the request entries must reproduce the snapshot inventory exactly. Share, version and parameters must agree throughout. Receipt and observation must agree on run ID and acceptance time. Reject inconsistent state before sending anything. Keep service times in their original RFC 3339 representation.
 
-`collection` progresses from `absent` through `partial` to `verified`. Only mark verified after installing and hashing the entire finalized inventory. An empty inventory can be verified. A verified collection can contain an incomplete result. A later integrity failure marks the collection partial until repaired. Keep the final inventory in `observation.result`. Never infer verified status from a pre-existing directory.
+`collection` progresses from `absent` through `partial` to `verified`. Only mark verified after installing and hashing the entire finalized inventory. An empty inventory can be verified. A verified collection can contain an incomplete result. A later integrity failure marks the collection partial until repaired.
+Keep the final inventory in `observation.result`, the accepted publisher
+identity in `observation.publisher` and the pinned publication text in
+`observation.description`. Never infer verified status from a pre-existing directory.
 
-Write each update to a restricted sibling temporary file, flush and sync it, atomically rename and sync its parent. Protect against concurrent stale observations by merging under the run lock and rejecting regressions. Rebuild the index from visible records. Incomplete staging directories can be quarantined before any network transfer. Missing transfer cache can be reconstructed by inspecting known reservations or rehashing local files. Losing `run.json` after possible acceptance is an identity failure. Report the damaged path, preserve evidence and recover the record from backup before retrying.
+After successful single-file collection, record `partial` unless the bundle
+was already verified and the selected local file still matches. If the
+selected file is missing or has changed in a verified bundle, mark the
+collection partial. A full collection rechecks the entire inventory before
+promoting `collection` to `verified`.
 
-Export the verified tree as `DIR/outputs/` and a point-in-time copy of `DIR/run.json`. Never export credentials, journals or editable inputs. The record includes submitted parameters and file names. Protect the export as user data.
+Write each update to a restricted sibling temporary file, flush and sync it, atomically rename and sync its parent. Rebuild the index from visible records. Incomplete staging directories can be quarantined before any network transfer. Missing transfer cache can be reconstructed by inspecting known reservations or rehashing local files. Losing `run.json` after possible acceptance is an identity failure. Report the damaged path, preserve evidence and recover the record from backup before retrying the submission.
+
+### Exported run records
+
+Export the verified tree as `DIR/outputs/` with a point-in-time copy of the
+canonical record at `DIR/run.json`. The record includes submitted parameters,
+file names, the accepted publisher identity and the pinned publication
+description. Protect it as user data. Keep credentials, journals and
+editable inputs outside the export.
+
+Accept an existing export record only if it passes the normal schema and
+consistency checks with an accepted receipt and verified collection.
+Compare its parsed fields with the canonical record. Require equal
+canonical JSON for all fields other than `observation`, including service,
+account, local identity, receipt and frozen input record. Require the same
+non-null finalized `observation.result`, including completeness and entries.
+
+Compare the observations with the [revision rules](#merge-run-observations)
+as a compatibility check. At equal revisions their canonical JSON must
+match. At different revisions the newer one must preserve the older one's
+fixed facts. A valid snapshot may precede log closure and the recorded
+expiry. Use the existing snapshot for the export after [verifying its
+files](../behaviour/transfers.md#retry-a-workspace-export).
+
+### Merge run observations
+
+Validate the `Run` schema and match its identity to the local receipt
+under the configured service and account. Perform service reads outside
+the run lock. Before applying the observation, lock the run and reread
+its saved record. Compare [service revisions](../behaviour/runs.md#observation-order)
+when the record has a saved observation.
+
+* Use the first valid observation when the record has none.
+* For a lower revision, keep and use the newer saved observation.
+* At the same revision, treat identical canonical JSON as a repeat. Treat
+  differing content as a revision conflict.
+* For a higher revision, store the complete observation. It may skip
+  revisions and can resolve `unknown` to `running` or report an
+  external job as `queued` again. It must preserve fixed identity, the publisher and output limit recorded at acceptance, the
+  pinned description, the configured execution budget and any recorded
+  deadline or budget request time, any confirmed terminal state, known start
+  and finish times, closed logs, a finalized result, closed recovery and a
+  recorded expiry.
+
+On a revision conflict, including an attempt to regress a fixed fact,
+preserve the saved observation and collected files. Report the local error
+`revision_conflict` with exit 1 and `retryable: false`. Update collection
+state only under the normal local verification rules.
+
+## Recovered results
+
+Collection by service run ID installs files under `outputs/` in a results
+directory. Full collection also publishes `result.json`.
+[The result record schema](schemas/recovered-result.schema.json)
+binds the recovered files to the service, signed-in submitter and
+point-in-time terminal observation, including `observation.publisher`
+from acceptance and `observation.description` from the pinned version.
+Store the service's [accepted input metadata](api.md#accepted-input-metadata)
+as `parameters` and `inputs`, using the same shape as the workspace run
+record. These fields contain the effective values and the input directory
+entries and file fingerprints. Use `{}` and `[]` for an empty parameter
+object and input inventory. Protect the record as user data. Publish it
+after verifying every retained output entry. A recovered result is
+independent of the original workspace and its frozen inputs.
+
+Keep the recovery journal under the client's protected
+[local state base](configuration.md), keyed by the normalized absolute
+destination. Serialize writers with the destination lock. Before writing
+outputs, durably bind the journal to the origin, account, run ID, destination
+identity and finalized inventory. Preserve checkpointed ranges and installed
+files across interruption. A selected-file collection can use the same
+journal as a full collection. Keep the binding until a full collection has
+a durable record. The journal stays outside the results directory.

@@ -22,6 +22,25 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Account'}
         default: {$ref: '#/components/responses/Failure'}
+  /shares:
+    get:
+      operationId: listShares
+      summary: List published shares accessible to this account
+      tags: [Sharing]
+      description: Snapshot the caller's owned and currently granted share references. Recheck access on each page.
+      x-user-scopes: ['shares:read']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Cursor'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: A page of authorized share summaries.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SharePage'}
+        default: {$ref: '#/components/responses/Failure'}
   /shares/{share}:
     parameters:
       - {$ref: '#/components/parameters/Share'}
@@ -36,7 +55,7 @@ paths:
         - {User: []}
       responses:
         '200':
-          description: Reservation for this owner. An existing share is unchanged.
+          description: Reservation for this owner and a snapshot of its current publication state.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ReservedShare'}
@@ -45,7 +64,7 @@ paths:
       operationId: describeShare
       summary: Read a published contract
       tags: [Sharing]
-      description: Owner or current grantee only. An inactive revision always reports online false.
+      description: Owner or current grantee only. Inactive versions and shares with draining leases report online false.
       x-user-scopes: ['shares:read']
       security:
         - {User: []}
@@ -53,7 +72,7 @@ paths:
         - {$ref: '#/components/parameters/SelectedVersion'}
       responses:
         '200':
-          description: Authorized version and current availability.
+          description: Authorized version, publisher identity and current availability.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Description'}
@@ -92,8 +111,9 @@ paths:
       operationId: activateVersion
       summary: Atomically activate the candidate and name
       tags: [Sharing]
-      description: Require the matching ready lease, expected active version and, when declared, a passing trial.
-        A stale precondition returns 409.
+      description: Check the live lease with draining false, the expected publication and any declared trial.
+        A verified replacement may open an unready lease with open_admission. Commit the selected version's
+        claim eligibility with activation. A stale expectation returns 409 version_changed.
       x-user-scopes: ['shares:manage']
       security:
         - {User: []}
@@ -232,9 +252,11 @@ paths:
   /worker/lease:
     put:
       operationId: renewLease
-      summary: Acquire, renew or change readiness
+      summary: Acquire, renew, change readiness or close admission for a drain
       tags: [Workers]
-      description: Renew every 20 seconds. An expired or released lease ID cannot be revived.
+      description: Renew every 20 seconds. Set share limits on acquisition. Renewals omitting readiness preserve
+        the claimable versions. Setting draining true closes admission for the remainder of the live generation.
+        An expired or released lease ID cannot be revived.
       security:
         - {Worker: []}
       requestBody:
@@ -251,7 +273,7 @@ paths:
         default: {$ref: '#/components/responses/Failure'}
     delete:
       operationId: releaseLease
-      summary: Close admission for this generation
+      summary: Release the lease and fence this generation
       tags: [Workers]
       security:
         - {Worker: []}
@@ -260,6 +282,25 @@ paths:
       responses:
         '204':
           description: Released or already closed. Accepted runs remain pinned.
+        default: {$ref: '#/components/responses/Failure'}
+  /worker/versions/{version_id}/reclamation:
+    get:
+      operationId: inspectReleaseReclamation
+      summary: Check service use of a staged release
+      description: Requires the bound worker's live lease and a previously published version of its share.
+        The host must also verify local release use before reclamation.
+      tags: [Workers]
+      security:
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/Lease'}
+        - {$ref: '#/components/parameters/Version'}
+      responses:
+        '200':
+          description: The service's decision for this version and worker lease.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReleaseReclamation'}
         default: {$ref: '#/components/responses/Failure'}
   /worker/assignments:
     get:
@@ -284,7 +325,8 @@ paths:
       operationId: claimAssignment
       summary: Claim one pinned queued run
       tags: [Workers]
-      description: Requires a ready lease. A keyed retry never claims another run.
+      description: Select the oldest queued run whose pinned version is claimable on the live ready lease.
+        Retry with the original lease and key. Check fencing before replay or claim.
       security:
         - {Worker: []}
       parameters:
@@ -298,7 +340,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Assignment'}
         '204':
-          description: Nothing available by the deadline. Generate a fresh key for the next poll.
+          description: No eligible work when this poll settled. A draining lease requires an empty waiting queue.
+            A drain waiting for unavailable versions returns 409 share_offline.
+            An exact retry on the original authorized lease can return the recorded 204.
         default: {$ref: '#/components/responses/Failure'}
   /worker/assignments/{run_id}:
     parameters:
@@ -388,12 +432,30 @@ paths:
               schema: {$ref: '#/components/schemas/Result'}
         default: {$ref: '#/components/responses/Failure'}
   /runs:
+    get:
+      operationId: listRuns
+      summary: List the submitter's retained runs
+      tags: [Runs]
+      description: Return a snapshot of the caller's own accepted runs, newest first. Omit expired runs on every page.
+      x-user-scopes: ['runs:read']
+      security:
+        - {User: []}
+      parameters:
+        - {$ref: '#/components/parameters/Cursor'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        '200':
+          description: A page of run summaries.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RunPage'}
+        default: {$ref: '#/components/responses/Failure'}
     post:
       operationId: submitRun
       summary: Accept or replay a version-pinned invocation
       tags: [Runs]
-      description: Under one transaction recheck the grant, active version, ready worker lease, effective values
-        and immutable file links. Consult accepted keys before fresh admission.
+      description: Under one transaction recheck the grant, active version, its eligibility on the ready lease with
+        draining false, effective values, immutable file links and waiting capacity. Consult accepted keys first.
       x-user-scopes: ['runs:write']
       security:
         - {User: []}
@@ -410,6 +472,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Receipt'}
+        '409': {$ref: '#/components/responses/Failure'}
         default: {$ref: '#/components/responses/Failure'}
   /runs/{run_id}:
     parameters:
@@ -423,10 +486,28 @@ paths:
         - {User: []}
       responses:
         '200':
-          description: Current state for the submitter. A null result is still pending.
+          description: Current state for the submitter. A null result is unavailable after recovery closes and pending otherwise.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Run'}
+        default: {$ref: '#/components/responses/Failure'}
+  /runs/{run_id}/inputs:
+    parameters:
+      - {$ref: '#/components/parameters/Run'}
+    get:
+      operationId: getAcceptedInputs
+      summary: Read the accepted input metadata for one run
+      tags: [Runs]
+      description: Original submitter only. Available while the run is retained.
+      x-user-scopes: ['runs:read']
+      security:
+        - {User: []}
+      responses:
+        '200':
+          description: Effective parameters and input inventory recorded at acceptance.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AcceptedInputs'}
         default: {$ref: '#/components/responses/Failure'}
   /runs/{run_id}/cancel:
     parameters:
@@ -782,6 +863,11 @@ components:
             message: The worker lease expired.
             retryable: true
             request_id: 550e8400-e29b-41d4-a716-446655440030
+        - error:
+            code: queue_full
+            message: The share's waiting queue is full.
+            retryable: true
+            request_id: 550e8400-e29b-41d4-a716-446655440031
     Account:
       type: object
       additionalProperties: false
@@ -796,40 +882,139 @@ components:
           items: {type: string, enum: ['shares:manage', 'shares:read', 'runs:write', 'runs:read']}
           uniqueItems: true
     ReservedShare:
-      description: Owner state. Both IDs are null on a new reservation.
+      description: Owner publication state. A new reservation has null active_version_id and worker_id, and activation_seq zero.
       type: object
       additionalProperties: false
-      required: [share, active_version_id, worker_id]
+      required: [share, active_version_id, activation_seq, worker_id]
       properties:
         share: {$ref: '#/components/schemas/ShareRef'}
         active_version_id:
           oneOf:
             - {$ref: '#/components/schemas/Id'}
             - {type: 'null'}
+        activation_seq:
+          description: The publication counter read with the active version in the same observation.
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
         worker_id:
           oneOf:
             - {$ref: '#/components/schemas/Id'}
             - {type: 'null'}
-    Description:
-      description: Read-only public projection for an authorized principal. Description defaults to an empty string.
+      examples:
+        - share: sh_0123456789abcdef0123456789abcdef
+          active_version_id: null
+          activation_seq: 0
+          worker_id: null
+        - share: sh_0123456789abcdef0123456789abcdef
+          active_version_id: 550e8400-e29b-41d4-a716-446655440001
+          activation_seq: 3
+          worker_id: 550e8400-e29b-41d4-a716-446655440020
+    Publisher:
+      description: The share owner's stable account ID and verified email from the service account record.
       type: object
       additionalProperties: false
-      required: [share, name, version_id, online, description, inputs, outputs, can_cancel]
+      required: [user_id, email]
+      properties:
+        user_id: {$ref: '#/components/schemas/Id'}
+        email: {$ref: '#/components/schemas/Email'}
+    RunByteLimit:
+      type: integer
+      minimum: 0
+      maximum: 1099511627776
+      description: Total file bytes allowed in one input or output inventory for a run.
+    ExecutionBudgetSeconds:
+      type: integer
+      minimum: 1
+      maximum: 4294967295
+      description: Running time in seconds before requesting cancellation.
+    Description:
+      description: Published contract, share owner identity and availability for an authorized principal.
+      type: object
+      additionalProperties: false
+      required: [share, name, version_id, publisher, online, max_input_bytes, max_output_bytes, description, inputs,
+        outputs, can_cancel, execution_budget_seconds]
       properties:
         share: {$ref: '#/components/schemas/ShareRef'}
         name: {$ref: ./schemas/publication.schema.json#/$defs/label}
         version_id: {$ref: '#/components/schemas/Id'}
-        online: {type: boolean}
-        description: {type: string, maxLength: 4096}
+        publisher: {$ref: '#/components/schemas/Publisher'}
+        online:
+          type: boolean
+          description: The active version is claimable on the live ready lease and draining is false.
+        max_input_bytes: {$ref: '#/components/schemas/RunByteLimit'}
+        max_output_bytes: {$ref: '#/components/schemas/RunByteLimit'}
+        description: {type: string, maxLength: 4096, default: ''}
         inputs: {$ref: ./schemas/publication.schema.json#/$defs/inputs}
         outputs: {$ref: ./schemas/publication.schema.json#/$defs/outputs}
         can_cancel: {type: boolean}
+        execution_budget_seconds:
+          oneOf:
+            - {$ref: '#/components/schemas/ExecutionBudgetSeconds'}
+            - {type: 'null'}
+      examples:
+        - share: sh_0123456789abcdef0123456789abcdef
+          name: Hello world
+          version_id: 550e8400-e29b-41d4-a716-446655440001
+          publisher:
+            user_id: 550e8400-e29b-41d4-a716-446655440010
+            email: owner@example.org
+          online: true
+          max_input_bytes: 1099511627776
+          max_output_bytes: 1099511627776
+          description: ''
+          inputs:
+            parameters: {type: object, properties: {}, additionalProperties: false}
+            files: {}
+          outputs:
+            hello.txt: {media_type: text/plain, required: true}
+          can_cancel: true
+          execution_budget_seconds: null
+    ShareSummary:
+      description: A published share visible to the caller at page read time.
+      type: object
+      additionalProperties: false
+      required: [share, name, publisher, online]
+      properties:
+        share: {$ref: '#/components/schemas/ShareRef'}
+        name: {$ref: ./schemas/publication.schema.json#/$defs/label}
+        publisher: {$ref: '#/components/schemas/Publisher'}
+        online:
+          type: boolean
+          description: Availability of the active version under the same rule as Description.online.
+    SharePage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/ShareSummary'}
+        next_cursor: {type: [string, 'null'], minLength: 1, maxLength: 2048}
+      examples:
+        - items:
+            - share: sh_0123456789abcdef0123456789abcdef
+              name: Hello world
+              publisher:
+                user_id: 550e8400-e29b-41d4-a716-446655440010
+                email: owner@example.org
+              online: true
+            - share: sh_92d03b4f20fc4b2396c3b319d255f1b3
+              name: Meter readings
+              publisher:
+                user_id: 550e8400-e29b-41d4-a716-446655440011
+                email: lee@example.org
+              online: false
+          next_cursor: null
+        - items: []
+          next_cursor: inert-shares-cursor
     Candidate:
       description: Only the contract and the release fingerprint cross the wire. The owner retains source and smoke
         fixtures.
       type: object
       additionalProperties: false
-      required: [digest, smoke_test, description, inputs, outputs, can_cancel]
+      required: [digest, smoke_test, description, inputs, outputs, can_cancel, execution_budget_seconds]
       properties:
         digest: {$ref: '#/components/schemas/Digest'}
         smoke_test: {type: boolean}
@@ -837,6 +1022,16 @@ components:
         inputs: {$ref: ./schemas/publication.schema.json#/$defs/inputs}
         outputs: {$ref: ./schemas/publication.schema.json#/$defs/outputs}
         can_cancel: {type: boolean}
+        execution_budget_seconds:
+          oneOf:
+            - {$ref: '#/components/schemas/ExecutionBudgetSeconds'}
+            - {type: 'null'}
+      if:
+        properties:
+          execution_budget_seconds: {type: integer}
+      then:
+        properties:
+          can_cancel: {const: true}
     Version:
       description: The registration reserves a durable trial ID if a trial is required.
       type: object
@@ -850,17 +1045,39 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/Id'}
             - {type: 'null'}
-    Activation:
-      description: Compare expected_version_id with the active version. Use null for first activation. Trial is
-        null exactly when the candidate omits smoke_test.
+    ReleaseReclamation:
+      description: A fresh service assessment for a published version under one live lease.
       type: object
       additionalProperties: false
-      required: [expected_version_id, worker_id, lease_id, name, trial]
+      required: [version_id, digest, lease_id, reclaimable]
+      properties:
+        version_id: {$ref: '#/components/schemas/Id'}
+        digest: {$ref: '#/components/schemas/Digest'}
+        lease_id: {$ref: '#/components/schemas/Id'}
+        reclaimable:
+          type: boolean
+          description: The version is inactive and no accepted run still requires service execution or delivery.
+      examples:
+        - version_id: 550e8400-e29b-41d4-a716-446655440001
+          digest: 'f1291650ce4ecd7b36dea4b249c9c8338b2141a2dcb273a14ff8efe8e2eef89a'
+          lease_id: 550e8400-e29b-41d4-a716-446655440040
+          reclaimable: false
+        - version_id: 550e8400-e29b-41d4-a716-446655440001
+          digest: 'f1291650ce4ecd7b36dea4b249c9c8338b2141a2dcb273a14ff8efe8e2eef89a'
+          lease_id: 550e8400-e29b-41d4-a716-446655440040
+          reclaimable: true
+    Activation:
+      description: Compare both expected values with the current publication. For first activation use a null
+        expected_version_id and expected_activation_seq zero. Trial is null exactly when the candidate omits smoke_test.
+      type: object
+      additionalProperties: false
+      required: [expected_version_id, expected_activation_seq, worker_id, lease_id, name, trial]
       properties:
         expected_version_id:
           oneOf:
             - {$ref: '#/components/schemas/Id'}
             - {type: 'null'}
+        expected_activation_seq: {type: integer, minimum: 0, maximum: 9007199254740991}
         worker_id: {$ref: '#/components/schemas/Id'}
         lease_id: {$ref: '#/components/schemas/Id'}
         name: {$ref: ./schemas/publication.schema.json#/$defs/label}
@@ -868,6 +1085,27 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/TrialPass'}
             - {type: 'null'}
+        open_admission:
+          type: boolean
+          const: true
+          description: Set the live unready lease ready and make the replacement claimable as part of activation.
+      if: {required: [open_admission]}
+      then:
+        properties:
+          expected_version_id: {$ref: '#/components/schemas/Id'}
+      examples:
+        - expected_version_id: null
+          expected_activation_seq: 0
+          worker_id: 550e8400-e29b-41d4-a716-446655440020
+          lease_id: 550e8400-e29b-41d4-a716-446655440040
+          name: Hello world
+          trial: null
+        - expected_version_id: 550e8400-e29b-41d4-a716-446655440001
+          expected_activation_seq: 3
+          worker_id: 550e8400-e29b-41d4-a716-446655440020
+          lease_id: 550e8400-e29b-41d4-a716-446655440040
+          name: Hello world
+          trial: null
     TrialPass:
       description: The owner attests that the exact staged candidate passed the byte comparison.
       type: object
@@ -942,21 +1180,119 @@ components:
         access_token: {type: string, minLength: 32, maxLength: 8192}
         expires_at: {$ref: '#/components/schemas/Timestamp'}
     LeaseRequest:
-      description: Persist a fresh UUID before acquiring. Repeat the same ID to renew. Begin with ready false.
+      description: Acquire with ready false and no ready_versions. Renew the live generation by lease ID.
       type: object
       additionalProperties: false
-      required: [lease_id, ready]
+      required: [lease_id]
       properties:
         lease_id: {$ref: '#/components/schemas/Id'}
         ready: {type: boolean}
+        ready_versions:
+          description: Replace the claimable set of the live lease.
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/Id'}
+        draining:
+          type: boolean
+          const: true
+          description: Close admission on the current live lease. Omission preserves its drain flag.
+        max_queued:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 4294967295
+          description: Set the share's waiting-run limit on acquisition. Null clears it. Omission keeps the saved value.
+        max_input_bytes:
+          description: Set the share's input byte limit on acquisition. Null restores the default. Omission keeps the saved value.
+          oneOf:
+            - {$ref: '#/components/schemas/RunByteLimit'}
+            - {type: 'null'}
+        max_output_bytes:
+          description: Set the share's output byte limit on acquisition. Null restores the default. Omission keeps the saved value.
+          oneOf:
+            - {$ref: '#/components/schemas/RunByteLimit'}
+            - {type: 'null'}
+      dependentSchemas:
+        ready_versions: {required: [ready]}
+        draining:
+          not: {required: [ready]}
+      allOf:
+        - if:
+            anyOf:
+              - required: [max_queued]
+              - required: [max_input_bytes]
+              - required: [max_output_bytes]
+          then:
+            required: [ready]
+            properties:
+              ready: {const: false}
+            not:
+              anyOf:
+                - required: [draining]
+                - required: [ready_versions]
+        - if:
+            required: [ready]
+            properties:
+              ready: {const: true}
+          then:
+            required: [ready_versions]
+          else:
+            properties:
+              ready_versions: {maxItems: 0}
+      examples:
+        - lease_id: 550e8400-e29b-41d4-a716-446655440040
+          ready: false
+        - lease_id: 550e8400-e29b-41d4-a716-446655440040
+        - lease_id: 550e8400-e29b-41d4-a716-446655440040
+          ready: true
+          ready_versions: [550e8400-e29b-41d4-a716-446655440001]
+        - lease_id: 550e8400-e29b-41d4-a716-446655440040
+          draining: true
+        - lease_id: 550e8400-e29b-41d4-a716-446655440041
+          ready: false
+          max_queued: 10
+          max_input_bytes: 52428800
+          max_output_bytes: 104857600
+        - lease_id: 550e8400-e29b-41d4-a716-446655440042
+          ready: false
+          max_queued: null
     Lease:
       type: object
       additionalProperties: false
-      required: [lease_id, ready, expires_at]
+      required: [lease_id, ready, ready_versions, draining, max_queued, max_input_bytes, max_output_bytes, expires_at]
       properties:
         lease_id: {$ref: '#/components/schemas/Id'}
         ready: {type: boolean}
+        ready_versions:
+          description: Versions eligible for claims under this lease, sorted by version UUID.
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/Id'}
+        draining:
+          type: boolean
+          description: Admission is closed for the rest of this lease generation when true.
+        max_queued:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 4294967295
+          description: Effective waiting-run limit for the bound share. Null means unlimited.
+        max_input_bytes: {$ref: '#/components/schemas/RunByteLimit'}
+        max_output_bytes: {$ref: '#/components/schemas/RunByteLimit'}
         expires_at: {$ref: '#/components/schemas/Timestamp'}
+      if:
+        properties:
+          ready: {const: false}
+      then:
+        properties:
+          ready_versions: {maxItems: 0}
+      examples:
+        - lease_id: 550e8400-e29b-41d4-a716-446655440040
+          ready: true
+          ready_versions: [550e8400-e29b-41d4-a716-446655440001]
+          draining: true
+          max_queued: 10
+          max_input_bytes: 52428800
+          max_output_bytes: 104857600
+          expires_at: '2026-07-26T14:01:00Z'
     File:
       type: object
       additionalProperties: false
@@ -986,6 +1322,21 @@ components:
       minItems: 0
       maxItems: 10000
       items: {$ref: '#/components/schemas/Entry'}
+    InputInventory:
+      description: Accepted or frozen input entries in Entries order, with only the metadata needed to identify each file.
+      type: array
+      maxItems: 10000
+      items:
+        oneOf:
+          - {$ref: '#/components/schemas/Directory'}
+          - type: object
+            additionalProperties: false
+            required: [kind, path, size, sha256]
+            properties:
+              kind: {const: file}
+              path: {$ref: '#/components/schemas/Path'}
+              size: {type: integer, minimum: 0, maximum: 167772160000}
+              sha256: {$ref: '#/components/schemas/Digest'}
     Parameters:
       description: The selected version further closes the set of keys and constrains each value.
       type: object
@@ -1014,6 +1365,26 @@ components:
               size: 39
               sha256: 21d8c2440182161b8094b3584ce7e49ce486858d84d38f088f246bf168e8137e
               blob_id: 550e8400-e29b-41d4-a716-446655440002
+    AcceptedInputs:
+      description: Immutable input metadata for the run and its pinned version.
+      type: object
+      additionalProperties: false
+      required: [run_id, version_id, parameters, inputs]
+      properties:
+        run_id: {$ref: '#/components/schemas/Id'}
+        version_id: {$ref: '#/components/schemas/Id'}
+        parameters: {$ref: '#/components/schemas/Parameters'}
+        inputs: {$ref: '#/components/schemas/InputInventory'}
+      examples:
+        - run_id: 550e8400-e29b-41d4-a716-446655440003
+          version_id: 550e8400-e29b-41d4-a716-446655440001
+          parameters:
+            max_kwh: 120
+          inputs:
+            - kind: file
+              path: readings.csv
+              size: 39
+              sha256: 21d8c2440182161b8094b3584ce7e49ce486858d84d38f088f246bf168e8137e
     Receipt:
       description: Immutable acceptance response. Replay always returns this initial representation.
       type: object
@@ -1040,16 +1411,63 @@ components:
       properties:
         complete: {type: boolean}
         entries: {$ref: '#/components/schemas/Entries'}
-    Run:
-      description: Execution state, cancellation, log closure and finalization are independent observations.
+    RunRecovery:
       type: object
       additionalProperties: false
-      required: [run_id, share, version_id, state, cancellation, accepted_at, started_at, finished_at, logs_closed,
-        result]
+      required: [reason, deadline, closed_at]
+      properties:
+        reason:
+          type: string
+          enum: [worker_unavailable, execution_or_delivery]
+          description: An unavailable pinned version before claim, or unresolved execution or delivery on an assignment.
+        deadline:
+          description: Recorded UTC deadline for the recovery window.
+          $ref: '#/components/schemas/Timestamp'
+        closed_at:
+          description: UTC service commit time of automatic recovery closure. Null while recovery is open.
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+    ExecutionBudget:
+      type: object
+      additionalProperties: false
+      required: [seconds, deadline, requested_at]
+      properties:
+        seconds: {$ref: '#/components/schemas/ExecutionBudgetSeconds'}
+        deadline:
+          description: The recorded UTC execution deadline. Null before the first confirmed running observation.
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+        requested_at:
+          description: UTC service time of the first budget expiry request. Null until it commits.
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+    Run:
+      description: A service-issued observation with the recorded publisher and pinned publication description.
+      type: object
+      additionalProperties: false
+      required: [run_id, share, version_id, publisher, description, max_output_bytes, observation_revision, state,
+        cancellation, accepted_at, started_at, finished_at, execution_budget, logs_closed, result, recovery, expires_at]
       properties:
         run_id: {$ref: '#/components/schemas/Id'}
         share: {$ref: '#/components/schemas/ShareRef'}
         version_id: {$ref: '#/components/schemas/Id'}
+        publisher:
+          description: The publisher identity recorded at acceptance.
+          $ref: '#/components/schemas/Publisher'
+        description:
+          description: Plain text from the run's pinned publication. An omitted publication description is empty.
+          $ref: './schemas/publication.schema.json#/properties/description'
+        max_output_bytes:
+          description: The output byte limit recorded at acceptance.
+          $ref: '#/components/schemas/RunByteLimit'
+        observation_revision:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: Per-run service revision. Start at zero and advance once per commit that changes this observation.
         state: {type: string, enum: [queued, running, unknown, succeeded, failed, cancelled]}
         cancellation: {type: string, enum: [none, requested, unsupported, confirmed, superseded]}
         accepted_at: {$ref: '#/components/schemas/Timestamp'}
@@ -1061,7 +1479,22 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/Timestamp'}
             - {type: 'null'}
+        execution_budget:
+          description: Execution budget of the pinned version. Null when unconfigured.
+          oneOf:
+            - {$ref: '#/components/schemas/ExecutionBudget'}
+            - {type: 'null'}
         logs_closed: {type: boolean}
+        recovery:
+          description: The run's open or closed recovery window. Null outside recovery.
+          oneOf:
+            - {$ref: '#/components/schemas/RunRecovery'}
+            - {type: 'null'}
+        expires_at:
+          description: Recorded UTC deadline for retained run data. Null until normal delivery settles or recovery closes.
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
         result:
           oneOf:
             - {$ref: '#/components/schemas/Result'}
@@ -1070,12 +1503,34 @@ components:
         - run_id: 550e8400-e29b-41d4-a716-446655440003
           share: sh_92d03b4f20fc4b2396c3b319d255f1b3
           version_id: 550e8400-e29b-41d4-a716-446655440001
+          publisher:
+            user_id: 550e8400-e29b-41d4-a716-446655440010
+            email: owner@example.org
+          description: |-
+            Save a UTF-8 CSV named readings.csv with the header meter_id,kwh. Each row after the header contains a meter ID and its consumption in kWh. On success, exceptions.csv uses the same header and lists readings strictly above max_kwh, which defaults to 100.
+
+            Example inputs/readings.csv
+            meter_id,kwh
+            M-01,82
+            M-02,143
+
+            Run this command from the initialized workspace
+            enumeray submit --set max_kwh=120 --wait
+
+            Expected exceptions.csv
+            meter_id,kwh
+            M-02,143
+          max_output_bytes: 1099511627776
+          observation_revision: 4
           state: succeeded
           accepted_at: '2026-12-11T09:00:05Z'
           cancellation: none
           started_at: '2026-12-11T09:00:07Z'
           finished_at: '2026-12-11T09:00:08Z'
+          execution_budget: null
           logs_closed: true
+          recovery: null
+          expires_at: '2027-01-10T09:00:10Z'
           result:
             complete: true
             entries:
@@ -1084,6 +1539,53 @@ components:
                 size: 22
                 sha256: 58ec5d3472615203c5b7a685782b1471d642bc8001223a61bd4526e5cf8a111f
                 blob_id: 550e8400-e29b-41d4-a716-446655440004
+    RunSummary:
+      description: The authenticated submitter's retained run metadata at list snapshot time.
+      type: object
+      additionalProperties: false
+      required: [run_id, share, share_name, version_id, accepted_at, state, result_ready, recovery, expires_at]
+      properties:
+        run_id: {$ref: '#/components/schemas/Id'}
+        share: {$ref: '#/components/schemas/ShareRef'}
+        share_name:
+          description: Display name recorded at acceptance.
+          $ref: ./schemas/publication.schema.json#/$defs/label
+        version_id: {$ref: '#/components/schemas/Id'}
+        accepted_at: {$ref: '#/components/schemas/Timestamp'}
+        state: {type: string, enum: [queued, running, unknown, succeeded, failed, cancelled]}
+        result_ready:
+          type: boolean
+          description: A finalized result exists, including an incomplete or empty one.
+        recovery:
+          oneOf:
+            - {$ref: '#/components/schemas/RunRecovery'}
+            - {type: 'null'}
+        expires_at:
+          oneOf:
+            - {$ref: '#/components/schemas/Timestamp'}
+            - {type: 'null'}
+    RunPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/RunSummary'}
+        next_cursor: {type: [string, 'null'], minLength: 1, maxLength: 2048}
+      examples:
+        - items:
+            - run_id: 550e8400-e29b-41d4-a716-446655440003
+              share: sh_92d03b4f20fc4b2396c3b319d255f1b3
+              share_name: Meter readings
+              version_id: 550e8400-e29b-41d4-a716-446655440001
+              accepted_at: '2026-12-11T09:00:05Z'
+              state: succeeded
+              result_ready: true
+              recovery: null
+              expires_at: '2027-01-10T09:00:10Z'
+          next_cursor: null
     Assignment:
       description: The worker verifies the version digest and reuses the assignment workspace. Revision orders execution
         reports. Next offset orders log records.
@@ -1109,7 +1611,8 @@ components:
           items: {$ref: '#/components/schemas/Assignment'}
         next_cursor: {type: [string, 'null'], minLength: 1, maxLength: 2048}
     ExecutionReport:
-      description: Use the next consecutive execution revision. Only a terminal report carries a finish time.
+      description: Use the next consecutive execution revision. An assigned external job can be queued again
+        after it has started. Only a terminal report carries a finish time.
       type: object
       additionalProperties: false
       required: [revision, state, started_at, finished_at]
@@ -1124,6 +1627,10 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/Timestamp'}
             - {type: 'null'}
+        budget_expired:
+          type: boolean
+          const: true
+          description: Request ordinary cancellation after the recorded execution budget is due.
     LogRecord:
       description: One to 65,536 bytes encoded as padded RFC 4648 base64. Offset counts records across both streams.
       type: object
@@ -1157,7 +1664,7 @@ components:
         truncated_at: {type: [integer, 'null'], minimum: 0, maximum: 9007199254740991}
     LogPage:
       description: The cursor always points beyond scanned records. Closed means no matching records remain and
-        both streams are sealed.
+        either both streams are sealed or recovery is closed.
       type: object
       additionalProperties: false
       required: [items, next_cursor, snapshot_end, closed, truncated_at]
@@ -1241,6 +1748,7 @@ components:
         - share_conflict
         - digest_conflict
         - share_offline
+        - queue_full
         - version_changed
         - trial_required
         - worker_bound
@@ -1251,6 +1759,7 @@ components:
         - revision_conflict
         - log_conflict
         - result_final
+        - recovery_closed
         - part_conflict
         - parts_missing
         - blob_conflict

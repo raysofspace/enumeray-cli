@@ -68,18 +68,7 @@
       "$ref": "../openapi.yaml#/components/schemas/Parameters"
     },
     "inputs": {
-      "type": "array",
-      "maxItems": 10000,
-      "items": {
-        "oneOf": [
-          {
-            "$ref": "#/$defs/snapshotFile"
-          },
-          {
-            "$ref": "../openapi.yaml#/components/schemas/Directory"
-          }
-        ]
-      }
+      "$ref": "../openapi.yaml#/components/schemas/InputInventory"
     },
     "request": {
       "oneOf": [
@@ -118,34 +107,6 @@
         "partial",
         "verified"
       ]
-    }
-  },
-  "$defs": {
-    "snapshotFile": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind",
-        "path",
-        "size",
-        "sha256"
-      ],
-      "properties": {
-        "kind": {
-          "const": "file"
-        },
-        "path": {
-          "$ref": "../openapi.yaml#/components/schemas/Path"
-        },
-        "size": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 167772160000
-        },
-        "sha256": {
-          "$ref": "../openapi.yaml#/components/schemas/Digest"
-        }
-      }
     }
   },
   "oneOf": [

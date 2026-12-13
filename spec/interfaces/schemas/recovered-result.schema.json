@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Enumeray 2 recovered result record, revision 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "service",
+    "user_id",
+    "parameters",
+    "inputs",
+    "observation"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "service": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[^/?#@]+$"
+    },
+    "user_id": {
+      "$ref": "../openapi.yaml#/components/schemas/Id"
+    },
+    "parameters": {
+      "$ref": "../openapi.yaml#/components/schemas/Parameters"
+    },
+    "inputs": {
+      "$ref": "../openapi.yaml#/components/schemas/InputInventory"
+    },
+    "observation": {
+      "allOf": [
+        {
+          "$ref": "../openapi.yaml#/components/schemas/Run"
+        },
+        {
+          "properties": {
+            "state": {
+              "enum": [
+                "succeeded",
+                "failed",
+                "cancelled"
+              ]
+            },
+            "result": {
+              "type": "object"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

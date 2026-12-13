@@ -40,18 +40,27 @@ def read(path):
         return None
 
 
-def query(args):
+def query(args, *, record_start_failure=None):
     try:
-        result = subprocess.run(
-            args, stdin=subprocess.DEVNULL, capture_output=True, timeout=8,
+        process = subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**os.environ, "TZ": "UTC", "LC_ALL": "C", "SLURM_TIME_FORMAT": "standard"},
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
+        if record_start_failure is not None:
+            record_start_failure()
         return None
-    if result.returncode or len(result.stdout) > 1024 * 1024:
+
+    with process:
+        try:
+            stdout, _ = process.communicate(timeout=8)
+        except (OSError, subprocess.TimeoutExpired):
+            process.kill()
+            return None
+    if process.returncode or len(stdout) > 1024 * 1024:
         return None
     try:
-        return result.stdout.decode()
+        return stdout.decode()
     except UnicodeDecodeError:
         return None
 
@@ -68,6 +77,10 @@ def submit(inputs, outputs):
     state = workspace / "state"
     # This exclusive, synced write makes repeating an uncertain launch impossible.
     retain(state / "slurm-intent.json", intent)
+
+    def record_start_failure():
+        retain(state / "slurm-start-failure.json", intent)
+
     reply = query([
         "sbatch", "--parsable", f"--job-name={name}",
         f"--chdir={workspace / 'work'}",
@@ -75,7 +88,7 @@ def submit(inputs, outputs):
         f"--error={workspace / 'logs' / 'stderr'}",
         "--open-mode=append", "--",
         str(Path(__file__).with_name("count.sbatch")), str(inputs), str(outputs),
-    ])
+    ], record_start_failure=record_start_failure)
     if reply is not None:
         match = re.fullmatch(r"([1-9][0-9]*)(?:;([A-Za-z0-9._-]+))?", reply.strip())
         if match:
@@ -104,10 +117,10 @@ def rows(text, columns):
 
 def identify(workspace):
     state = workspace / "state"
-    saved = read(state / "slurm-handle.json")
     intent = read(state / "slurm-intent.json")
-    if intent is None:
-        return None, None
+    if intent is None or (state / "slurm-start-failure.json").exists():
+        return intent, None
+    saved = read(state / "slurm-handle.json")
     if saved is not None:
         return intent, saved
     # Search live work and accounting under the original UID and name. An empty
@@ -173,6 +186,15 @@ def live_state(intent, handle):
 
 
 def status(workspace):
+    state = workspace / "state"
+    failure = read(state / "slurm-start-failure.json")
+    if failure is not None:
+        if failure != read(state / "slurm-intent.json"):
+            return "unknown"
+        if (state / "slurm-receipt.json").exists() or (state / "slurm-handle.json").exists():
+            return "unknown"
+        return "failed"
+
     intent, handle = identify(workspace)
     if handle is None:
         return "unknown"

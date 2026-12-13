@@ -142,6 +142,51 @@ def contracts():
         Validator.check_schema(schema)
         for example in schema.get("examples", []):
             validator(f"{API.as_uri()}#/components/schemas/{name}").validate(example)
+    lease_request = validator(f"{API.as_uri()}#/components/schemas/LeaseRequest")
+    acquisition = components["LeaseRequest"]["examples"][0]
+    version_id = components["Description"]["examples"][0]["version_id"]
+    lease_request.validate(dict(acquisition, ready=False, ready_versions=[]))
+    for invalid in (
+        dict(acquisition, ready=True),
+        {"lease_id": acquisition["lease_id"], "ready_versions": []},
+        dict(acquisition, ready_versions=[version_id]),
+        dict(acquisition, ready=True, ready_versions=[version_id, version_id]),
+        dict(acquisition, ready=True, ready_versions=[version_id], draining=True),
+        dict(acquisition, ready_versions=[], max_queued=5),
+    ):
+        require(not lease_request.is_valid(invalid),
+                "Lease request accepted an invalid readiness update")
+    activation_schema = validator(f"{API.as_uri()}#/components/schemas/Activation")
+    first_activation, later_activation = components["Activation"]["examples"]
+    activation_schema.validate(dict(later_activation, open_admission=True))
+    require(not activation_schema.is_valid(dict(first_activation, open_admission=True)),
+            "Activation schema accepted opening admission on first publication")
+    require(not activation_schema.is_valid(dict(later_activation, open_admission=False)),
+            "Activation schema accepted an explicit false admission flag")
+    for field in ("max_input_bytes", "max_output_bytes"):
+        for cap in (None, 0, 52428800, 2**40):
+            lease_request.validate(dict(acquisition, **{field: cap}))
+        for cap in (-1, 0.5, True, "50MiB", 2**40 + 1):
+            require(not lease_request.is_valid(dict(acquisition, **{field: cap})),
+                    f"Lease request schema accepted invalid {field} value {cap!r}")
+        for incompatible in ({"ready": True}, {"draining": True}):
+            renewal = dict(acquisition, **{field: 52428800}, **incompatible)
+            require(not lease_request.is_valid(renewal),
+                    f"Lease request schema accepted {field} outside acquisition")
+    candidate_schema = validator(f"{API.as_uri()}#/components/schemas/Candidate")
+    description = components["Description"]["examples"][0]
+    candidate = {field: description[field] for field in ("description", "inputs", "outputs", "can_cancel")}
+    candidate.update(smoke_test=False, digest="0" * 64, execution_budget_seconds=7200)
+    candidate_schema.validate(candidate)
+    require(not candidate_schema.is_valid(dict(candidate, can_cancel=False)),
+            "Candidate schema accepted an execution budget without cancellation support")
+    candidate_schema.validate(dict(candidate, can_cancel=False, execution_budget_seconds=None))
+    report_schema = validator(f"{API.as_uri()}#/components/schemas/ExecutionReport")
+    report = dict(revision=1, state="running", started_at=None, finished_at=None)
+    report_schema.validate(report)
+    report_schema.validate(dict(report, budget_expired=True))
+    require(not report_schema.is_valid(dict(report, budget_expired=False)),
+            "Execution report accepted an explicit false budget expiry")
     print(f"Checked {len(operations)} operations, {len(components)} API schemas and local references")
     return {path.name: validator(path.as_uri()) for path in schemas}, components
 
@@ -186,6 +231,26 @@ def check_projects(validators):
 def check_meter(validators, components):
     case = SPEC / "examples/meter-readings"
     publication = read_json(case / "author/publication.json")
+    publication_schema = validators["publication.schema.json"]
+    for seconds in (1, 120, 300, 4294967295):
+        publication_schema.validate(dict(publication, smoke_test_timeout_seconds=seconds))
+    for seconds in (None, False, "300", -1, 0, 0.5, 4294967296):
+        invalid_timeout = dict(publication, smoke_test_timeout_seconds=seconds)
+        require(not publication_schema.is_valid(invalid_timeout),
+                f"Publication schema accepted invalid smoke trial timeout {seconds!r}")
+    publication_schema.validate(dict(publication, execution_budget_seconds=7200))
+    for seconds in (None, 0, -1, 0.5, 4294967296):
+        invalid_budget = dict(publication, execution_budget_seconds=seconds)
+        require(not publication_schema.is_valid(invalid_budget),
+                f"Publication schema accepted invalid execution budget {seconds!r}")
+    external = dict(publication, execution_budget_seconds=7200, hooks={"status": "status"})
+    require(not publication_schema.is_valid(external),
+            "Publication schema accepted an execution budget without a cancel hook")
+    publication_schema.validate(dict(external, hooks={"status": "status", "cancel": "cancel"}))
+    without_fixture = {key: value for key, value in publication.items() if key != "smoke_test"}
+    publication_schema.validate(without_fixture)
+    require(not publication_schema.is_valid(dict(without_fixture, smoke_test_timeout_seconds=300)),
+            "Publication schema accepted a smoke trial timeout without a fixture")
     smoke = case / "author" / publication["smoke_test"]
     inputs = case / "recipient/inputs"
     record = read_json(SPEC / "verification/meter-run.json")
@@ -205,6 +270,45 @@ def check_meter(validators, components):
             require(record[key][field] == record[field], f"Meter {key} has a different {field}")
     for key in ("run_id", "accepted_at"):
         require(record["observation"][key] == record["receipt"][key], f"Meter {key} mismatch")
+
+    observation = record["observation"]
+    missing_output_limit = dict(observation)
+    del missing_output_limit["max_output_bytes"]
+    require(not schema.is_valid(dict(record, observation=missing_output_limit)),
+            "Run record accepted a missing output byte limit")
+    initial = dict(observation, observation_revision=0, state="queued", started_at=None,
+                   finished_at=None, logs_closed=False, expires_at=None, result=None)
+    schema.validate(dict(record, observation=initial, collection="absent"))
+    recovery = {"reason": "execution_or_delivery", "deadline": "2027-01-10T09:00:07Z", "closed_at": None}
+    stalled = dict(initial, state="unknown", observation_revision=2, recovery=recovery)
+    schema.validate(dict(record, observation=stalled, collection="absent"))
+    closed = dict(stalled, observation_revision=3, expires_at="2027-02-09T09:00:07Z",
+                  recovery=dict(recovery, closed_at=recovery["deadline"]))
+    schema.validate(dict(record, observation=closed, collection="absent"))
+    waiting_window = dict(recovery, reason="worker_unavailable")
+    waiting = dict(initial, observation_revision=1, recovery=waiting_window)
+    schema.validate(dict(record, observation=waiting, collection="absent"))
+    cancelled = dict(waiting, observation_revision=2, state="cancelled", cancellation="confirmed",
+                     finished_at=waiting_window["deadline"], expires_at="2027-02-09T09:00:07Z",
+                     logs_closed=True, result={"complete": False, "entries": []},
+                     recovery=dict(waiting_window, closed_at=waiting_window["deadline"]))
+    schema.validate(dict(record, observation=cancelled, collection="verified"))
+    bad_windows = (
+        {"reason": recovery["reason"], "deadline": recovery["deadline"]},
+        {"deadline": recovery["deadline"], "closed_at": None},
+        dict(recovery, reason="unspecified"),
+    )
+    for window in bad_windows:
+        require(not schema.is_valid(dict(record, observation=dict(stalled, recovery=window), collection="absent")),
+                "Run schema accepted a recovery window with a missing or invalid reason or closure state")
+    missing_revision = dict(observation)
+    del missing_revision["observation_revision"]
+    require(not schema.is_valid(dict(record, observation=missing_revision)),
+            "Run schema accepted an observation without a revision")
+    for invalid in (None, -1, 0.5, "4", True, 9007199254740992):
+        malformed = dict(observation, observation_revision=invalid)
+        require(not schema.is_valid(dict(record, observation=malformed)),
+                f"Run schema accepted an invalid observation revision {invalid!r}")
 
     guide = (INTERFACES / "api.md").read_text().split("## Meter exchange", 1)[1]
     blocks = re.findall(r"^```json\n(.*?)^```", guide, re.S | re.M)
@@ -236,6 +340,59 @@ def check_meter(validators, components):
                     sha256=hashlib.sha256(content).hexdigest())
 
     require(record["inputs"] == [file_entry(inputs / "readings.csv")], "Meter snapshot drift")
+    recovered_schema = validators["recovered-result.schema.json"]
+    accepted_inputs = components["AcceptedInputs"]["examples"][0]
+    require(accepted_inputs == {
+        "run_id": observation["run_id"],
+        "version_id": observation["version_id"],
+        "parameters": record["parameters"],
+        "inputs": record["inputs"],
+    }, "Accepted input metadata differs from the meter submission")
+    recovered_fields = ("schema_version", "service", "user_id", "parameters", "inputs", "observation")
+    recovered = {key: record[key] for key in recovered_fields}
+    recovered_schema.validate(recovered)
+    recovered_schema.validate(dict(recovered, parameters={}, inputs=[]))
+    for field in ("parameters", "inputs"):
+        incomplete = {key: value for key, value in recovered.items() if key != field}
+        require(not recovered_schema.is_valid(incomplete),
+                f"Recovered result accepted missing {field}")
+    require(not recovered_schema.is_valid(dict(recovered, inputs=record["request"]["entries"])),
+            "Recovered input metadata accepted blob IDs")
+    require(observation["description"] == publication["description"],
+            "Meter run description differs from the pinned publication")
+    empty_description = dict(observation, description="")
+    schema.validate(dict(record, observation=empty_description))
+    recovered_schema.validate(dict(recovered, observation=empty_description))
+    without_description = dict(observation)
+    del without_description["description"]
+    for invalid in (without_description, dict(observation, description=None),
+                    dict(observation, description="d" * 4097)):
+        require(not schema.is_valid(dict(record, observation=invalid)),
+                "Run record accepted a missing or invalid publication description")
+        require(not recovered_schema.is_valid(dict(recovered, observation=invalid)),
+                "Recovered result accepted a missing or invalid publication description")
+    require(not schema.is_valid(dict(record, request=dict(record["request"], description="injected"))),
+            "Submission schema accepted caller-supplied publication description")
+    without_publisher = {key: value for key, value in observation.items() if key != "publisher"}
+    publisher = observation["publisher"]
+    invalid_publisher_observations = (
+        without_publisher,
+        dict(observation, publisher=dict(publisher, user_id="invalid-uuid")),
+        dict(observation, publisher=dict(publisher, email="invalid-email")),
+    )
+    for invalid in invalid_publisher_observations:
+        require(not schema.is_valid(dict(record, observation=invalid)),
+                "Run record accepted a missing or invalid publisher")
+        require(not recovered_schema.is_valid(dict(recovered, observation=invalid)),
+                "Recovered result accepted a missing or invalid publisher")
+    require(not schema.is_valid(dict(record, request=dict(record["request"], publisher=publisher))),
+            "Submission schema accepted caller-supplied publisher identity")
+    pending = dict(recovered["observation"], result=None)
+    require(not recovered_schema.is_valid(dict(recovered, observation=pending)),
+            "A pending run qualified as a recovered result record")
+    require(not recovered_schema.is_valid(dict(recovered, receipt=record["receipt"])),
+            "A recovered result record accepted local submission metadata")
+
     result = record["observation"]["result"]
     require(result["complete"] and record["collection"] == "verified", "Incomplete meter result")
     for entries, path in ((record["request"]["entries"], inputs / "readings.csv"),

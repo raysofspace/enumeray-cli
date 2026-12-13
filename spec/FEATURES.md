@@ -1,6 +1,6 @@
 # Enumeray 2 feature catalogue
 
-The baseline has **32 capabilities**. Each row owns an observable requirement and points to its detailed contract and acceptance test. IDs are permanent. Change status only with reviewable evidence for the paired revisions. A passing example alone does not qualify a feature.
+The baseline has **37 capabilities**. Each row owns an observable requirement and points to its detailed contract and acceptance test. IDs are permanent. Change status only with reviewable evidence for the paired revisions. A passing example alone does not qualify a feature.
 
 | Status | Evidence required |
 | --- | --- |
@@ -23,6 +23,7 @@ The baseline has **32 capabilities**. Each row owns an observable requirement an
 | AC-01 | [Invite a verified recipient](behaviour/access.md) | [Case](verification/acceptance.md#ac-01) | Specified |
 | AC-02 | [List, rotate and revoke access](behaviour/access.md#revocation-boundary) | [Case](verification/acceptance.md#ac-02) | Specified |
 | AC-03 | [Enforce object-level privacy](interfaces/api.md#principals-and-scopes) | [Case](verification/acceptance.md#ac-03) | Specified |
+| AC-04 | [List accessible shares](interfaces/cli.md#shares) | [Case](verification/acceptance.md#ac-04) | Specified |
 
 ## Recipient and workspace
 
@@ -34,6 +35,8 @@ The baseline has **32 capabilities**. Each row owns an observable requirement an
 | CL-04 | [Submit and collect in one command](interfaces/cli.md#submit) | [Case](verification/acceptance.md#cl-04) | Specified |
 | CL-05 | [Report status and structured output](interfaces/cli.md#automation) | [Case](verification/acceptance.md#cl-05) | Specified |
 | CL-06 | [Resume an ambiguous submission](behaviour/recovery.md) | [Case](verification/acceptance.md#cl-06) | Specified |
+| CL-07 | [Validate inputs before submitting](interfaces/cli.md#validate-inputs-before-submitting) | [Case](verification/acceptance.md#cl-07) | Specified |
+| CL-08 | [Recover a result from another machine](interfaces/cli.md#collect-by-service-run-id) | [Case](verification/acceptance.md#cl-08) | Specified |
 
 ## Execution and recovery
 
@@ -41,14 +44,16 @@ The baseline has **32 capabilities**. Each row owns an observable requirement an
 | --- | --- | --- | --- |
 | WK-01 | [Admit through an outbound lease](behaviour/workers.md) | [Case](verification/acceptance.md#wk-01) | Specified |
 | WK-02 | [Recover an assignment](behaviour/workers.md#session-protocol) | [Case](verification/acceptance.md#wk-02) | Specified |
+| WK-03 | [Finish accepted runs before shutdown](behaviour/workers.md#draining-on-shutdown) | [Case](verification/acceptance.md#wk-03) | Specified |
 | EX-01 | [Invoke a local program](interfaces/execution.md#invocation) | [Case](verification/acceptance.md#ex-01) | Specified |
 | EX-02 | [Resolve the requested runtime](interfaces/execution.md#python-resolution) | [Case](verification/acceptance.md#ex-02) | Specified |
 | EX-03 | [Supervise interrupted local work](interfaces/execution.md#local-execution) | [Case](verification/acceptance.md#ex-03) | Specified |
 | EX-04 | [Track external work through hooks](interfaces/execution.md#external-execution) | [Case](verification/acceptance.md#ex-04) | Specified |
-| EX-05 | [Qualify real Slurm recovery](examples/README.md#slurm-submission-host) | [Case](verification/acceptance.md#ex-05) | Specified |
+| EX-05 | [Qualify external execution in a real environment](interfaces/execution.md#external-execution) | [Case](verification/acceptance.md#ex-05) | Specified |
 | RN-01 | [Admit atomically and replay](behaviour/runs.md#admission) | [Case](verification/acceptance.md#rn-01) | Specified |
 | RN-02 | [Cancel durably](behaviour/runs.md#cancellation) | [Case](verification/acceptance.md#rn-02) | Specified |
 | RN-03 | [Distinguish outcome and delivery](behaviour/runs.md#delivery) | [Case](verification/acceptance.md#rn-03) | Specified |
+| RN-04 | [Limit waiting runs per share](behaviour/runs.md#waiting-run-limit) | [Case](verification/acceptance.md#rn-04) | Specified |
 | LG-01 | [Reconnect logs and report truncation](behaviour/logging.md) | [Case](verification/acceptance.md#lg-01) | Specified |
 
 ## Files and protocol

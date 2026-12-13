@@ -4,6 +4,9 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "name", "source", "entrypoint", "inputs", "outputs"],
+  "dependentRequired": { "smoke_test_timeout_seconds": ["smoke_test"] },
+  "if": { "required": ["hooks", "execution_budget_seconds"] },
+  "then": { "properties": { "hooks": { "required": ["cancel"] } } },
   "properties": {
     "schema_version": { "const": 1 },
     "name": { "$ref": "#/$defs/label" },
@@ -35,7 +38,20 @@
         "fetch": { "$ref": "#/$defs/path" }
       }
     },
-    "smoke_test": { "$ref": "#/$defs/path" }
+    "execution_budget_seconds": {
+      "description": "Running time before the worker requests cancellation.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "smoke_test": { "$ref": "#/$defs/path" },
+    "smoke_test_timeout_seconds": {
+      "description": "Time budget in seconds for the declared smoke trial.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295,
+      "default": 120
+    }
   },
   "$defs": {
     "path": {

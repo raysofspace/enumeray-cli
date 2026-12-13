@@ -4,9 +4,9 @@ Every operation authenticates the principal and checks the requested object, act
 
 | Participant | Allowed |
 | --- | --- |
-| Owner | Reserve and activate their share, bind its worker, inspect the interface, manage invitations and grants, submit and manage their own runs. |
-| Verified recipient | Redeem a valid invitation. While granted, inspect the private description, stage inputs and submit. |
-| Submitter | Observe, request cancellation and collect their own accepted runs through retention, even after revocation or supersession. |
+| Owner | Reserve and activate their share, bind its worker, list and inspect their published shares, manage invitations and grants, submit and manage their own runs. |
+| Verified recipient | Redeem a valid invitation. While granted, list accessible shares, inspect their private descriptions and publisher identities, stage inputs and submit. |
+| Submitter | List, observe, request cancellation and collect their own accepted runs through retention, even after revocation or supersession. |
 | Bound worker | Use the current lease to handle only its share's assignments, read assigned inputs and upload logs and outputs. No account management. |
 | Other users | No share discovery, description, grants, blob access or run visibility. |
 
@@ -24,7 +24,7 @@ Authors operate the host that processes submitted data. The service gives no gen
 
 Revoke by the normalized address used for issuance, including after an account changes address. In one transaction invalidate all outstanding invitations and the granted subject for that address. Invalidate sensitive replay responses. Never recreate a revoked grant on a late retry. A later fresh invitation can establish access again. No recipient may delegate access.
 
-Revocation and run admission serialize on the same share. If revocation commits first, reject fresh admission even with completed uploads. If acceptance commits first, permit exact receipt recovery and all normal submitter actions for that run. Stop new input uploads and expire unbound bytes under [retention](retention.md).
+Revocation and run admission serialize on the same share. If revocation commits first, reject fresh admission even with completed uploads. If acceptance commits first, permit exact receipt recovery and all normal submitter actions for that run. Stop new input uploads and expire unbound bytes under [retention](retention.md). Omit the share from any [list page](../interfaces/api.md#list-accessible-shares) read after the grant is revoked.
 
 ## Secret boundaries
 

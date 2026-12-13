@@ -6,6 +6,9 @@ Use disposable copies of the example directories. Keep program files on the auth
 
 ## One procedure for all eight examples
 
+Core qualification uses the seven direct examples below. The Slurm example
+is one way to exercise the [external execution journey](../verification/acceptance.md#external-execution-journey).
+
 Start in the chosen example's directory on each machine. Complete any preparation in the table first. The author substitutes the recipient's verified email and runs the following commands.
 
 ```sh
@@ -62,6 +65,45 @@ enumeray submit --set max_kwh=-1
 
 The first run's frozen `parameters.json` has `max_kwh` equal to 100. Its report contains `M-02,143` and `M-03,110` in source order. The negative threshold exits 2 before uploading or accepting work.
 
+## Chain a meter report into a second share
+
+Use the [meter](meter-readings/author/publication.json) and
+[digest](recovery/author/publication.json) projects with two different
+publishers. Follow the [usual preparation](#one-procedure-for-all-eight-examples)
+for each author. As one signed-in recipient, redeem both invitations and
+set `METER_SHARE` and `DIGEST_SHARE` to the corresponding references.
+Use sample data in disposable workspaces on the same service.
+
+From a fresh copy of the examples directory, run the handoff script with
+Python 3.12.
+
+```sh
+cp -R meter-readings/recipient meter-recipient
+mkdir digest-recipient
+python3.12 chain-meter-report.py "$METER_SHARE" meter-recipient "$DIGEST_SHARE" digest-recipient
+```
+
+The [script](chain-meter-report.py) runs the meter check at 120 kWh and
+waits for a successful, complete and verified collection. It reads the
+run path from that submission's JSON result, then copies
+`outputs/exceptions.csv` to a temporary input directory in the digest
+workspace under the name `payload.txt`. The next submission sends the
+CSV to the digest publisher through the usual input transfer. Its
+`digest.txt` contains the SHA-256 of the entire CSV, including the final LF.
+
+For the failure case, append an invalid reading to the disposable meter
+input and run the same script again.
+
+```sh
+printf 'M-04,invalid\n' >> meter-recipient/inputs/readings.csv
+python3.12 chain-meter-report.py "$METER_SHARE" meter-recipient "$DIGEST_SHARE" digest-recipient
+```
+
+The meter fails after writing an available CSV. Strict submission
+collects the partial result and reports exit 1 with its run path. The
+script exits with that failure before starting the digest submission.
+[Paired acceptance case](../verification/acceptance.md#two-share-handoff)
+
 ## Empty directories and export
 
 Git preserves the zero-byte file in `batch/nested/`. Add an empty directory explicitly in `directories/recipient/` before a second submission.
@@ -72,7 +114,9 @@ enumeray submit --name tree --wait
 enumeray collect tree --output export
 ```
 
-Set `RUN_DIR` to the printed path for `tree`. Confirm that `inputs/batch/nested/vacant/` and `outputs/digests/nested/vacant/` both exist there and are empty. Compare the exported output tree with the local bundle and check the exported receipt.
+Set `RUN_DIR` to the printed path for `tree`. Confirm that `inputs/batch/nested/vacant/` and `outputs/digests/nested/vacant/` both exist there and are empty. Compare the first export with the local bundle and its run record. On a
+later retry, a matching export keeps its original `run.json` even if log
+closure advances the local observation.
 
 ```sh
 test -d "$RUN_DIR/inputs/batch/nested/vacant"
@@ -80,6 +124,33 @@ test -d "$RUN_DIR/outputs/digests/nested/vacant"
 diff -r "$RUN_DIR/outputs" export/outputs
 cmp "$RUN_DIR/run.json" export/run.json
 ```
+
+## Output limits for shared programs
+
+Plan the declared outputs for each run around the service's
+[transfer caps](../interfaces/api.md#transfer-protocol). A published result
+can include up to 10,000 entries, with directories counted as entries, and
+up to 1 TiB of file contents. Individual files can be up to
+167,772,160,000 bytes. To set a 100 MiB output limit for this share, start
+the worker with the byte limit.
+
+```sh
+enumeray share . --max-output-bytes 104857600
+```
+
+The service records the effective output cap when accepting each run.
+
+If valid output exceeds the entry or byte limit, the worker selects entries
+from required slots first, then considers optional entries. It uses a fixed
+path order within each group. For example, an output tree with 10,001 eligible entries whose bytes fit
+keeps 10,000 entries. The author sees a warning in `enumeray share` with
+the run ID, the cap, and the retained and omitted counts. Its private
+diagnostics identify the omitted paths.
+
+The recipient can see the incomplete result with `enumeray status RUN --outputs`
+and collect the verified files. A script using `--wait --require-success`
+receives exit 1 after the available files are collected.
+[Selection rule](../behaviour/transfers.md#apply-aggregate-output-limits)
 
 ## Live logs and cancellation
 
@@ -98,7 +169,12 @@ When cancellation stops the process during its sleep, the confirmed outcome is `
 
 Use a site-approved submission host with built-in `/usr/bin/python3`, working `sbatch`, `squeue`, `sacct` and `scancel`, Slurm accounting, and a shared filesystem for the staged version and run workspace. The compute node needs `sh` and `awk`. Set the site's account and partition in [count.sbatch](slurm/author/count.sbatch) before sharing if the defaults are unsuitable. The sample requests one node and one task for at most three minutes.
 
-The [wrapper](slurm/author/slurm.py) writes a durable per-run intent before `sbatch`. To test a lost reply on a disposable scheduler, let submission succeed and suppress the `sbatch` response. Restart the worker on the same state. Require a single job under the original UUID, owner and cluster, and the same three-line count. An ambiguous lookup yields `unknown`. Releasing a second job or cancelling a different allocation fails the scenario.
+The [wrapper](slurm/author/slurm.py) writes a durable per-run intent before `sbatch`.
+If the OS rejects starting `sbatch`, the wrapper preserves that failure so repeated
+status reads report `failed`. The local example verifier also exercises a fake
+`sbatch` with an uncertain reply using a private command path.
+
+To test a lost reply on a disposable scheduler, let submission succeed and suppress the `sbatch` response. Restart the worker on the same state. Require a single job under the original UUID, owner and cluster, and the same three-line count. An ambiguous lookup yields `unknown`. Releasing a second job or cancelling a different allocation fails the scenario.
 
 ## Failure, retry and collection
 
@@ -111,6 +187,16 @@ enumeray logs partial --stream stderr
 ```
 
 The program exits 1 after the digest. The CLI successfully collects the declared partial output and exits 0. Status shows `failed` with an incomplete result. Stderr contains `Stopped after writing the digest`. Compare `outputs/digest.txt` against `../expected/digest.txt`. The file `outputs/finished.txt` must be absent.
+
+A script that needs a successful and complete result can request the extra
+check.
+
+```sh
+enumeray submit --name strict-partial --set fail=true --wait --require-success
+```
+
+This command saves the same partial digest and exits 1. The error reports
+where to find the collected files. See [submit success criteria](../interfaces/cli.md#require-a-successful-run).
 
 To exercise delivery ambiguity, run the following on a test deployment that drops the acceptance response after committing it and blocks subsequent retries until released. Interrupt the waiting CLI after the drop, edit the original input, restore connectivity and resume.
 

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3.12
-"""Compare the seven local reference programs with their specified output trees."""
+"""Check the local reference programs and the Slurm reference wrapper."""
 
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
@@ -11,13 +14,14 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "spec" / "examples"
 CASES = {
     "hello-world": (),
-    "meter-readings": ("smoke", "default"),
+    "meter-readings": ("smoke", "default", "invalid-reading"),
     "image-processing": (),
     "directories": ("empty-directory",),
     "compiled": (),
@@ -101,6 +105,105 @@ class LocalExamples(unittest.TestCase):
                     self.check_example(EXAMPLES / name, case, Path(root).resolve())
                     print(f"{name} ({case}) passed", flush=True)
 
+    def test_meter_report_handoff(self):
+        main = runpy.run_path(EXAMPLES / "chain-meter-report.py")["main"]
+        report_bytes = (EXAMPLES / "meter-readings/expected/exceptions.csv").read_bytes()
+        meter_share = "sh_0123456789abcdef0123456789abcdef"
+        digest_share = "sh_92d03b4f20fc4b2396c3b319d255f1b3"
+
+        for meter_exit in (0, 1):
+            with self.subTest(meter_exit=meter_exit), tempfile.TemporaryDirectory() as root:
+                workspace = Path(root).resolve()
+                meter_workspace = workspace / "meter"
+                digest_workspace = workspace / "digest"
+                digest_workspace.mkdir()
+                run_path = meter_workspace / "runs" / "collected report"
+                report = run_path / "outputs" / "exceptions.csv"
+                report.parent.mkdir(parents=True)
+                report.write_bytes(report_bytes)
+
+                def submit(command, **options):
+                    self.assertIn("--wait", command)
+                    self.assertIn("--require-success", command)
+                    if "--json" in command:
+                        self.assertEqual(command[2], meter_workspace)
+                        self.assertIn(meter_share, command)
+                        self.assertEqual(options["stdout"], subprocess.PIPE)
+                        event = "error" if meter_exit else "result"
+                        data = {"path": str(run_path)}
+                        if meter_exit:
+                            data["code"] = "success_required"
+                        record = {"command": "submit", "event": event, "data": data}
+                        return subprocess.CompletedProcess(command, meter_exit, json.dumps(record))
+
+                    self.assertEqual(command[2], digest_workspace)
+                    self.assertIn(digest_share, command)
+                    inputs = Path(command[command.index("--inputs") + 1])
+                    self.assertEqual(inputs.parent, digest_workspace)
+                    self.assertEqual((inputs / "payload.txt").read_bytes(), report_bytes)
+                    return subprocess.CompletedProcess(command, 0)
+
+                arguments = [meter_share, str(meter_workspace), digest_share, str(digest_workspace)]
+                diagnostics = StringIO()
+                with patch("subprocess.run", side_effect=submit) as cli, redirect_stderr(diagnostics):
+                    self.assertEqual(main(arguments), meter_exit)
+                self.assertEqual(cli.call_count, 1 if meter_exit else 2)
+                if meter_exit:
+                    self.assertIn("success_required", diagnostics.getvalue())
+                self.assertEqual(report.read_bytes(), report_bytes)
+                self.assertEqual(list(digest_workspace.iterdir()), [])
+
+    def test_slurm_submission_evidence(self):
+        for command_available, expected in ((False, "failed"), (True, "unknown")):
+            with self.subTest(command_available=command_available), tempfile.TemporaryDirectory() as root:
+                root = Path(root).resolve()
+                release = root / "release"
+                stage_project(EXAMPLES / "slurm", release)
+                run = root / "run"
+                for directory in ("inputs", "work", "state", "outputs", "logs"):
+                    (run / directory).mkdir(parents=True)
+                commands = root / "commands"
+                commands.mkdir()
+                stubs = {"squeue": "exit 0\n", "sacct": "exit 0\n"}
+                if command_available:
+                    stubs["sbatch"] = (
+                        "printf '%s\\n' attempt >> \"$TOOL_RUN_DIR/state/backend-attempts\"\n"
+                        "exit 1\n"
+                    )
+                for name, body in stubs.items():
+                    command = commands / name
+                    command.write_text("#!/bin/sh\n" + body)
+                    command.chmod(0o700)
+
+                env = {
+                    "HOME": str(run),
+                    "PATH": str(commands),
+                    "TOOL_RUN_ID": str(uuid.uuid4()),
+                    "TOOL_RUN_DIR": str(run),
+                    "TOOL_MODEL_DIR": str(release),
+                }
+
+                def invoke(script, *arguments, check=True):
+                    return subprocess.run(
+                        [sys.executable, "-B", release / script, *arguments],
+                        cwd=run / "work", env=env, stdin=subprocess.DEVNULL,
+                        capture_output=True, check=check, timeout=10,
+                    )
+
+                invoke("run", run / "inputs", run / "outputs")
+                for _ in range(2):
+                    self.assertEqual(json.loads(invoke("status", run).stdout), {"state": expected})
+                duplicate = invoke("run", run / "inputs", run / "outputs", check=False)
+                self.assertNotEqual(duplicate.returncode, 0)
+                attempts = run / "state/backend-attempts"
+                if command_available:
+                    self.assertEqual(attempts.read_text(), "attempt\n")
+                else:
+                    self.assertFalse(attempts.exists())
+                    receipt = run / "state/slurm-receipt.json"
+                    receipt.write_text('{"id":"123","cluster":"fixture"}')
+                    self.assertEqual(json.loads(invoke("status", run).stdout), {"state": "unknown"})
+
     def check_example(self, example, case, root):
         release = root / "release"
         publication = stage_project(example, release)
@@ -124,6 +227,10 @@ class LocalExamples(unittest.TestCase):
         if case == "default":
             values = {}
             expected[Path("exceptions.csv")] = b"meter_id,kwh\nM-02,143\nM-03,110\n"
+        elif case == "invalid-reading":
+            with (inputs / "readings.csv").open("a", encoding="utf-8") as readings:
+                readings.write("M-04,invalid\n")
+            exit_code = 1
         elif case == "empty-directory":
             (inputs / "batch/nested/vacant").mkdir()
             expected[Path("digests/nested/vacant")] = None
