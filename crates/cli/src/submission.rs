@@ -66,6 +66,7 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
     let plan = input::inspect(
         workspace,
         options.input_root.as_deref(),
+        &session.state_dir,
         &description,
         &options.sets,
     )?;

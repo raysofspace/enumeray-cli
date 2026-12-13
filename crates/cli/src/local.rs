@@ -244,6 +244,9 @@ impl Dir {
     }
 
     pub fn open_optional(path: &Path) -> Result<Option<Self>> {
+        if !path.is_absolute() {
+            return Err(Error::invalid("Expected an absolute local path"));
+        }
         let mut current = Self::open(Path::new("/"), false)?;
         for component in path.components() {
             match component {

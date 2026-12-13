@@ -26,6 +26,7 @@ struct Source {
 pub fn inspect(
     workspace: &Dir,
     selected: Option<&Path>,
+    state_root: &Path,
     description: &Value,
     sets: &[String],
 ) -> Result<Plan> {
@@ -34,15 +35,22 @@ pub fn inspect(
         return Err(Error::invalid("Unsupported input declaration"));
     }
     let root = match selected {
-        Some(path) => Some(
-            Dir::open(&local::resolve(&workspace.path, path), false)
-                .map_err(|_| Error::invalid("Expected an existing safe --inputs directory"))?,
-        ),
-        None if workspace.stat("inputs")?.is_some() => Some(
-            workspace
-                .child("inputs")
-                .map_err(|_| bad_path("Expected a safe input directory", "inputs"))?,
-        ),
+        Some(path) => {
+            let path = local::resolve(&workspace.path, path);
+            check_root(&path, workspace, state_root)?;
+            Some(
+                Dir::open(&path, false)
+                    .map_err(|_| Error::invalid("Expected an existing safe --inputs directory"))?,
+            )
+        }
+        None if workspace.stat("inputs")?.is_some() => {
+            check_root(&workspace.path.join("inputs"), workspace, state_root)?;
+            Some(
+                workspace
+                    .child("inputs")
+                    .map_err(|_| bad_path("Expected a safe input directory", "inputs"))?,
+            )
+        }
         None => None,
     };
     let names = match &root {
@@ -77,11 +85,11 @@ pub fn inspect(
             supplied = decode(&bytes).map_err(|_| bad_path("Invalid parameter JSON", name))?;
         } else if files.contains_key(name) {
             let ceiling = required_number(description, "max_input_bytes")?.min(MAX_FILE);
-            if u64::try_from(stat.st_size).map_or(true, |size| size > ceiling) {
-                return Err(
-                    Error::new(2, "limit_exceeded", "Input file exceeds the byte limit")
-                        .with_details(json!({"input_path": name})),
-                );
+            let size = u64::try_from(stat.st_size)
+                .map_err(|_| bad_path("Invalid input file length", name))?;
+            if size > ceiling {
+                return Err(Error::new(2, "limit_exceeded", "Input file exceeds the byte limit")
+                    .with_details(json!({"input_path": name, "total_bytes": size, "max_input_bytes": ceiling})));
             }
             file = Some(Source {
                 name: name.clone(),
@@ -106,6 +114,38 @@ pub fn inspect(
         root,
         names,
     })
+}
+
+fn check_root(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()> {
+    for control in [
+        &workspace.path.join("runs"),
+        &workspace.path.join(".enumeray"),
+        state_root,
+    ] {
+        if path.starts_with(control) || control.starts_with(path) {
+            return Err(Error::invalid(
+                "The input directory overlaps Enumeray state",
+            ));
+        }
+    }
+    for ancestor in path.ancestors() {
+        let name = ancestor.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| local::folded(name) == ".enumeray") {
+            return Err(Error::invalid(
+                "The input directory overlaps Enumeray state",
+            ));
+        }
+        if name == Some("runs")
+            && let Some(parent) = ancestor.parent()
+            && let Some(meta) = Dir::open_optional(&parent.join(".enumeray"))?
+            && meta.stat("workspace.json")?.is_some()
+        {
+            return Err(Error::invalid(
+                "The input directory overlaps another workspace's runs",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parameter_values(
