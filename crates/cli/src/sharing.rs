@@ -94,7 +94,15 @@ pub fn serve(
                     "A smoke trial cannot take a slot while assigned work remains",
                 ));
             }
-            smoke_trial(&home, &release, id, active.is_some(), &worker, &interrupted)?
+            smoke_trial(
+                &home,
+                &release,
+                id,
+                active.is_some(),
+                &worker,
+                &authority,
+                &interrupted,
+            )?
         } else {
             Value::Null
         };
@@ -384,14 +392,12 @@ fn confirm_registration(
         .value(candidate)?
         .json(&[201])?;
     required_id(&published, "version_id")?;
-    if published["share"] != share
-        || published["digest"] != candidate["digest"]
-        || if candidate["smoke_test"] == true {
-            required_id(&published, "trial_id").is_err()
-        } else {
-            published.get("trial_id") != Some(&Value::Null)
-        }
-    {
+    let valid_trial = if candidate["smoke_test"] == true {
+        required_id(&published, "trial_id").is_ok()
+    } else {
+        published.get("trial_id") == Some(&Value::Null)
+    };
+    if published["share"] != share || published["digest"] != candidate["digest"] || !valid_trial {
         return Err(Error::local(
             "The registered candidate differs from the staged release",
         ));
@@ -899,6 +905,7 @@ fn smoke_trial(
     id: &str,
     already_active: bool,
     worker: &Worker,
+    authority: &AtomicBool,
     interrupted: &AtomicBool,
 ) -> Result<Value> {
     let attestation = json!({"trial_id": id, "digest": release.digest, "outcome": "passed"});
@@ -906,9 +913,16 @@ fn smoke_trial(
     let _lock = job.lock("trial.lock")?;
     if job.stat("trial.json")?.is_some() {
         let record = job.json("trial.json")?;
+        let time = |key| -> Result<_> {
+            OffsetDateTime::parse(required_string(&record, key)?, &Rfc3339)
+                .map_err(|_| Error::local("The saved smoke trial timeline is invalid"))
+        };
         if record["trial_id"] == id
             && record["digest"] == release.digest
             && record["state"] == "passed"
+            && record["workspace"] == json!(job.path.join("execution"))
+            && time("started_at")? <= time("finished_at")?
+            && time("finished_at")? < time("deadline")?
         {
             return Ok(attestation);
         }
@@ -986,6 +1000,11 @@ fn smoke_trial(
                 "Sharing was interrupted during the staged smoke trial",
             ));
         }
+        if !authority.load(Ordering::Acquire) {
+            return Err(Error::local(
+                "The worker lost authority during the staged smoke trial",
+            ));
+        }
         worker.validity()?.check()
     };
     let result = (|| {
@@ -1008,6 +1027,7 @@ fn smoke_trial(
             &release.manifest["outputs"],
             &check,
         )?;
+        release.revalidate()?;
         check()
     })();
     let state = match &result {
@@ -1034,13 +1054,7 @@ fn smoke_trial(
 fn wait_for_trial(child: &mut Child, check: &impl Fn() -> Result<()>) -> Result<()> {
     loop {
         check()?;
-        if let Some(status) = child.try_wait().map_err(|_| {
-            Error::new(
-                1,
-                "trial_unknown",
-                "Could not establish the staged smoke process outcome",
-            )
-        })? {
+        if let Some(status) = child.try_wait().map_err(|_| unknown_trial())? {
             return if status.success() {
                 Ok(())
             } else {
