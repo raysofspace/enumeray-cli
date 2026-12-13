@@ -1,3 +1,5 @@
+mod auth;
+mod auth_store;
 mod local;
 mod net;
 mod publication;
@@ -13,7 +15,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 use std::{env, fmt};
 
-const HELP: &str = "enumeray [--json] [-C DIR] <command>\n\nDevelopment build, API major 2.\n\n  share [PATH]               Publish and serve a local executable\n  submit SHARE [--wait]      Submit to a published share\n  collect RUN [--wait]       Verify and save a workspace run's results\n\nUse --help or --version without a deployment.";
+const HELP: &str = "enumeray [--json] [-C DIR] <command>\n\nDevelopment build, API major 2.\n\n  auth login|status|logout   Manage the active account\n  share [PATH]               Publish and serve a local executable\n  submit SHARE [--wait]      Submit to a published share\n  collect RUN [--wait]       Verify and save a workspace run's results\n\nUse --help or --version without a deployment.";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -204,6 +206,23 @@ impl Output {
                     env!("CARGO_PKG_VERSION")
                 )?,
                 "result" if self.command == "share" => {}
+                "result" if self.command.starts_with("auth ") => {
+                    if data["signed_in"] == true {
+                        writeln!(
+                            stdout,
+                            "Signed in to {} as {} ({})",
+                            data["service"].as_str().unwrap_or_default(),
+                            data["email"].as_str().unwrap_or_default(),
+                            data["user_id"].as_str().unwrap_or_default()
+                        )?;
+                    } else {
+                        writeln!(
+                            stdout,
+                            "Signed out of {}",
+                            data["service"].as_str().unwrap_or_default()
+                        )?;
+                    }
+                }
                 "result" | "pending" => writeln!(
                     stdout,
                     "{} {} ({})",
@@ -223,6 +242,7 @@ impl Output {
 enum Command {
     Help,
     Version,
+    Auth(auth::Action),
     Share(PathBuf),
     Submit {
         share: String,
@@ -267,11 +287,24 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
         [x] if *x == "--help" || *x == "-h" => Command::Help,
         [x] if *x == "--version" => Command::Version,
         [verb, flag]
-            if matches!(verb.to_str(), Some("share" | "submit" | "collect"))
+            if matches!(verb.to_str(), Some("auth" | "share" | "submit" | "collect"))
                 && (*flag == "--help" || *flag == "-h") =>
         {
             Command::Help
         }
+        [verb, operation, flag]
+            if *verb == "auth"
+                && matches!(operation.to_str(), Some("login" | "status" | "logout"))
+                && (*flag == "--help" || *flag == "-h") =>
+        {
+            Command::Help
+        }
+        [verb, operation] if *verb == "auth" => Command::Auth(match operation.to_str() {
+            Some("login") => auth::Action::Login,
+            Some("status") => auth::Action::Status,
+            Some("logout") => auth::Action::Logout,
+            _ => return Err(Error::usage()),
+        }),
         [verb] if *verb == "share" => Command::Share(PathBuf::from(".")),
         [verb, path] if *verb == "share" && !path.as_encoded_bytes().starts_with(b"-") => {
             Command::Share(path.into())
@@ -381,6 +414,10 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
     let current = env::current_dir()?;
     let current = local::resolve(&current, args.root.as_deref().unwrap_or(Path::new(".")));
     let root = local::Dir::open(&current, false)?;
+    if let Command::Auth(action) = args.command {
+        output.emit("result", auth::execute(action)?)?;
+        return Ok(0);
+    }
     let session = net::load_session()?;
     match args.command {
         Command::Share(path) => {
@@ -444,6 +481,7 @@ fn main() -> ExitCode {
         Ok(Arguments { command, .. }) => match command {
             Command::Help => "help",
             Command::Version => "version",
+            Command::Auth(action) => action.command(),
             Command::Share(_) => "share",
             Command::Submit { .. } => "submit",
             Command::Collect { .. } => "collect",
@@ -454,6 +492,7 @@ fn main() -> ExitCode {
                 Some("share") => Some("share"),
                 Some("submit") => Some("submit"),
                 Some("collect") => Some("collect"),
+                Some("auth") => Some("auth"),
                 _ => None,
             })
             .unwrap_or("enumeray"),
@@ -463,7 +502,12 @@ fn main() -> ExitCode {
         Ok(status) => status,
         Err(error) => {
             if json {
-                let _ = output.emit("error", error.data());
+                let event = if error.status == 130 {
+                    "interrupted"
+                } else {
+                    "error"
+                };
+                let _ = output.emit(event, error.data());
             } else {
                 eprintln!("{error}");
             }

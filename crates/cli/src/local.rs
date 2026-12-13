@@ -340,16 +340,21 @@ impl Dir {
         decode(&self.read(name, JSON_LIMIT)?)
     }
 
-    pub fn lock(&self, name: &str) -> Result<File> {
+    pub fn open_lock(&self, name: &str) -> Result<File> {
         let flags =
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = map_fs(fs::openat(&self.file, name, flags, Mode::RUSR | Mode::WUSR))?;
         if !regular(&map_fs(fs::fstat(&file))?) {
             return Err(Error::invalid("Unsafe lock file"));
         }
+        Ok(file.into())
+    }
+
+    pub fn lock(&self, name: &str) -> Result<File> {
+        let file = self.open_lock(name)?;
         fs::flock(&file, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::local("Another process is using this local state"))?;
-        Ok(file.into())
+        Ok(file)
     }
 
     pub fn sync(&self) -> Result<()> {

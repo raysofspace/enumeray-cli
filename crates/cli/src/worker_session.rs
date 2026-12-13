@@ -147,8 +147,7 @@ struct Authority {
 #[derive(Clone)]
 pub struct Worker {
     transport: Transport,
-    owner_id: String,
-    issuer: String,
+    owner: Session,
     worker_id: String,
     share: String,
     pub lease: String,
@@ -158,16 +157,14 @@ pub struct Worker {
 impl Worker {
     pub fn issue(session: &Session, share: &str, worker_id: &str) -> Result<Self> {
         let credential = issue(
-            &session.transport,
-            &session.bearer,
+            session,
             share,
             worker_id,
             Validity::budget(Duration::from_secs(8)),
         )?;
         Ok(Self {
             transport: session.transport.clone(),
-            owner_id: session.user_id.clone(),
-            issuer: session.issuer.clone(),
+            owner: session.clone(),
             worker_id: worker_id.to_owned(),
             share: share.to_owned(),
             lease: local::unique(),
@@ -246,29 +243,11 @@ impl Worker {
             return Ok(());
         }
         let deadline = self.validity()?.earliest(Validity::budget(ROTATION_LIMIT));
-        let owner =
-            net::stored_credential(&self.transport.origin, &self.issuer, deadline, stopped)?;
-        if owner.user_id != self.owner_id {
-            return Err(Error::local(
-                "The configured owner session changed during sharing",
-            ));
-        }
+        let owner = self.owner.reload(deadline, stopped)?;
         let request_limit = rotation_request_limit(deadline, stopped)?;
-        let account = self
-            .transport
-            .request(Method::GET, "/me", &owner.access_token)
-            .authorize_until(request_limit)
-            .timeout(request_limit.remaining()?)
-            .json(&[200])?;
-        net::verify_account(&account, &owner.user_id, &owner.email)?;
+        owner.verify_until(request_limit)?;
         let request_limit = rotation_request_limit(deadline, stopped)?;
-        let rotated = issue(
-            &self.transport,
-            &owner.access_token,
-            &self.share,
-            &self.worker_id,
-            request_limit,
-        )?;
+        let rotated = issue(&owner, &self.share, &self.worker_id, request_limit)?;
         let mut state = self.authority()?;
         rotation_request_limit(deadline, stopped)?;
         if state.credential.token == rotated.token {
@@ -322,16 +301,10 @@ fn rotation_request_limit(deadline: Validity, stopped: &AtomicBool) -> Result<Va
     Ok(request_limit)
 }
 
-fn issue(
-    transport: &Transport,
-    owner: &str,
-    share: &str,
-    actor: &str,
-    deadline: Validity,
-) -> Result<Credential> {
+fn issue(owner: &Session, share: &str, actor: &str, deadline: Validity) -> Result<Credential> {
     let start = monotonic_ns();
-    let credential = transport
-        .request(Method::POST, &format!("/shares/{share}/workers"), owner)
+    let credential = owner
+        .request(Method::POST, &format!("/shares/{share}/workers"))
         .authorize_until(deadline)
         .timeout(deadline.remaining()?)
         .value(&json!({"worker_id": actor}))?
@@ -340,7 +313,7 @@ fn issue(
     if credential["worker_id"] != actor
         || credential["share"] != share
         || !net::bearer_valid(token)
-        || token == owner
+        || token == owner.access_token(deadline)?
     {
         return Err(Error::local(
             "The issued worker credential has an invalid binding",

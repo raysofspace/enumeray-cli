@@ -1,15 +1,15 @@
-use crate::local::{self, Dir, JSON_LIMIT, canonical, decode, required_id, required_string};
+use crate::auth::{Active, Deployment};
+use crate::local::{Dir, JSON_LIMIT, canonical, decode};
 use crate::worker_session::Validity;
 use crate::{Error, Result};
 use reqwest::blocking::{Client as HttpClient, Response};
 use reqwest::{Method, Url, redirect::Policy};
 use serde::Deserialize;
 use serde_json::Value;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use std::{env, fs};
 
@@ -24,26 +24,15 @@ struct Config {
     client_id: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Credential {
-    service: String,
-    issuer: String,
-    pub user_id: String,
-    pub email: String,
-    pub access_token: String,
-}
-
+#[derive(Clone)]
 pub struct Session {
     pub transport: Transport,
-    pub issuer: String,
     pub user_id: String,
-    pub email: String,
-    pub bearer: String,
     pub state_dir: PathBuf,
+    active: Arc<Active>,
 }
 
-pub fn load_session() -> Result<Session> {
+pub(crate) fn load_deployment() -> Result<Deployment> {
     let settings = match env::var_os("ENUMERAY_CONFIG") {
         Some(value) => {
             let path = PathBuf::from(value);
@@ -76,42 +65,65 @@ pub fn load_session() -> Result<Session> {
     }
     trusted_url(&config.issuer)?;
     let origin = service.origin().ascii_serialization();
-    let credential = stored_credential(
-        &origin,
-        &config.issuer,
+    Ok(Deployment {
+        transport: Transport::new(origin)?,
+        issuer: config.issuer,
+        client_id: config.client_id,
+        state_dir: xdg_dir("XDG_STATE_HOME", ".local/state")?.join("enumeray"),
+    })
+}
+
+pub fn load_session() -> Result<Session> {
+    Session::open(
+        load_deployment()?,
         Validity::budget(KEYRING_TIMEOUT),
         &AtomicBool::new(false),
-    )?;
-    let transport = Transport::new(origin)?;
-    let session = Session {
-        transport,
-        issuer: config.issuer,
-        user_id: credential.user_id,
-        email: credential.email,
-        bearer: credential.access_token,
-        state_dir: xdg_dir("XDG_STATE_HOME", ".local/state")?.join("enumeray"),
-    };
-    Ok(session)
+    )
 }
 
 impl Session {
+    fn open(deployment: Deployment, deadline: Validity, stopped: &AtomicBool) -> Result<Self> {
+        let active = Active::open(deployment, deadline, stopped)?
+            .ok_or_else(|| Error::local("No active account. Run enumeray auth login."))?;
+        Ok(Self {
+            transport: active.deployment.transport.clone(),
+            user_id: active.user_id()?,
+            state_dir: active.deployment.state_dir.clone(),
+            active,
+        })
+    }
+
+    pub fn reload(&self, deadline: Validity, stopped: &AtomicBool) -> Result<Self> {
+        let session = Self::open(self.active.deployment.clone(), deadline, stopped)?;
+        if self.user_id != session.user_id {
+            return Err(Error::local(
+                "The configured owner session changed during sharing",
+            ));
+        }
+        Ok(session)
+    }
+
     pub fn verify(&self) -> Result<()> {
-        let account = self.request(Method::GET, "/me").json(&[200])?;
-        verify_account(&account, &self.user_id, &self.email)
+        self.verify_until(Validity::budget(Duration::from_secs(30)))
+    }
+
+    pub fn verify_until(&self, deadline: Validity) -> Result<()> {
+        let account = self
+            .request(Method::GET, "/me")
+            .authorize_until(deadline)
+            .timeout(deadline.remaining()?)
+            .json(&[200])?;
+        self.active.confirm_account(&account)
     }
 
     pub fn request(&self, method: Method, path: &str) -> Request {
-        self.transport.request(method, path, &self.bearer)
+        self.transport
+            .user_request(method, path, Arc::clone(&self.active))
     }
-}
 
-pub fn verify_account(account: &Value, user_id: &str, email: &str) -> Result<()> {
-    if required_id(account, "user_id")? != user_id || required_string(account, "email")? != email {
-        return Err(Error::local(
-            "The authenticated account differs from the credential store",
-        ));
+    pub fn access_token(&self, deadline: Validity) -> Result<String> {
+        self.active.bearer(None, deadline, &AtomicBool::new(false))
     }
-    Ok(())
 }
 
 fn xdg_dir(variable: &str, home_suffix: &str) -> Result<PathBuf> {
@@ -128,7 +140,15 @@ fn xdg_dir(variable: &str, home_suffix: &str) -> Result<PathBuf> {
     Ok(home.join(home_suffix))
 }
 
-fn trusted_url(setting: &str) -> Result<Url> {
+pub(crate) fn trusted_url(setting: &str) -> Result<Url> {
+    let url = https_url(setting)?;
+    if url.query().is_some() {
+        return Err(Error::invalid("Invalid HTTPS configuration URL"));
+    }
+    Ok(url)
+}
+
+pub(crate) fn https_url(setting: &str) -> Result<Url> {
     let url = Url::parse(setting).map_err(|_| Error::invalid("Invalid HTTPS configuration URL"))?;
     if !setting.trim().eq(setting)
         || setting.chars().any(char::is_control)
@@ -141,135 +161,11 @@ fn trusted_url(setting: &str) -> Result<Url> {
                 .next()
                 .is_some_and(|authority| authority.contains('@'))
         })
-        || url.query().is_some()
         || url.fragment().is_some()
     {
         return Err(Error::invalid("Invalid HTTPS configuration URL"));
     }
     Ok(url)
-}
-
-pub fn stored_credential(
-    origin: &str,
-    issuer: &str,
-    deadline: Validity,
-    stopped: &AtomicBool,
-) -> Result<Credential> {
-    let stored = keyring(origin, deadline, stopped)?;
-    let credential: Credential = serde_json::from_value(decode(&stored)?)
-        .map_err(|_| Error::local("The account in the credential store is invalid"))?;
-    if credential.service != origin
-        || credential.issuer != issuer
-        || !local::uuid(&credential.user_id)
-        || !bearer_valid(&credential.access_token)
-    {
-        return Err(Error::local(
-            "The stored account does not match the configured deployment",
-        ));
-    }
-    Ok(credential)
-}
-
-fn keyring(origin: &str, deadline: Validity, stopped: &AtomicBool) -> Result<Vec<u8>> {
-    #[cfg(target_os = "linux")]
-    let mut command = {
-        let mut command = Command::new("secret-tool");
-        command.args(["lookup", "service", "enumeray-v2", "origin", origin]);
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = {
-        let mut command = Command::new("/usr/bin/security");
-        command.args([
-            "find-generic-password",
-            "-s",
-            "enumeray-v2",
-            "-a",
-            origin,
-            "-w",
-        ]);
-        command
-    };
-    credential_stdout(&mut command, deadline, stopped)
-}
-
-fn unavailable() -> Error {
-    Error::local(
-        "Could not read the active account from the OS credential store. Configure your credential store and sign in.",
-    )
-}
-
-fn credential_stdout(
-    command: &mut Command,
-    deadline: Validity,
-    stopped: &AtomicBool,
-) -> Result<Vec<u8>> {
-    if stopped.load(Ordering::Acquire) || deadline.check().is_err() {
-        return Err(unavailable());
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|_| unavailable())?;
-    let result = read_credential_stdout(&mut child, deadline, stopped);
-    if result.is_err() && !child.try_wait().is_ok_and(|status| status.is_some()) {
-        let _ = child.kill();
-        // Reap the terminated helper without extending the lookup's deadline.
-        if !child.try_wait().is_ok_and(|status| status.is_some()) {
-            let _ = thread::Builder::new().spawn(move || {
-                let _ = child.wait();
-            });
-        }
-    }
-    result
-}
-
-fn read_credential_stdout(
-    child: &mut Child,
-    deadline: Validity,
-    stopped: &AtomicBool,
-) -> Result<Vec<u8>> {
-    let mut stdout = child.stdout.take().ok_or_else(unavailable)?;
-    let flags = rustix::fs::fcntl_getfl(&stdout).map_err(|_| unavailable())?;
-    rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK)
-        .map_err(|_| unavailable())?;
-    let mut output = Vec::new();
-    let mut bytes = [0; 4096];
-    let mut eof = false;
-    while !stopped.load(Ordering::Acquire) {
-        let remaining = deadline.remaining().map_err(|_| unavailable())?;
-        if !eof {
-            match stdout.read(&mut bytes) {
-                Ok(0) => eof = true,
-                Ok(count) => {
-                    output.extend_from_slice(&bytes[..count]);
-                    if output.len() > JSON_LIMIT {
-                        return Err(unavailable());
-                    }
-                    continue;
-                }
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                Err(_) => return Err(unavailable()),
-            }
-        }
-        if let Some(status) = child.try_wait().map_err(|_| unavailable())? {
-            if !status.success() {
-                return Err(unavailable());
-            }
-            if eof {
-                return if output.is_empty() {
-                    Err(unavailable())
-                } else {
-                    Ok(output)
-                };
-            }
-        }
-        thread::sleep(remaining.min(Duration::from_millis(10)));
-    }
-    Err(unavailable())
 }
 
 pub fn bearer_valid(token: &str) -> bool {
@@ -307,12 +203,28 @@ impl Transport {
         Ok(Self { client, origin })
     }
 
+    pub(crate) fn http(&self) -> &HttpClient {
+        &self.client
+    }
+
+    fn builder(&self, method: Method, path: &str) -> reqwest::blocking::RequestBuilder {
+        self.client
+            .request(method, format!("{}/api/v2{path}", self.origin))
+    }
+
     pub fn request(&self, method: Method, path: &str, token: &str) -> Request {
-        let url = format!("{}/api/v2{path}", self.origin);
-        let builder = self.client.request(method, url).bearer_auth(token);
         Request {
-            builder,
+            builder: self.builder(method, path).bearer_auth(token),
             authority: None,
+            user: None,
+        }
+    }
+
+    pub(crate) fn user_request(&self, method: Method, path: &str, user: Arc<Active>) -> Request {
+        Request {
+            builder: self.builder(method, path),
+            authority: None,
+            user: Some(user),
         }
     }
 }
@@ -320,6 +232,7 @@ impl Transport {
 pub struct Request {
     builder: reqwest::blocking::RequestBuilder,
     authority: Option<Validity>,
+    user: Option<Arc<Active>>,
 }
 
 impl Request {
@@ -364,7 +277,32 @@ impl Request {
         if let Some(authority) = self.authority {
             authority.check()?;
         }
-        let response = self.builder.send().map_err(|_| Error::network())?;
+        let response = if let Some(user) = self.user {
+            let stopped = AtomicBool::new(false);
+            let deadline = self
+                .authority
+                .unwrap_or_else(|| Validity::budget(Duration::from_secs(30)));
+            let access = user.bearer(None, deadline, &stopped)?;
+            let first = self.builder.try_clone().ok_or_else(Error::network)?;
+            deadline.check()?;
+            let response = first
+                .bearer_auth(&access)
+                .send()
+                .map_err(|_| Error::network())?;
+            if response.status().as_u16() == 401 {
+                drop(response);
+                let renewed = user.bearer(Some(&access), deadline, &stopped)?;
+                deadline.check()?;
+                self.builder
+                    .bearer_auth(renewed)
+                    .send()
+                    .map_err(|_| Error::network())?
+            } else {
+                response
+            }
+        } else {
+            self.builder.send().map_err(|_| Error::network())?
+        };
         let status = response.status().as_u16();
         if statuses.contains(&status) {
             return Ok(response);
@@ -407,24 +345,4 @@ pub fn with_cursor(path: &str, cursor: &str) -> Result<String> {
         url.path(),
         url.query().unwrap_or_default()
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Instant;
-
-    #[test]
-    fn credential_lookup_returns_when_a_helper_exceeds_its_budget() {
-        let mut blocked = Command::new("/bin/sleep");
-        blocked.arg("60");
-        let start = Instant::now();
-        let result = credential_stdout(
-            &mut blocked,
-            Validity::budget(Duration::from_millis(50)),
-            &AtomicBool::new(false),
-        );
-        assert!(result.is_err());
-        assert!(start.elapsed() < Duration::from_secs(2));
-    }
 }
