@@ -36,19 +36,24 @@ and AI agents. Follow the [specification-first workflow](spec/README.md#specific
 
 ### Spec approval
 
-Record the approved specification revision for each repository in scope.
-In paired work, start from the service revision and its recorded public
-pin. Compare each candidate's `spec/` tree with its approved tree before
-integration.
+Record the approved CLI commit. For standalone work run
+`scripts/verify.sh spec-freeze --base APPROVED_CLI_REF` on each committed
+implementation candidate before integration. For paired work use the
+service's approved revision and pin and run its paired freeze check.
+The public `spec/` tree must match its approved tree byte for byte.
 
-Get explicit maintainer approval for the concrete proposal before editing
-either repository's `spec/` tree. This includes service architecture,
-schemas, examples, acceptance cases and catalogue updates. Cite the feature
-or milestone, owning clauses, intended observable behaviour and affected
-cases. Hold dependent work while the decision is open. Land approved
-spec changes in separate PRs before implementing the affected behaviour.
-Record the new approved revisions and rerun affected checks. Apply the
-catalogue's evidence requirements to every proposed status update.
+When the service advances its gitlink, the maintainer allows its link
+generator to update only the CLI commit SHA in existing public URLs in
+the service `spec/` tree. The paired freeze check verifies that exception.
+
+Get explicit maintainer approval for every other specification edit,
+including architecture, schemas, examples, acceptance cases and catalogue
+updates. Cite the feature or milestone, owning clauses, intended observable
+behaviour and affected assertions. Hold dependent work while the decision
+is open. Land approved spec changes in separate PRs before implementing the
+affected behaviour. Record the new approved revisions and rerun affected
+checks. Apply the catalogue's evidence requirements to every proposed
+status update.
 
 ## Independent feature review
 
@@ -61,8 +66,12 @@ and reproducible check commands.
 
 Ask the reviewer to derive the expected behaviour before inspecting the
 diff and tests. Withhold the author's rationale and earlier findings until
-the first verdict. Require a verdict for each feature ID with the contract
-clause, observed behaviour, code or test evidence, and any unverified case.
+the first verdict. Record evidence per acceptance assertion under its
+feature ID, with the milestone, contract clause, reproducible command or
+code reference, observed result, exact tested revisions and any evidence
+gap. Count receipts, assignments and actual launches independently in
+replay checks. Use controlled interleavings for races and small configured
+limits for capacity assertions.
 
 The coordinator routes findings to the developer in Codex. The developer
 returns the fix commit and check results. Record reviewed revisions,
@@ -103,11 +112,18 @@ operational data in the service repository.
   starting SHAs. Skip feature branches, worktrees and PRs. Leave changes
   uncommitted until explicitly authorized to commit and push. Report a blocked
   push without force-pushing or silently changing the workflow.
-- For coordinated work, link PRs and commit and push the public change first.
-  Review the entire public range. Merge public first. Record its final merged
-  SHA in the service gitlink, regenerate derivatives and verify the exact pair
-  before the service merge. Root-only work keeps the pin. A public-only change
-  can be adopted in a later pin PR.
+- Record explicit maintainer authorization before merging. The maintainer can
+  authorize routine implementation merges once at goal launch or per PR.
+  Spec proposals require the approval above. Resolve blocking findings and
+  check CI on the exact candidate revisions before integrating.
+- The coordinator integrates one paired change at a time. Link PRs and push
+  the public change first. Review the entire public range and require
+  passing affected paired runtime assertions on both PR heads before the
+  public merge. Pin the final merged public SHA in the service, regenerate
+  derivatives, and rerun affected tests on the final pair before the
+  service merge. Rerun the freeze check for implementation PRs. Recheck
+  affected evidence when a reviewed revision changes. Root-only work keeps
+  the pin. A public-only change can be adopted in a later pin PR.
 - After merge, fast-forward local targets and initialize the recorded submodule
   recursively. Check each merged branch for later work before removing it
   locally and remotely. Archive clean temporary worktrees, preserving unrelated
@@ -119,3 +135,8 @@ Preview `scripts/verify.sh plan --area full` and run `scripts/verify.sh full`.
 Add focused regression tests and register new checks in the script. Keep the
 contract checker and examples in sync with the catalogue. Keep local evidence
 separate from CI. Never dispatch hosted workflows solely for measurements.
+
+For M1, use the service checkout's Hello World runtime gate on the paired
+Linux runner. The paired test exercises the compiled CLI and service over
+the normal authenticated path. Include its result for both candidate heads
+and the final service pin when integrating a paired M1 change.
