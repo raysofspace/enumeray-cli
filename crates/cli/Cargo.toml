@@ -14,3 +14,18 @@ path = "src/main.rs"
 
 [lints]
 workspace = true
+
+[dependencies]
+base64 = "0.22"
+close_fds = "0.3.2"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+rustix = { version = "1", features = ["fs", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_json_canonicalizer = "0.3"
+sha2 = "0.11"
+signal-hook = "0.4"
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
+unicode-casefold = "0.2"
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
