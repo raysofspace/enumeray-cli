@@ -1,7 +1,5 @@
 use crate::access;
-use crate::local::{
-    self, Dir, canonical, empty_parameters, hash, required_id, required_number, required_string,
-};
+use crate::local::{self, Dir, canonical, hash, required_id, required_number, required_string};
 use crate::net::{self, Session};
 use crate::publication::{self, Release};
 use crate::submission::copy_hashed;
@@ -16,15 +14,17 @@ use std::fs::File;
 use std::io::{Read, Seek};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{self, Command, Stdio};
+use std::process::{self, Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const SUPERVISOR: &str = "enumeray-local-supervisor";
 const PART_SIZE: usize = 16 * 1024 * 1024;
 const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
+const FILE_LIMIT: u64 = 10_000 * PART_SIZE as u64;
 
 pub fn serve(
     session: &Session,
@@ -62,18 +62,19 @@ pub fn serve(
             ));
         }
     };
-    let (release, version) = if let Some(version) = active {
-        let release = resume_release(session, &home, &releases, share, version).map_err(|error| {
+    let (release, version, trial_id) = if let Some(version) = active {
+        let (release, trial_id) = resume_release(session, &home, &releases, share, version).map_err(|error| {
             Error::new(1, "release_unavailable", "The active staged release could not be verified. Restore the exact release before restarting.")
                 .with_details(json!({"share": share, "version_id": version, "cause": error.code}))
         })?;
-        (release, version.to_owned())
+        (release, version.to_owned(), trial_id)
     } else {
-        let release = publication::stage(project, &releases)?;
-        let published = register_release(session, &home, share, &release.candidate())?;
+        let (release, published) =
+            pending_release(session, &home, project, &releases, share, sequence)?;
         let version = required_id(&published, "version_id")?.to_owned();
+        let trial_id = published["trial_id"].as_str().map(str::to_owned);
         save_release(&home, &version, &release.digest)?;
-        (release, version)
+        (release, version, trial_id)
     };
     let version = version.as_str();
     let interrupted = Arc::new(AtomicBool::new(false));
@@ -87,6 +88,16 @@ pub fn serve(
     let maintenance = worker.maintain(Arc::clone(&authority));
     let result = (|| {
         let queued = recover(&worker, &runs)?;
+        let trial = if let Some(id) = trial_id.as_deref() {
+            if active.is_none() && !queued.is_empty() {
+                return Err(Error::local(
+                    "A smoke trial cannot take a slot while assigned work remains",
+                ));
+            }
+            smoke_trial(&home, &release, id, active.is_some(), &worker, &interrupted)?
+        } else {
+            Value::Null
+        };
         let advertised = if active.is_none() {
             json!([])
         } else {
@@ -114,7 +125,7 @@ pub fn serve(
             Some(current) if name.is_none() || current["name"] == desired_name => current,
             previous => {
                 let activation = json!({"expected_version_id": active, "expected_activation_seq": sequence,
-                    "worker_id": worker_id, "lease_id": worker.lease, "name": desired_name, "trial": null});
+                    "worker_id": worker_id, "lease_id": worker.lease, "name": desired_name, "trial": trial});
                 let key = saved_key(&home, "activation.json", &activation)?;
                 let result = session
                     .request(
@@ -259,7 +270,7 @@ fn resume_release(
     releases: &Dir,
     share: &str,
     version: &str,
-) -> Result<Release> {
+) -> Result<(Release, Option<String>)> {
     let (release, key) = staged_registration(home, releases, version)?;
     let published = confirm_registration(session, share, &release.candidate(), &key)?;
     if published["version_id"] != version {
@@ -271,7 +282,8 @@ fn resume_release(
         // M1 saved the exact registration and key without a separate version record.
         save_release(home, version, &release.digest)?;
     }
-    Ok(release)
+    let trial_id = published["trial_id"].as_str().map(str::to_owned);
+    Ok((release, trial_id))
 }
 
 fn staged_registration(home: &Dir, releases: &Dir, version: &str) -> Result<(Release, String)> {
@@ -296,14 +308,68 @@ fn staged_registration(home: &Dir, releases: &Dir, version: &str) -> Result<(Rel
     Ok((release, key.to_owned()))
 }
 
-fn register_release(
+fn pending_release(
     session: &Session,
     home: &Dir,
+    project: &Dir,
+    releases: &Dir,
     share: &str,
-    candidate: &Value,
-) -> Result<Value> {
-    let key = saved_key(home, "registration.json", candidate)?;
-    confirm_registration(session, share, candidate, &key)
+    sequence: u64,
+) -> Result<(Release, Value)> {
+    let expected = json!({"expected_version_id": null, "expected_activation_seq": sequence});
+    if home.stat("publication-attempt.json")?.is_none() {
+        home.write_json("publication-attempt.json", &expected)?;
+    }
+    if home.json("publication-attempt.json")? != expected {
+        return Err(Error::local(
+            "The pending publication's activation expectations changed",
+        ));
+    }
+    if home.stat("registration.json")?.is_some() {
+        let registration = home.json("registration.json")?;
+        let candidate = &registration["request"];
+        let key = required_id(&registration, "idempotency_key")?;
+        let published = confirm_registration(session, share, candidate, key)?;
+        let retry = published["trial_id"]
+            .as_str()
+            .map(|trial| -> Result<_> {
+                let trials = home.ensure("trials")?;
+                if trials.stat(trial)?.is_none() {
+                    return Ok(false);
+                }
+                let job = trials.child(trial)?;
+                if job.stat("trial.json")?.is_none() {
+                    return Ok(false);
+                }
+                let record = job.json("trial.json")?;
+                Ok(record["trial_id"] == trial
+                    && record["digest"] == candidate["digest"]
+                    && matches!(
+                        record["state"].as_str(),
+                        Some("failed" | "timed_out" | "interrupted")
+                    ))
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if !retry {
+            let release = Release::open(releases, required_string(candidate, "digest")?)?;
+            if release.candidate() != *candidate {
+                return Err(Error::local(
+                    "The staged bytes differ from the pending candidate",
+                ));
+            }
+            return Ok((release, published));
+        }
+    }
+    let release = publication::stage(project, releases)?;
+    let candidate = release.candidate();
+    let key = local::unique();
+    home.write_json(
+        "registration.json",
+        &json!({"request": candidate, "idempotency_key": key}),
+    )?;
+    let published = confirm_registration(session, share, &candidate, &key)?;
+    Ok((release, published))
 }
 
 fn confirm_registration(
@@ -320,7 +386,11 @@ fn confirm_registration(
     required_id(&published, "version_id")?;
     if published["share"] != share
         || published["digest"] != candidate["digest"]
-        || !published["trial_id"].is_null()
+        || if candidate["smoke_test"] == true {
+            required_id(&published, "trial_id").is_err()
+        } else {
+            published.get("trial_id") != Some(&Value::Null)
+        }
     {
         return Err(Error::local(
             "The registered candidate differs from the staged release",
@@ -463,8 +533,6 @@ impl ExecutionContext<'_> {
             || original["run"]["share"] != self.share
             || original["submission"]["share"] != self.share
             || original["submission"]["version_id"] != self.version
-            || original["submission"]["entries"] != json!([])
-            || !empty_parameters(&original["submission"]["parameters"])
         {
             return Err(Error::local(
                 "Assignment does not match the pinned executable and input contract",
@@ -493,7 +561,46 @@ impl ExecutionContext<'_> {
                 return Ok(());
             }
             self.release.revalidate()?;
-            prepare_execution(&job, &current["submission"]["parameters"])?;
+            let submitted = &current["submission"];
+            let declaration = &self.release.manifest["inputs"];
+            let parameters =
+                crate::parameters::effective(&declaration["parameters"], &submitted["parameters"])
+                    .map_err(|_| {
+                        Error::local("Assignment parameters do not match the pinned declaration")
+                    })?;
+            if parameters != submitted["parameters"] {
+                return Err(Error::local("Assignment omitted effective parameters"));
+            }
+            let input = assigned_input(&declaration["files"], &submitted["entries"])?;
+            prepare_execution(&job, &parameters, |inputs| {
+                if let Some(input) = &input {
+                    let response = self
+                        .worker
+                        .request(Method::GET, &format!("/blobs/{}", input.blob))?
+                        .send(&[200])?;
+                    let headers = response.headers();
+                    if response.content_length() != Some(input.size)
+                        || headers
+                            .get("x-blob-sha256")
+                            .and_then(|value| value.to_str().ok())
+                            != Some(input.digest)
+                        || headers
+                            .get("content-type")
+                            .and_then(|value| value.to_str().ok())
+                            != Some("application/octet-stream")
+                    {
+                        return Err(Error::corruption());
+                    }
+                    let mut frozen = inputs.create_file(input.path, Mode::RUSR)?;
+                    let (size, digest) = copy_hashed(response.take(input.size + 1), &mut frozen)?;
+                    if size != input.size || digest != input.digest {
+                        return Err(Error::corruption());
+                    }
+                    frozen.sync_all()?;
+                    inputs.sync()?;
+                }
+                Ok(())
+            })?;
             let mut intent = json!({"schema_version": 1, "run_id": run_id, "assignment_id": assignment_id,
                 "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent"});
             job.write_json("launch.json", &intent)?;
@@ -502,6 +609,7 @@ impl ExecutionContext<'_> {
             if current["assignment_id"] != assignment_id
                 || current["run"]["run_id"] != run_id
                 || current["digest"] != self.release.digest
+                || current["submission"] != job.json("assignment.json")?["submission"]
             {
                 return Err(Error::local("The assignment changed before launch"));
             }
@@ -648,29 +756,397 @@ impl ExecutionContext<'_> {
     }
 }
 
-fn prepare_execution(job: &Dir, parameters: &Value) -> Result<()> {
+struct AssignedInput<'a> {
+    path: &'a str,
+    blob: &'a str,
+    size: u64,
+    digest: &'a str,
+}
+
+fn assigned_input<'a>(slots: &Value, entries: &'a Value) -> Result<Option<AssignedInput<'a>>> {
+    let entries = entries
+        .as_array()
+        .ok_or_else(|| Error::local("Invalid assignment input inventory"))?;
+    let Some(entry) = entries.first() else {
+        let required = slots
+            .as_object()
+            .is_some_and(|slots| slots.values().any(|slot| slot["required"] != false));
+        return if required {
+            Err(Error::local("Assignment omitted a required input"))
+        } else {
+            Ok(None)
+        };
+    };
+    let path = required_string(entry, "path")?;
+    let digest = required_string(entry, "sha256")?;
+    let size = required_number(entry, "size")?;
+    if entries.len() != 1
+        || entry["kind"] != "file"
+        || !slots
+            .as_object()
+            .is_some_and(|slots| slots.contains_key(path))
+        || path.contains('/')
+        || size > FILE_LIMIT
+        || digest.len() != 64
+        || !local::lower_hex(digest)
+        || !entry.as_object().is_some_and(|entry| entry.len() == 5)
+    {
+        return Err(Error::local(
+            "Assignment input does not match the pinned declaration",
+        ));
+    }
+    local::portable(path)?;
+    Ok(Some(AssignedInput {
+        path,
+        blob: required_id(entry, "blob_id")?,
+        size,
+        digest,
+    }))
+}
+
+fn prepare_execution(
+    job: &Dir,
+    parameters: &Value,
+    fill: impl FnOnce(&Dir) -> Result<()>,
+) -> Result<()> {
     if job.stat("execution")?.is_some() {
         return Err(Error::local(
             "Execution directory already exists without a launch record",
         ));
     }
     let staging = job.mkdir(".prepare")?;
-    let inputs = staging.mkdir("inputs")?;
-    inputs.write_new("parameters.json", &canonical(parameters)?, Mode::RUSR)?;
-    staging.mkdir("outputs")?;
-    staging.mkdir("work")?;
-    let logs = staging.mkdir("logs")?;
-    logs.write_new("stdout", b"", PRIVATE)?;
-    logs.write_new("stderr", b"", PRIVATE)?;
-    staging.mkdir("state")?;
-    job.rename(".prepare", job, "execution")
+    let result = (|| {
+        let inputs = staging.mkdir("inputs")?;
+        inputs.write_new("parameters.json", &canonical(parameters)?, Mode::RUSR)?;
+        fill(&inputs)?;
+        staging.mkdir("outputs")?;
+        staging.mkdir("work")?;
+        let logs = staging.mkdir("logs")?;
+        logs.write_new("stdout", b"", PRIVATE)?;
+        logs.write_new("stderr", b"", PRIVATE)?;
+        staging.mkdir("state")?;
+        job.rename(".prepare", job, "execution")
+    })();
+    if result.is_err() && job.stat(".prepare")?.is_some() {
+        std::fs::remove_dir_all(&staging.path)?;
+        job.sync()?;
+    }
+    result
+}
+
+fn local_program(release: &Release, tree: &Dir, id: &str) -> Result<Command> {
+    let logs = tree.child("logs")?;
+    let stdout = logs.append_file("stdout")?;
+    let stderr = logs.append_file("stderr")?;
+    let mut launch = release
+        .runtime
+        .command(&release.dir.path.join(&release.entrypoint))?;
+    launch
+        .arg(tree.path.join("inputs"))
+        .arg(tree.path.join("outputs"))
+        .current_dir(tree.path.join("work"))
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .env_clear()
+        .env("TOOL_RUN_ID", id)
+        .env("TOOL_RUN_DIR", &tree.path)
+        .env("TOOL_MODEL_DIR", &release.dir.path)
+        .env("HOME", &tree.path)
+        .env("PATH", "/usr/bin:/bin");
+    Ok(launch)
+}
+
+struct TrialClock {
+    started: Instant,
+    started_at: OffsetDateTime,
+    deadline: OffsetDateTime,
+    budget: Duration,
+}
+
+impl TrialClock {
+    fn new(budget: Duration) -> Self {
+        let started = Instant::now();
+        let started_at = OffsetDateTime::now_utc();
+        Self {
+            started,
+            started_at,
+            deadline: started_at + budget,
+            budget,
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        self.check_at(Instant::now(), OffsetDateTime::now_utc())
+    }
+
+    fn check_at(&self, monotonic: Instant, utc: OffsetDateTime) -> Result<()> {
+        if monotonic.duration_since(self.started) >= self.budget || utc >= self.deadline {
+            return Err(Error::new(
+                1,
+                "smoke_test_timeout",
+                "The staged smoke trial exceeded its deadline",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn smoke_trial(
+    home: &Dir,
+    release: &Release,
+    id: &str,
+    already_active: bool,
+    worker: &Worker,
+    interrupted: &AtomicBool,
+) -> Result<Value> {
+    let attestation = json!({"trial_id": id, "digest": release.digest, "outcome": "passed"});
+    let job = home.ensure("trials")?.ensure(id)?;
+    let _lock = job.lock("trial.lock")?;
+    if job.stat("trial.json")?.is_some() {
+        let record = job.json("trial.json")?;
+        if record["trial_id"] == id
+            && record["digest"] == release.digest
+            && record["state"] == "passed"
+        {
+            return Ok(attestation);
+        }
+        return Err(Error::local(
+            "The previous smoke trial has no reusable passing result. Its original evidence was retained.",
+        ));
+    }
+    if already_active {
+        return Err(Error::local(
+            "The published staged release has no local passing smoke trial",
+        ));
+    }
+    release.revalidate()?;
+    let fixture = publication::smoke_fixture(&release.dir, &release.manifest)?
+        .ok_or_else(|| Error::local("A trial registration omitted its staged fixture"))?;
+    prepare_execution(&job, &fixture.parameters, |inputs| {
+        for name in fixture.inputs.names()? {
+            if name == "parameters.json" {
+                continue;
+            }
+            let source = fixture.inputs.file(&name)?;
+            let original = fixture
+                .inputs
+                .stat(&name)?
+                .ok_or_else(|| Error::local("A staged fixture file disappeared"))?;
+            let limit = u64::try_from(original.st_size)
+                .ok()
+                .filter(|size| *size <= FILE_LIMIT)
+                .ok_or_else(|| {
+                    Error::invalid("A staged fixture file exceeds the supported size")
+                })?;
+            let mut destination = inputs.create_file(&name, Mode::RUSR)?;
+            let evidence = copy_hashed(source.take(limit + 1), &mut destination)?;
+            destination.sync_all()?;
+            if evidence.0 != limit
+                || copy_hashed(inputs.file(&name)?, std::io::sink())? != evidence
+                || !fixture
+                    .inputs
+                    .stat(&name)?
+                    .is_some_and(|after| local::same_file(&original, &after))
+            {
+                return Err(Error::local("Staged smoke input changed during copying"));
+            }
+        }
+        inputs.sync()
+    })?;
+    let tree = job.child("execution")?;
+    let mut launch = local_program(release, &tree, id)?;
+    worker.validity()?.check()?;
+    if interrupted.load(Ordering::Acquire) {
+        return Err(Error::new(
+            130,
+            "interrupted",
+            "Sharing was interrupted before the staged smoke trial",
+        ));
+    }
+    let clock = TrialClock::new(fixture.budget);
+    let started_at = clock
+        .started_at
+        .format(&Rfc3339)
+        .map_err(|_| Error::local("Invalid smoke start time"))?;
+    let deadline = clock
+        .deadline
+        .format(&Rfc3339)
+        .map_err(|_| Error::local("Invalid smoke deadline"))?;
+    let mut record = json!({"schema_version": 1, "trial_id": id, "digest": release.digest,
+        "workspace": tree.path, "started_at": started_at, "deadline": deadline, "state": "intent"});
+    job.write_json("trial.json", &record)?;
+    let check = || {
+        clock.check()?;
+        if interrupted.load(Ordering::Acquire) {
+            return Err(Error::new(
+                130,
+                "interrupted",
+                "Sharing was interrupted during the staged smoke trial",
+            ));
+        }
+        worker.validity()?.check()
+    };
+    let result = (|| {
+        check()?;
+        let mut child = launch
+            .spawn()
+            .map_err(|_| Error::local("Could not launch the staged smoke trial"))?;
+        let execution = wait_for_trial(&mut child, &check);
+        if execution.is_err() && child.try_wait().map_err(|_| unknown_trial())?.is_none() {
+            terminate_trial(&mut child)?;
+        }
+        execution?;
+        let logs = tree.child("logs")?;
+        logs.file("stdout")?.sync_all()?;
+        logs.file("stderr")?.sync_all()?;
+        let outputs = tree.child("outputs")?;
+        compare_smoke_outputs(
+            &fixture.expected,
+            &outputs,
+            &release.manifest["outputs"],
+            &check,
+        )?;
+        check()
+    })();
+    let state = match &result {
+        Ok(()) => "passed",
+        Err(error) if error.code == "smoke_test_timeout" => "timed_out",
+        Err(error) if error.code == "interrupted" => "interrupted",
+        Err(error) if error.code == "trial_unknown" => "unknown",
+        Err(_) => "failed",
+    };
+    record["state"] = json!(state);
+    record["finished_at"] = json!(local::now()?);
+    job.write_json("trial.json", &record)?;
+    if result.is_ok()
+        && let Err(error) = clock.check()
+    {
+        record["state"] = json!("timed_out");
+        job.write_json("trial.json", &record)?;
+        return Err(error);
+    }
+    result?;
+    Ok(attestation)
+}
+
+fn wait_for_trial(child: &mut Child, check: &impl Fn() -> Result<()>) -> Result<()> {
+    loop {
+        check()?;
+        if let Some(status) = child.try_wait().map_err(|_| {
+            Error::new(
+                1,
+                "trial_unknown",
+                "Could not establish the staged smoke process outcome",
+            )
+        })? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    1,
+                    "smoke_test_failed",
+                    "The staged smoke program did not exit successfully",
+                ))
+            };
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn unknown_trial() -> Error {
+    Error::new(
+        1,
+        "trial_unknown",
+        "Could not establish the staged smoke process outcome",
+    )
+}
+
+fn terminate_trial(child: &mut Child) -> Result<()> {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    let group = Pid::from_raw(i32::try_from(child.id()).map_err(|_| unknown_trial())?)
+        .ok_or_else(unknown_trial)?;
+    match kill_process_group(group, Signal::TERM) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(_) => return Err(unknown_trial()),
+    }
+    let grace = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < grace {
+        if child.try_wait().map_err(|_| unknown_trial())?.is_some() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    match kill_process_group(group, Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(_) => return Err(unknown_trial()),
+    }
+    child.wait().map_err(|_| unknown_trial())?;
+    Ok(())
+}
+
+fn compare_smoke_outputs(
+    expected: &Dir,
+    actual: &Dir,
+    slots: &Value,
+    check: &impl Fn() -> Result<()>,
+) -> Result<()> {
+    check()?;
+    let expected_names = publication::file_tree(expected, slots, false)?;
+    let actual_names = actual.names()?;
+    if let Some(path) = expected_names
+        .iter()
+        .find(|name| !actual_names.contains(name))
+        .or_else(|| {
+            actual_names
+                .iter()
+                .find(|name| !expected_names.contains(name))
+        })
+    {
+        return Err(smoke_mismatch(path));
+    }
+    publication::file_tree(actual, slots, false)?;
+    let mut reference = [0; 65536];
+    let mut computed = [0; 65536];
+    for name in expected_names {
+        let mut wanted = expected.file(&name)?;
+        let mut made = actual.file(&name)?;
+        let size = wanted.metadata()?.len();
+        if made.metadata()?.len() != size {
+            return Err(smoke_mismatch(&name));
+        }
+        let mut remaining = size;
+        while remaining != 0 {
+            check()?;
+            let chunk = remaining.min(reference.len() as u64) as usize;
+            wanted.read_exact(&mut reference[..chunk])?;
+            made.read_exact(&mut computed[..chunk])?;
+            if reference[..chunk] != computed[..chunk] {
+                return Err(smoke_mismatch(&name));
+            }
+            remaining -= chunk as u64;
+        }
+        if wanted.read(&mut reference[..1])? != 0 || made.read(&mut computed[..1])? != 0 {
+            return Err(smoke_mismatch(&name));
+        }
+    }
+    check()
+}
+
+fn smoke_mismatch(path: &str) -> Error {
+    Error::new(
+        1,
+        "smoke_test_mismatch",
+        "The staged smoke trial's output differs from its expected fixture",
+    )
+    .with_details(json!({"path": path}))
 }
 
 pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     validity.check()?;
     let job = Dir::open(job, false)?;
     let _singleton = job.lock("supervisor.lock")?;
-    let root = Dir::open(release, false)?;
     let mut journal = job.json("launch.json")?;
     let id = required_id(&journal, "run_id")?.to_owned();
     let digest = required_string(&journal, "digest")?.to_owned();
@@ -679,36 +1155,29 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     if journal["schema_version"] != 1
         || journal["state"] != "intent"
         || job.path.file_name().and_then(|name| name.to_str()) != Some(&id)
-        || root.path.file_name().and_then(|name| name.to_str()) != Some(&digest)
+        || release.file_name().and_then(|name| name.to_str()) != Some(&digest)
     {
         return Err(Error::local("No matching durable local launch intent"));
     }
+    let releases = Dir::open(
+        release
+            .parent()
+            .ok_or_else(|| Error::local("Missing release state"))?,
+        false,
+    )?;
+    let release = Release::open(&releases, &digest)?;
+    if release.entrypoint != entry {
+        return Err(Error::local(
+            "The launch intent identifies a different staged entrypoint",
+        ));
+    }
     let tree = job.child("execution")?;
     let logs = tree.child("logs")?;
-    let work = tree.child("work")?;
-    let inputs = tree.child("inputs")?;
-    let outputs = tree.child("outputs")?;
-    let stdout = logs.append_file("stdout")?;
-    let stderr = logs.append_file("stderr")?;
+    let mut launch = local_program(&release, &tree, &id)?;
     journal["state"] = json!("spawning");
     journal["supervisor_pid"] = json!(process::id());
     job.write_json("launch.json", &journal)?;
     let began = local::now()?;
-    let mut launch = Command::new(root.path.join(&entry));
-    launch
-        .arg(&inputs.path)
-        .arg(&outputs.path)
-        .current_dir(&work.path)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
-        .env_clear()
-        .env("TOOL_RUN_ID", &id)
-        .env("TOOL_RUN_DIR", &tree.path)
-        .env("TOOL_MODEL_DIR", &root.path)
-        .env("HOME", &tree.path)
-        .env("PATH", "/usr/bin:/bin");
     validity.check()?;
     match launch.spawn() {
         Ok(mut process) => {
@@ -838,7 +1307,12 @@ fn publish_outputs(
         let assigned = required_id(assignment, "assignment_id")?;
         let reservation = json!({"target": {"kind": "output", "run_id": run, "assignment_id": assigned}, "size": size, "sha256": sha256});
         let key = saved_key(&uploads, &format!("{index}.json"), &reservation)?;
-        let blob = publish_file(worker, &key, &reservation, snapshot)?;
+        let blob = publish_file(
+            |method, path| worker.request(method, path),
+            &key,
+            &reservation,
+            snapshot,
+        )?;
         total += size;
         entries.push(
             json!({"path": name, "kind": "file", "size": size, "sha256": sha256, "blob_id": blob}),
@@ -881,14 +1355,13 @@ fn snapshot_output(
     Ok(Some((snapshot, size, sha256)))
 }
 
-fn publish_file(
-    worker: &Worker,
+pub fn publish_file(
+    request: impl Fn(Method, &str) -> Result<net::Request>,
     key: &str,
     reservation: &Value,
     mut source: impl Read,
 ) -> Result<String> {
-    let upload = worker
-        .request(Method::POST, "/uploads")?
+    let upload = request(Method::POST, "/uploads")?
         .key(key)
         .value(reservation)?
         .json(&[201])?;
@@ -899,7 +1372,7 @@ fn publish_file(
         || upload["part_size"] != PART_SIZE
     {
         return Err(Error::local(
-            "The service reserved a different output fingerprint",
+            "The service reserved a different file fingerprint",
         ));
     }
     let mut remaining = required_number(reservation, "size")?;
@@ -909,29 +1382,25 @@ fn publish_file(
         let mut bytes = vec![0; size];
         source.read_exact(&mut bytes)?;
         let digest = hash(&bytes);
-        let reply = worker
-            .request(Method::PUT, &format!("/uploads/{upload_id}/parts/{part}"))?
+        let reply = request(Method::PUT, &format!("/uploads/{upload_id}/parts/{part}"))?
             .part(bytes, &digest)
             .json(&[200])?;
         if reply["part"] != part || reply["size"] != size || reply["sha256"] != digest {
             return Err(Error::local(
-                "The service did not acknowledge the exact output part",
+                "The service did not acknowledge the exact file part",
             ));
         }
         part += 1;
         remaining -= size as u64;
     }
-    let mut verified = worker
-        .request(Method::POST, &format!("/uploads/{upload_id}/complete"))?
-        .json(&[200, 202])?;
+    let mut verified =
+        request(Method::POST, &format!("/uploads/{upload_id}/complete"))?.json(&[200, 202])?;
     for _ in 0..100 {
         if verified["state"] == "verified" {
             break;
         }
         thread::sleep(Duration::from_millis(200));
-        verified = worker
-            .request(Method::GET, &format!("/uploads/{upload_id}"))?
-            .json(&[200])?;
+        verified = request(Method::GET, &format!("/uploads/{upload_id}"))?.json(&[200])?;
     }
     if verified["state"] != "verified"
         || verified["size"] != reservation["size"]
@@ -940,7 +1409,7 @@ fn publish_file(
         || verified["blob_id"] != blob_id
     {
         return Err(Error::local(
-            "The service did not verify the exact output object",
+            "The service did not verify the exact file object",
         ));
     }
     Ok(blob_id.to_owned())
@@ -949,6 +1418,93 @@ fn publish_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoke_budget_includes_the_byte_comparison() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let home = parent.mkdir(&local::unique()).unwrap();
+        let project = home.mkdir("project").unwrap();
+        let releases = home.mkdir("releases").unwrap();
+        let mut manifest = local::decode(include_bytes!(
+            "../../../spec/examples/hello-world/author/publication.json"
+        ))
+        .unwrap();
+        manifest["smoke_test"] = json!("examples/smoke");
+        project.write_json("publication.json", &manifest).unwrap();
+        project
+            .write_new("run", b"#!/bin/sh\n", PRIVATE | Mode::XUSR)
+            .unwrap();
+        let fixture = project.mkdir("examples").unwrap().mkdir("smoke").unwrap();
+        fixture.mkdir("inputs").unwrap();
+        let expected = fixture.mkdir("expected").unwrap();
+        let bytes = b"Hello, world!\n";
+        expected.write_new("hello.txt", bytes, PRIVATE).unwrap();
+        let actual = home.mkdir("actual").unwrap();
+        actual.write_new("hello.txt", bytes, PRIVATE).unwrap();
+
+        let original = publication::stage(&project, &releases).unwrap();
+        manifest["smoke_test_timeout_seconds"] = json!(300);
+        project.write_json("publication.json", &manifest).unwrap();
+        let override_release = publication::stage(&project, &releases).unwrap();
+        assert_ne!(original.digest, override_release.digest);
+
+        for (release, budget) in [(&original, 120), (&override_release, 300)] {
+            let tested = publication::smoke_fixture(&release.dir, &release.manifest)
+                .unwrap()
+                .unwrap();
+            assert_eq!(tested.budget, Duration::from_secs(budget));
+            let clock = TrialClock::new(tested.budget);
+            let elapsed = Duration::from_secs(240);
+            let calls = std::cell::Cell::new(0);
+            let controlled = || {
+                let step = calls.get();
+                calls.set(step + 1);
+                let elapsed = if step < 2 { Duration::ZERO } else { elapsed };
+                clock.check_at(clock.started + elapsed, clock.started_at + elapsed)
+            };
+            let result = compare_smoke_outputs(
+                &tested.expected,
+                &actual,
+                &release.manifest["outputs"],
+                &controlled,
+            );
+            assert_eq!(calls.get(), 3);
+            if budget == 120 {
+                assert_eq!(result.unwrap_err().code, "smoke_test_timeout");
+                assert!(
+                    clock
+                        .check_at(
+                            clock.started + Duration::from_secs(119),
+                            clock.deadline - Duration::from_secs(1)
+                        )
+                        .is_ok()
+                );
+                assert_eq!(
+                    clock
+                        .check_at(clock.started + Duration::from_secs(120), clock.deadline)
+                        .unwrap_err()
+                        .code,
+                    "smoke_test_timeout"
+                );
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+
+        let error = |actual: &Dir| {
+            compare_smoke_outputs(&expected, actual, &manifest["outputs"], &|| Ok(())).unwrap_err()
+        };
+        actual.write_new("extra.txt", b"extra", PRIVATE).unwrap();
+        assert_eq!(error(&actual).details["path"], "extra.txt");
+        actual.remove_file("extra.txt").unwrap();
+        actual.remove_file("hello.txt").unwrap();
+        actual
+            .write_new("hello.txt", b"Hello, world!\r\n", PRIVATE)
+            .unwrap();
+        assert_eq!(error(&actual).details["path"], "hello.txt");
+        std::fs::remove_dir_all(&home.path).unwrap();
+    }
 
     #[test]
     fn active_release_requires_the_original_registration() {
