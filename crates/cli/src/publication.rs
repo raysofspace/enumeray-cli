@@ -18,6 +18,7 @@ pub struct Release {
     pub digest: String,
     pub manifest: Value,
     pub entrypoint: String,
+    pub entrypoint_fingerprint: (u64, String),
     pub runtime: Runtime,
 }
 
@@ -40,6 +41,7 @@ impl Release {
             digest: prepared.digest,
             manifest: prepared.manifest,
             entrypoint: prepared.entrypoint,
+            entrypoint_fingerprint: prepared.entrypoint_fingerprint,
             runtime: prepared.runtime,
         })
     }
@@ -87,6 +89,7 @@ pub fn stage(project: &Dir, releases: &Dir) -> Result<Release> {
             digest: prepared.digest,
             manifest: prepared.manifest,
             entrypoint: prepared.entrypoint,
+            entrypoint_fingerprint: prepared.entrypoint_fingerprint,
             runtime: prepared.runtime,
         })
     })();
@@ -101,6 +104,7 @@ struct Prepared {
     digest: String,
     manifest: Value,
     entrypoint: String,
+    entrypoint_fingerprint: (u64, String),
     runtime: Runtime,
 }
 
@@ -131,13 +135,16 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
     {
         return Err(Error::local("The publication changed during staging"));
     }
-    if !walk.entries.get(&entrypoint).is_some_and(|entry| {
-        entry["kind"] == "file" && (runtime != Runtime::Executable || entry["executable"] == true)
-    }) {
-        return Err(Error::invalid(
+    let entry = walk.entries.get(&entrypoint)
+        .filter(|entry| entry["kind"] == "file"
+            && (runtime != Runtime::Executable || entry["executable"] == true))
+        .ok_or_else(|| Error::invalid(
             "The entrypoint must be a staged regular file, executable without a declared runtime",
-        ));
-    }
+        ))?;
+    let entrypoint_fingerprint = (
+        local::required_number(entry, "size")?,
+        required_string(entry, "sha256")?.to_owned(),
+    );
     if let Some(target) = target {
         target.write_new("publication.json", &original, Mode::RUSR)?;
     }
@@ -149,6 +156,7 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
         digest,
         manifest,
         entrypoint,
+        entrypoint_fingerprint,
         runtime,
     })
 }

@@ -860,7 +860,7 @@ impl LocalProgram<'_> {
             || !same_directory(&release, &self.release.dir)?
             || !local::same_file(
                 &self.entry_identity,
-                &entrypoint_identity(&release, &self.release.entrypoint)?,
+                &entrypoint_identity(&open_entrypoint(&release, &self.release.entrypoint)?)?,
             )
             || !self.tree.is_bound_to(&job, "execution")?
             || !self.inputs.is_bound_to(self.tree, "inputs")?
@@ -884,18 +884,39 @@ fn same_directory(left: &Dir, right: &Dir) -> Result<bool> {
     Ok((left.st_dev, left.st_ino) == (right.st_dev, right.st_ino))
 }
 
-fn entrypoint_identity(root: &Dir, entrypoint: &str) -> Result<Stat> {
-    let file = if let Some((parent, name)) = entrypoint.rsplit_once('/') {
+fn open_entrypoint(root: &Dir, entrypoint: &str) -> Result<File> {
+    if let Some((parent, name)) = entrypoint.rsplit_once('/') {
         let mut components = parent.split('/');
         let mut dir = root.child(components.next().unwrap_or_default())?;
         for component in components {
             dir = dir.child(component)?;
         }
-        dir.file(name)?
+        dir.file(name)
     } else {
-        root.file(entrypoint)?
-    };
-    fstat(&file).map_err(|_| Error::local("Could not check the staged entrypoint"))
+        root.file(entrypoint)
+    }
+}
+
+fn entrypoint_identity(file: &File) -> Result<Stat> {
+    fstat(file).map_err(|_| Error::local("Could not check the staged entrypoint"))
+}
+
+fn verified_entrypoint(release: &Release) -> Result<Stat> {
+    let entrypoint = open_entrypoint(&release.dir, &release.entrypoint)?;
+    let before = entrypoint_identity(&entrypoint)?;
+    let limit = release.entrypoint_fingerprint.0.saturating_add(1);
+    let observed = copy_hashed((&entrypoint).take(limit), std::io::sink())?;
+    let after = entrypoint_identity(&entrypoint)?;
+    let current = entrypoint_identity(&open_entrypoint(&release.dir, &release.entrypoint)?)?;
+    if observed != release.entrypoint_fingerprint
+        || !local::same_file(&before, &after)
+        || !local::same_file(&before, &current)
+    {
+        return Err(Error::local(
+            "The staged entrypoint no longer matches the pinned release",
+        ));
+    }
+    Ok(before)
 }
 
 fn local_program<'a>(
@@ -904,7 +925,7 @@ fn local_program<'a>(
     tree: &'a Dir,
     id: &str,
 ) -> Result<LocalProgram<'a>> {
-    let entry_identity = entrypoint_identity(&release.dir, &release.entrypoint)?;
+    let entry_identity = verified_entrypoint(release)?;
     let inputs = tree.child("inputs")?;
     let outputs = tree.child("outputs")?;
     let work = tree.child("work")?;
@@ -1105,6 +1126,13 @@ fn smoke_trial(
         job.write_json("trial.json", &record)?;
     }
     result?;
+    if !saved_trial_pass(&job, id, &release.digest)? {
+        return Err(Error::new(
+            1,
+            "trial_unknown",
+            "The finished smoke trial proof is missing",
+        ));
+    }
     Ok(attestation)
 }
 
@@ -1113,31 +1141,33 @@ fn saved_trial_pass(job: &Dir, id: &str, digest: &str) -> Result<bool> {
         return Ok(false);
     }
     let record = job.json("trial.json")?;
-    let time = |key| -> Result<_> {
-        OffsetDateTime::parse(required_string(&record, key)?, &Rfc3339)
-            .map_err(|_| Error::local("The saved smoke trial timeline is invalid"))
-    };
     if record["schema_version"] == 1
         && record["trial_id"] == id
         && record["digest"] == digest
         && record["state"] == "passed"
         && record["workspace"] == json!(job.path.join("execution"))
         && record["durably_confirmed_at"].is_string()
+        && timely_trial_pass(&record, trial_timestamp(&record, "durably_confirmed_at")?)?
     {
-        let finished_at = time("finished_at")?;
-        let confirmed_at = time("durably_confirmed_at")?;
-        if time("started_at")? <= finished_at
-            && finished_at <= confirmed_at
-            && confirmed_at < time("deadline")?
-        {
-            return Ok(true);
-        }
+        return Ok(true);
     }
     Err(Error::new(
         1,
         "trial_unknown",
         "The previous smoke trial has no confirmed passing result. Its original evidence was retained.",
     ))
+}
+
+fn trial_timestamp(record: &Value, key: &str) -> Result<OffsetDateTime> {
+    OffsetDateTime::parse(required_string(record, key)?, &Rfc3339)
+        .map_err(|_| Error::local("The saved smoke trial timeline is invalid"))
+}
+
+fn timely_trial_pass(record: &Value, confirmed_at: OffsetDateTime) -> Result<bool> {
+    let finished_at = trial_timestamp(record, "finished_at")?;
+    Ok(trial_timestamp(record, "started_at")? <= finished_at
+        && finished_at <= confirmed_at
+        && confirmed_at < trial_timestamp(record, "deadline")?)
 }
 
 fn persist_trial_pass(
@@ -1162,11 +1192,11 @@ fn persist_trial_pass(
     record["state"] = json!("passed");
     sync(record)?;
     let confirmed_at = confirm()?;
-    if confirmed_at < finished_at {
+    if !timely_trial_pass(record, confirmed_at)? {
         return Err(Error::new(
             1,
             "trial_unknown",
-            "The smoke trial clock moved during proof confirmation",
+            "The smoke trial timeline could not confirm a timely pass",
         ));
     }
     let encoded = confirmed_at
@@ -1658,6 +1688,43 @@ mod tests {
     }
 
     #[test]
+    fn smoke_trial_clock_rollback_leaves_no_confirmed_proof() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let id = local::unique();
+        let digest = hash(b"staged fixture");
+        let clock = TrialClock::new(Duration::from_secs(120));
+        let mut record = json!({
+            "schema_version": 1, "trial_id": id, "digest": digest, "state": "intent",
+            "workspace": job.path.join("execution"),
+            "started_at": clock.started_at.format(&Rfc3339).unwrap(),
+            "deadline": clock.deadline.format(&Rfc3339).unwrap(),
+        });
+        let finished_at = clock.started_at - Duration::from_secs(10);
+        let confirmed_at = clock.started_at - Duration::from_secs(8);
+        let failed = persist_trial_pass(&job, &mut record, finished_at, || {
+            clock.check_at(clock.started + Duration::from_secs(8), confirmed_at)?;
+            Ok(confirmed_at)
+        });
+        assert_eq!(failed.unwrap_err().code, "trial_unknown");
+        assert_eq!(job.json("trial.json").unwrap()["state"], "passed");
+        assert!(
+            job.json("trial.json")
+                .unwrap()
+                .get("durably_confirmed_at")
+                .is_none()
+        );
+        assert_eq!(
+            saved_trial_pass(&job, &id, &digest).unwrap_err().code,
+            "trial_unknown"
+        );
+        std::fs::remove_dir_all(&job.path).unwrap();
+    }
+
+    #[test]
     fn smoke_trial_requires_descendants_to_leave_the_process_group() {
         let temp = std::env::temp_dir().canonicalize().unwrap();
         let home = Dir::open(&temp, false)
@@ -1781,6 +1848,26 @@ mod tests {
             .rename("replacement", &release.dir, "run")
             .unwrap();
         assert!(swapped_entrypoint.spawn().is_err());
+        let substituted = b"#!/bin/sh\nprintf forged > \"$2/hello.txt\"\n";
+        assert_eq!(script.len(), substituted.len());
+        assert_ne!(script, substituted);
+        // Keep the already verified Release, but substitute same-sized
+        // bytes before building the shared trial/assignment launch command.
+        release
+            .dir
+            .write_new("replacement", substituted, PRIVATE | Mode::XUSR)
+            .unwrap();
+        release
+            .dir
+            .rename("replacement", &release.dir, "run")
+            .unwrap();
+        let error = local_program(&release, &job, &tree, &local::unique())
+            .err()
+            .expect("staged replacement cannot supply a new baseline");
+        assert_eq!(
+            error.message,
+            "The staged entrypoint no longer matches the pinned release"
+        );
         assert!(tree.child("outputs").unwrap().names().unwrap().is_empty());
         assert!(outside.names().unwrap().is_empty());
         std::fs::remove_dir_all(&home.path).unwrap();
