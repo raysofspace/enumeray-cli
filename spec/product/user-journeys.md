@@ -1,6 +1,9 @@
 # User journeys
 
-The working examples live in [examples](../examples/README.md). Commands in this document describe the target CLI. Each person uses a separate account and local directory. Replace uppercase arguments with the actual values. Sign in once per account with `enumeray auth login` against the same service.
+The working examples live in [examples](../examples/README.md). Commands in this document describe the target CLI. Each person uses a separate account and local directory. Replace uppercase arguments with the actual values. Sign in with `enumeray auth login` against the same service. First sign-in
+creates the account after the issuer verifies the identity and address.
+Lee can sign in as soon as the invitation arrives, then redeem it with the
+ordinary submission or acceptance command. [Account protocol](../interfaces/api.md#self-service-account)
 
 ## Offer a private tool
 

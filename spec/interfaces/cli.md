@@ -39,7 +39,7 @@ access revoke SHARE EMAIL
 
 Uppercase terms stand for a single shell argument. Brackets mean optional and `...` permits repetition. Only `--set` repeats. Support both `--option VALUE` and `--option=VALUE`. Options may follow positionals. `--` ends option parsing. Reject duplicate singleton options, conflicting modes, unknown flags, missing values, surplus arguments and absent commands with exit 2. No prefix matching. All commands accept `-h` or `--help` without authentication or filesystem mutation. `--version` prints the installed CLI version and supported API major.
 
-Global `-C DIR` selects an existing directory before resolving relative command paths. Default is the caller's current directory. `--json` selects the [automation contract](#automation). Both global flags work before or after a subcommand. Normal commands need no confirmation after sign-in. Never infer a different account or origin from an argument.
+Global `-C DIR` selects an existing directory before resolving relative command paths. Resolve a relative `DIR` against the caller's current directory, which is also the default when `-C` is omitted. `--json` selects the [automation contract](#automation). Both global flags work before or after a subcommand. Normal commands need no confirmation after sign-in. Never infer a different account or origin from an argument.
 
 * `SHARE` is the opaque reference printed on activation, e.g. `sh_0123456789abcdef0123456789abcdef`. A display name, path or URL cannot select a share.
 * `VERSION_ID` is a canonical lower-case UUID such as the `version_id` reported by `describe`. Reject an invalid ID as an invocation error.
@@ -301,8 +301,10 @@ With a service run ID, read `GET /runs/{run_id}/logs` from any directory
 without using a workspace record. Apply the same submitter authorization
 through retention, including after grant revocation.
 
-Replay retained bytes in service order. Default `--stream all` forwards
-stdout and stderr separately, with diagnostics clearly distinguished. The
+Replay retained logs in service order. Default `--stream all` forwards
+stdout and stderr separately, with diagnostics clearly distinguished.
+Use [terminal-safe rendering](../behaviour/logging.md#rendering-and-bounded-json)
+for a terminal destination and preserve raw bytes on redirected streams. The
 other selectors emit only the selected stream to its corresponding descriptor.
 Without `--follow`, drain through the initial high-water mark. `--follow`
 continues until the service reports that the retained history is closed and
@@ -392,7 +394,7 @@ acceptance and absolute destination on success.
 
 | Invocation | Effect |
 | --- | --- |
-| `auth login` | Perform device sign-in, save the protected credential, return verified account and service. |
+| `auth login` | Perform device sign-in, create or synchronize the verified account, save the protected credential, and return the account and service. |
 | `auth status` | Report the configured origin and current verified identity or signed-out state. Absent credentials are a successful signed-out observation. Invalid stored credentials or failed verification exit 1. |
 | `auth logout` | Clear the local session for this origin. Idempotent when absent. Report any remote revocation failure. |
 | `access invite SHARE EMAIL` | Owner creates one recipient-bound file under the current directory's private invitation folder and prints its path and expiry. |
@@ -402,7 +404,10 @@ acceptance and absolute destination on success.
 
 ## Automation
 
-Use UTF-8. Human progress and diagnostics go to stderr. Structured stdout uses one compact JSON object followed by LF for a finite operation, including `submit --wait`, `collect --wait` and `cancel --wait`. Only foreground `share`, `status --watch` and `logs --follow` use JSON Lines. Flush each live event immediately. Raw program streams never mix with structured output. Once `--json` is recognized, parse failures follow the same contract. Help and version are finite.
+Use UTF-8. Human progress and diagnostics go to stderr. Structured stdout uses one compact JSON object followed by LF for a finite operation, including `submit --wait`, `collect --wait` and `cancel --wait`. Only foreground `share`, `status --watch` and `logs --follow` use JSON Lines. Flush each live event immediately. Raw program streams never mix with structured output. Use the
+[terminal rendering and finite log spool rules](../behaviour/logging.md#rendering-and-bounded-json)
+for untrusted human-readable text and finite `logs --json`. Once `--json`
+is recognized, parse failures follow the same contract. Help and version are finite.
 
 Every record has `command` (command words separated by spaces), `event` and `data` (object). Finite commands use `result`, `pending`, `error` or `interrupted`. Live commands emit the listed events, then a final `result` on normal stream end or `error` / `interrupted` on failure or interruption when writable. A nonfatal `candidate_error` or `invitation_error` event during sharing carries the error fields and leaves the prior healthy loop active. A final `result` for a watch repeats the last status data. A final `result` for a log follower contains `closed: true` and the nullable `truncated_at` offset. Omit inapplicable optional fields. Paths are absolute local paths. Types with capitalized names refer to [OpenAPI components](openapi.yaml).
 

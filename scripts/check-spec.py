@@ -5,8 +5,9 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import yaml
 from jsonschema import Draft202012Validator as Validator, FormatChecker
@@ -53,24 +54,89 @@ def read_json(path):
         raise ValueError(f"{path}: {exc}") from exc
 
 
-def check_links(root):
-    files = {root / name for name in ("README.md", "AGENTS.md", "CONTRIBUTING.md")}
-    # Include top-level planning documents in a paired checkout as well.
-    files.update(root.glob("*.md"))
-    files.update((root / "spec").rglob("*.md"))
+FENCE = r"^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^ {0,3}(?P=fence)[ \t]*$"
+MARKDOWN = re.compile(FENCE + r"|\[[^\]]+\]\((?P<link>[^)\n]+)\)", re.M | re.S)
+PUBLIC_REPO = "/raysofspace/enumeray-cli"
+PUBLIC_LINK = re.compile(PUBLIC_REPO + r"/(?:blob|tree)/[^/]+(?:/(.+))?")
+
+
+def link_target(source, url, cli_pin):
+    if not url.scheme and not url.netloc:
+        return (source.parent / unquote(url.path)).resolve() if url.path else source
+    if cli_pin and url.netloc == "github.com":
+        match = PUBLIC_LINK.fullmatch(unquote(url.path))
+        if match:
+            target = (ROOT / (match[1] or "")).resolve()
+            require(target.is_relative_to(ROOT), f"Invalid public link in {source}: {url.geturl()}")
+            return target
+    return None
+
+
+def pinned_url(target, fragment, cli_pin):
+    kind = "tree" if target.is_dir() else "blob"
+    path = "" if target == ROOT else "/" + quote(target.relative_to(ROOT).as_posix())
+    anchor = f"#{fragment}" if fragment else ""
+    return f"https://github.com{PUBLIC_REPO}/{kind}/{cli_pin}{path}{anchor}"
+
+
+def check_links(root, *, cli_pin=None, public_links=None, update=False):
+    spec_files = set((root / "spec").rglob("*.md"))
+    files = set(root.glob("*.md")) | spec_files
+    archive = root / "archive/README.md"
+    if archive.is_file():
+        files.add(archive)
+    links = dict(public_links or {})
+    changes = {}
     for source in sorted(files):
-        prose = re.sub(r"^```.*?^```", "", source.read_text(), flags=re.S | re.M)
-        for link in re.findall(r"\[[^\]]+\]\(([^)]+)\)", prose):
+        outgoing = links[source] = set()
+
+        def rewrite(match):
+            link = match["link"]
+            if link is None:
+                return match[0]
             url = urlsplit(link)
-            if url.scheme in {"http", "https", "mailto"}:
-                continue
-            target = (source.parent / unquote(url.path)).resolve() if url.path else source
+            target = link_target(source, url, cli_pin)
+            if target is None:
+                return match[0]
             error = f"{source.relative_to(root)} has a broken link to {link}"
             require(target.is_relative_to(root) and target.exists(), error)
             if url.fragment:
-                headings = re.findall(r"^#{1,6} (.+)$", target.read_text(), re.M)
+                require(target.is_file(), error)
+                prose = re.sub(FENCE, "", target.read_text(), flags=re.M | re.S)
+                headings = re.findall(r"^#{1,6} (.+)$", prose, re.M)
                 anchors = {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-") for h in headings}
+                anchors.update(re.findall(r'<a\b[^>]*\b(?:id|name)="([^"]+)"', prose, re.I))
                 require(unquote(url.fragment) in anchors, error)
+            outgoing.add(target)
+            if cli_pin and target.is_relative_to(ROOT):
+                pinned = pinned_url(target, url.fragment, cli_pin)
+                require(update or pinned == link,
+                        f"{source.relative_to(root)} should link to the CLI pin: {pinned}")
+                start, end = match.span("link")
+                return match[0][:start - match.start()] + pinned + match[0][end - match.start():]
+            return match[0]
+
+        original = source.read_text()
+        revised = MARKDOWN.sub(rewrite, original)
+        if revised != original:
+            changes[source] = revised
+
+    reachable = set()
+    pending = [root / "spec/README.md"]
+    while pending:
+        source = pending.pop()
+        if source not in reachable:
+            reachable.add(source)
+            pending.extend(links.get(source, ()))
+    required = spec_files | (set(SPEC.rglob("*.md")) if cli_pin else set())
+    missing = ", ".join(str(source.relative_to(root)) for source in sorted(required - reachable))
+    require(not missing, f"Specification pages unreachable from spec/README.md: {missing}")
+    for source, revised in changes.items():
+        source.write_text(revised)
+    if update:
+        print(f"Updated pinned CLI links in {len(changes)} files")
+    print(f"Checked links and reachability for {len(required)} specification pages")
+    return links
 
 
 def check_features():
@@ -405,10 +471,26 @@ def check_meter(validators, components):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--links-root", type=Path, help="Also check a companion specification tree")
+    parser.add_argument("--update-companion-links", action="store_true",
+                        help="Rewrite companion links to its staged CLI pin")
     args = parser.parse_args()
-    check_links(ROOT)
+    if args.update_companion_links and args.links_root is None:
+        parser.error("--update-companion-links requires --links-root")
+    public_links = check_links(ROOT)
     if args.links_root:
-        check_links(args.links_root.resolve())
+        companion = args.links_root.resolve()
+        require(companion / "cli" == ROOT, "Use the companion's pinned CLI checkout")
+        cli_pin = subprocess.check_output(
+            ["git", "-C", str(companion), "rev-parse", "--verify", ":cli"], text=True
+        ).strip()
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        require(cli_pin == head, f"Expected staged CLI pin {cli_pin}, got {head}")
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT, text=True
+        )
+        require(not status, "Check links with a clean copy of the staged CLI pin")
+        check_links(companion, cli_pin=cli_pin, public_links=public_links,
+                    update=args.update_companion_links)
     check_features()
     validators, components = contracts()
     check_projects(validators)
