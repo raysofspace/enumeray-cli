@@ -3,6 +3,7 @@ mod auth;
 mod auth_store;
 mod local;
 mod net;
+mod parameters;
 mod publication;
 mod sharing;
 mod submission;

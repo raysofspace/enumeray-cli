@@ -503,23 +503,55 @@ pub fn empty_parameters(value: &Value) -> bool {
     value.as_object().is_some_and(Map::is_empty)
 }
 
-pub fn simple_contract(inputs: &Value) -> bool {
-    let declaration = &inputs["parameters"];
+pub fn input_contract(inputs: &Value) -> bool {
+    let Some(files) = inputs["files"].as_object() else {
+        return false;
+    };
     inputs.as_object().is_some_and(|item| item.len() == 2)
-        && empty_parameters(&inputs["files"])
-        && declaration["type"] == "object"
-        && declaration["additionalProperties"] == false
-        && empty_parameters(&declaration["properties"])
-        && (declaration.get("required").is_none()
-            || declaration["required"]
-                .as_array()
-                .is_some_and(Vec::is_empty))
-        && declaration.as_object().is_some_and(|item| {
-            item.keys().all(|name| {
-                matches!(
-                    name.as_str(),
-                    "type" | "additionalProperties" | "properties" | "required"
-                )
-            })
+        && crate::parameters::valid_declaration(&inputs["parameters"])
+        && files.len() <= 1
+        && files.iter().all(|(name, slot)| {
+            portable(name).is_ok()
+                && !name.contains('/')
+                && folded(name) != "parameters.json"
+                && slot.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(key, value)| match key.as_str() {
+                        "kind" => value == "file",
+                        "required" => value.is_boolean(),
+                        "label" => value.as_str().is_some_and(|text| {
+                            !text.trim().is_empty() && text.chars().count() <= 120
+                        }),
+                        "accept" => file_extensions(value),
+                        _ => false,
+                    })
+                })
         })
+}
+
+pub fn file_extensions(value: &Value) -> bool {
+    let Some(extensions) = value.as_array().filter(|items| !items.is_empty()) else {
+        return false;
+    };
+    let mut distinct = std::collections::BTreeSet::new();
+    extensions.iter().all(|extension| {
+        extension
+            .as_str()
+            .and_then(|extension| extension.strip_prefix('.'))
+            .is_some_and(|extension| {
+                extension
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                    && extension
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+                    && distinct.insert(extension)
+            })
+    })
+}
+
+pub fn simple_contract(inputs: &Value) -> bool {
+    input_contract(inputs)
+        && empty_parameters(&inputs["files"])
+        && empty_parameters(&inputs["parameters"]["properties"])
 }
