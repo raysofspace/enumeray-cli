@@ -80,9 +80,27 @@ promoting `collection` to `verified`.
 
 Write each update to a restricted sibling temporary file, flush and sync it, atomically rename and sync its parent. Rebuild the index from visible records. Incomplete staging directories can be quarantined before any network transfer. Missing transfer cache can be reconstructed by inspecting known reservations or rehashing local files. Losing `run.json` after possible acceptance is an identity failure. Report the damaged path, preserve evidence and recover the record from backup before retrying the submission.
 
-Export the verified tree as `DIR/outputs/` and a point-in-time copy of `DIR/run.json`. Never export credentials, journals or editable inputs. The record includes submitted parameters, file names, the accepted
-publisher identity and the pinned publication description. Protect the export
-as user data.
+### Exported run records
+
+Export the verified tree as `DIR/outputs/` with a point-in-time copy of the
+canonical record at `DIR/run.json`. The record includes submitted parameters,
+file names, the accepted publisher identity and the pinned publication
+description. Protect it as user data. Keep credentials, journals and
+editable inputs outside the export.
+
+Accept an existing export record only if it passes the normal schema and
+consistency checks with an accepted receipt and verified collection.
+Compare its parsed fields with the canonical record. Require equal
+canonical JSON for all fields other than `observation`, including service,
+account, local identity, receipt and frozen input record. Require the same
+non-null finalized `observation.result`, including completeness and entries.
+
+Compare the observations with the [revision rules](#merge-run-observations)
+as a compatibility check. At equal revisions their canonical JSON must
+match. At different revisions the newer one must preserve the older one's
+fixed facts. A valid snapshot may precede log closure and the recorded
+expiry. Use the existing snapshot for the export after [verifying its
+files](../behaviour/transfers.md#retry-a-workspace-export).
 
 ### Merge run observations
 

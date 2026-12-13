@@ -843,6 +843,19 @@ and require the 1 TiB effective limit.
 
 Break the second range, alter the saved prefix and resume. Reject a wrong Content-Range and digest. Restore correct bytes and complete without downloading verified files again. Race creation of a conflicting destination. Preserve its bytes, canonical output and receipt. After removal, export successfully.
 
+Export a terminal run's finalized result while log closure is pending.
+Save the exact output digests and the export's `run.json` bytes. Close logs
+and refresh the canonical run so it records the higher revision and expiry.
+Repeat `collect RUN --output DIR`. Require exit 0, the original export
+record byte for byte, and matching verified output bytes. Verify all
+retained entries without fetching matching blobs again. With a separate
+copy, remove one output entry and require the retry to restore it from
+the canonical bundle and preserve the export record. Repeat with a changed
+output file, an export from another run and a record with a different
+finalized result. Give the earlier snapshot the latest revision to exercise
+an equal-revision conflict. Require exit 1 and preserve each conflicting
+destination.
+
 On a waiting submission with a finalized result, block the download after
 one range is durably checkpointed. Let the wait budget expire. Require exit 3,
 the original receipt and no partially downloaded file at its final path.

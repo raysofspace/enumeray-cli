@@ -114,7 +114,9 @@ enumeray submit --name tree --wait
 enumeray collect tree --output export
 ```
 
-Set `RUN_DIR` to the printed path for `tree`. Confirm that `inputs/batch/nested/vacant/` and `outputs/digests/nested/vacant/` both exist there and are empty. Compare the exported output tree with the local bundle and check the exported receipt.
+Set `RUN_DIR` to the printed path for `tree`. Confirm that `inputs/batch/nested/vacant/` and `outputs/digests/nested/vacant/` both exist there and are empty. Compare the first export with the local bundle and its run record. On a
+later retry, a matching export keeps its original `run.json` even if log
+closure advances the local observation.
 
 ```sh
 test -d "$RUN_DIR/inputs/batch/nested/vacant"

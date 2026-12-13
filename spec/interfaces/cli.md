@@ -288,7 +288,13 @@ Store the pinned version's description in `run.json` as
 human collection output, including collection by run ID and waiting
 submission. Apply the normal exit status for an empty incomplete result.
 
-`--output DIR` additionally creates a separate export containing `DIR/outputs/` and `DIR/run.json`. The same conflict policy applies. A failed export preserves canonical collection. Repeating the command can complete the export. [Transfer rules](../behaviour/transfers.md)
+`--output DIR` additionally creates a separate export containing
+`DIR/outputs/` and `DIR/run.json`. A failed export preserves canonical
+collection. Repeating the command succeeds when the saved record matches
+the same run and finalized result and all retained outputs verify. Keep
+the saved point-in-time record when a later observation changes, for
+example after log closure. Report conflicting files or records with exit 1.
+[Export retry rules](../behaviour/transfers.md#retry-a-workspace-export)
 
 #### Collect one file
 

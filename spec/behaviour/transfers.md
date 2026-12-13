@@ -131,11 +131,26 @@ the usual immutable replay rules.
 
 ## Download, collect and export
 
-1. Validate the entire manifest before touching user paths. Reject links and duplicate, case-folding or file/directory conflicts in both the manifest and destination. Preflight existing files by size and **whole SHA-256**. Accept exact matches. Report a different existing file, including `run.json` in an export, without overwriting it. Preserve unrelated paths. No persistent progress markers inside returned directories.
+1. Validate the entire manifest before touching user paths. Reject links and duplicate, case-folding or file/directory conflicts in both the manifest and destination. Preflight existing output files by size and **whole SHA-256**. Accept exact matches and report other existing output files as conflicts. Validate an existing [export record](#retry-a-workspace-export) separately. Preserve unrelated paths. No persistent progress markers inside returned directories.
 2. Journal the expected digest, size, blob ID, target root identity, temporary file identity and durable verified byte ranges outside user data. Use a user-private temporary file on the destination filesystem. Sync bytes before advancing the journal. Keep a digest for every checkpointed range. After a crash rehash saved ranges, discard untrusted ranges and request only missing bytes. A malformed range, changed digest or unexpected full reply cannot be appended to a prefix.
-3. Require the exact full size and SHA-256, including for an existing file or resumed transfer. On mismatch quarantine or discard temporary bytes, report an integrity error and leave visible data untouched. Recheck destination parents by open handle and install atomically without replacement. If another writer won, accept only an independently reverified identical file. Sync the parent directory.
-4. For a full collection, recreate every directory entry and verify the resulting expected tree. A partial failure preserves already verified files and the outstanding journal. Mark the canonical record verified only after every entry is materialized. `--output` selects a distinct, non-overlapping root. Export from the verified bundle under the same rules and install the receipt last. An export failure does not invalidate canonical data.
+3. Require the exact full size and SHA-256 for each output file, including for an existing file or resumed transfer. On mismatch quarantine or discard temporary bytes, report an integrity error and leave visible data untouched. Recheck destination parents by open handle and install atomically without replacement. If another writer installed the output file first, accept only an independently reverified identical file. Sync the parent directory.
+4. For a full collection, recreate every directory entry and verify the resulting expected tree. A partial failure preserves already verified files and the outstanding journal. Mark the canonical record verified only after every entry is materialized. `--output` selects a distinct, non-overlapping root. Export from the verified bundle and [install the run record last](#retry-a-workspace-export). An export failure does not invalidate canonical data.
 5. Serialize concurrent collectors per run and destination. Advisory locks supplement exclusive file installation. A repeated collection rehashes existing files and never launches work. A conflicting local edit must be moved aside by its owner. No collection or export deletes remote bytes.
+
+### Retry a workspace export
+
+Under the run and destination locks, preflight the destination's
+`run.json` and every retained output path against the verified canonical
+bundle before writing to the destination. For an existing record, apply
+the [export record checks](../interfaces/workspace.md#exported-run-records).
+Reject an invalid or conflicting record with the normal file conflict.
+
+Reuse and reverify matching output files. Fill missing entries from the
+verified bundle under the usual no-replacement rules. Preserve a matching
+existing `run.json` as a point-in-time record and report success only after
+verifying the complete output tree. For a new export, install the record
+atomically after verifying the output tree. If another writer installs a
+record first, apply the same record and output checks to that destination.
 
 ### Recover a result by service run ID
 
