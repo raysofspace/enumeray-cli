@@ -79,7 +79,7 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
     let manifest = decode(&original)?;
     let (source, entrypoint) = validate(&manifest)?;
     let mut walk = Inventory {
-        device: root.identity()?.st_dev as u64,
+        root_identity: root.identity()?,
         entries: BTreeMap::new(),
         keys: BTreeSet::new(),
     };
@@ -227,7 +227,7 @@ fn validate_label(name: &str) -> Result<()> {
 }
 
 struct Inventory {
-    device: u64,
+    root_identity: Stat,
     entries: BTreeMap<String, Value>,
     keys: BTreeSet<String>,
 }
@@ -241,7 +241,7 @@ impl Inventory {
         let stat = root
             .stat(name)?
             .ok_or_else(|| Error::invalid("Declared source path does not exist"))?;
-        if stat.st_dev as u64 != self.device {
+        if stat.st_dev != self.root_identity.st_dev {
             return Err(Error::invalid("A source path crosses a mount"));
         }
         match (FileType::from_raw_mode(stat.st_mode), rest) {
