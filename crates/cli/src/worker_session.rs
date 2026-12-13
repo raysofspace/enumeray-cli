@@ -4,7 +4,9 @@ use crate::{Error, Result};
 use reqwest::Method;
 use rustix::time::{ClockId, clock_gettime};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -12,6 +14,10 @@ const LEASE_SECONDS: u64 = 60;
 const CREDENTIAL_SECONDS: u64 = 15 * 60;
 const ROTATION_MARGIN_SECONDS: u64 = 60;
 const CLOCK_MARGIN: Duration = Duration::from_secs(2);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const ROTATION_INTERVAL: Duration = Duration::from_secs(5);
+const ROTATION_LIMIT: Duration = Duration::from_secs(8);
+const ROTATION_REQUEST_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 pub struct Validity {
@@ -20,6 +26,13 @@ pub struct Validity {
 }
 
 impl Validity {
+    pub fn budget(duration: Duration) -> Self {
+        Self {
+            monotonic_ns: monotonic_ns().saturating_add(nanos(duration)),
+            expires_at: OffsetDateTime::now_utc() + duration,
+        }
+    }
+
     fn confirmed(start: u64, lifetime: u64, observed: &Value) -> Result<Self> {
         let expires_at = OffsetDateTime::parse(required_string(observed, "expires_at")?, &Rfc3339)
             .map_err(|_| Error::local("The worker authorization has an invalid expiry"))?;
@@ -59,14 +72,22 @@ impl Validity {
     }
 
     pub fn check(&self) -> Result<()> {
-        if !self.includes(monotonic_ns(), OffsetDateTime::now_utc()) {
+        self.remaining().map(|_| ())
+    }
+
+    pub fn remaining(&self) -> Result<Duration> {
+        let monotonic = Duration::from_nanos(self.monotonic_ns.saturating_sub(monotonic_ns()));
+        let wall =
+            Duration::try_from(self.expires_at - OffsetDateTime::now_utc()).unwrap_or_default();
+        let remaining = monotonic.min(wall);
+        if remaining.is_zero() {
             return Err(Error::new(
                 1,
                 "stale_lease",
                 "The last confirmed worker authority may have expired",
             ));
         }
-        Ok(())
+        Ok(remaining)
     }
 
     pub fn earliest(self, another: Self) -> Self {
@@ -128,7 +149,6 @@ pub struct Worker {
     transport: Transport,
     owner_id: String,
     issuer: String,
-    client_id: String,
     worker_id: String,
     share: String,
     pub lease: String,
@@ -137,12 +157,17 @@ pub struct Worker {
 
 impl Worker {
     pub fn issue(session: &Session, share: &str, worker_id: &str) -> Result<Self> {
-        let credential = issue(&session.transport, &session.bearer, share, worker_id)?;
+        let credential = issue(
+            &session.transport,
+            &session.bearer,
+            share,
+            worker_id,
+            Validity::budget(Duration::from_secs(8)),
+        )?;
         Ok(Self {
             transport: session.transport.clone(),
             owner_id: session.user_id.clone(),
             issuer: session.issuer.clone(),
-            client_id: session.client_id.clone(),
             worker_id: worker_id.to_owned(),
             share: share.to_owned(),
             lease: local::unique(),
@@ -216,31 +241,71 @@ impl Worker {
         Ok(renewed)
     }
 
-    pub fn renew_tick(&self) -> Result<()> {
-        let replacement_due = self.authority()?.credential.validity.needs_replacement();
-        if replacement_due {
-            let owner = net::load_session()?;
-            if owner.user_id != self.owner_id
-                || owner.issuer != self.issuer
-                || owner.client_id != self.client_id
-                || owner.transport.origin != self.transport.origin
-            {
-                return Err(Error::local(
-                    "The configured owner session changed during sharing",
-                ));
-            }
-            owner.verify()?;
-            let rotated = issue(&self.transport, &owner.bearer, &self.share, &self.worker_id)?;
-            let mut state = self.authority()?;
-            if state.credential.token == rotated.token {
-                return Err(Error::local(
-                    "The service did not replace the expiring worker credential",
-                ));
-            }
-            state.credential = rotated;
+    fn rotate_if_due(&self, stopped: &AtomicBool) -> Result<()> {
+        if !self.authority()?.credential.validity.needs_replacement() {
+            return Ok(());
         }
-        self.renew(&json!({"lease_id": self.lease}))?;
+        let deadline = self.validity()?.earliest(Validity::budget(ROTATION_LIMIT));
+        let owner =
+            net::stored_credential(&self.transport.origin, &self.issuer, deadline, stopped)?;
+        if owner.user_id != self.owner_id {
+            return Err(Error::local(
+                "The configured owner session changed during sharing",
+            ));
+        }
+        let request_limit = rotation_request_limit(deadline, stopped)?;
+        let account = self
+            .transport
+            .request(Method::GET, "/me", &owner.access_token)
+            .authorize_until(request_limit)
+            .timeout(request_limit.remaining()?)
+            .json(&[200])?;
+        net::verify_account(&account, &owner.user_id, &owner.email)?;
+        let request_limit = rotation_request_limit(deadline, stopped)?;
+        let rotated = issue(
+            &self.transport,
+            &owner.access_token,
+            &self.share,
+            &self.worker_id,
+            request_limit,
+        )?;
+        let mut state = self.authority()?;
+        rotation_request_limit(deadline, stopped)?;
+        if state.credential.token == rotated.token {
+            return Err(Error::local(
+                "The service did not replace the expiring worker credential",
+            ));
+        }
+        state.credential = rotated;
         Ok(())
+    }
+
+    pub fn maintain(&self, authority: Arc<AtomicBool>) -> Maintenance {
+        let lease = self.clone();
+        let credential = self.clone();
+        let rotation_authority = Arc::clone(&authority);
+        Maintenance::start(
+            HEARTBEAT_INTERVAL,
+            move |_| match lease.renew(&json!({"lease_id": lease.lease})) {
+                Ok(_) => Some(HEARTBEAT_INTERVAL),
+                Err(error) if error.retryable() && lease.validity().is_ok() => {
+                    Some(Duration::from_secs(1))
+                }
+                Err(_) => {
+                    authority.store(false, Ordering::Release);
+                    None
+                }
+            },
+            ROTATION_INTERVAL,
+            move |stopped| {
+                if !rotation_authority.load(Ordering::Acquire) {
+                    return None;
+                }
+                // The live credential stays usable while rotation retries independently.
+                let _ = credential.rotate_if_due(stopped);
+                Some(ROTATION_INTERVAL)
+            },
+        )
     }
 
     pub fn inspect(&self, path: &str) -> Result<Value> {
@@ -248,11 +313,27 @@ impl Worker {
     }
 }
 
-fn issue(transport: &Transport, owner: &str, share: &str, actor: &str) -> Result<Credential> {
+fn rotation_request_limit(deadline: Validity, stopped: &AtomicBool) -> Result<Validity> {
+    if stopped.load(Ordering::Acquire) {
+        return Err(Error::local("Worker credential rotation stopped"));
+    }
+    let request_limit = deadline.earliest(Validity::budget(ROTATION_REQUEST_LIMIT));
+    request_limit.check()?;
+    Ok(request_limit)
+}
+
+fn issue(
+    transport: &Transport,
+    owner: &str,
+    share: &str,
+    actor: &str,
+    deadline: Validity,
+) -> Result<Credential> {
     let start = monotonic_ns();
     let credential = transport
         .request(Method::POST, &format!("/shares/{share}/workers"), owner)
-        .timeout(Duration::from_secs(8))
+        .authorize_until(deadline)
+        .timeout(deadline.remaining()?)
         .value(&json!({"worker_id": actor}))?
         .json(&[201])?;
     let token = required_string(&credential, "access_token")?;
@@ -270,6 +351,63 @@ fn issue(transport: &Transport, owner: &str, share: &str, actor: &str) -> Result
         token: token.to_owned(),
         validity,
     })
+}
+
+pub struct Maintenance {
+    stopped: Arc<AtomicBool>,
+    heartbeat: Task,
+    rotation: Task,
+}
+
+impl Maintenance {
+    fn start(
+        heartbeat_delay: Duration,
+        heartbeat: impl FnMut(&AtomicBool) -> Option<Duration> + Send + 'static,
+        rotation_delay: Duration,
+        rotation: impl FnMut(&AtomicBool) -> Option<Duration> + Send + 'static,
+    ) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        Self {
+            heartbeat: Task::start(Arc::clone(&stopped), heartbeat_delay, heartbeat),
+            rotation: Task::start(Arc::clone(&stopped), rotation_delay, rotation),
+            stopped,
+        }
+    }
+
+    pub fn stop(self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.heartbeat.wake.send(());
+        let _ = self.rotation.wake.send(());
+        let _ = self.heartbeat.thread.join();
+        let _ = self.rotation.thread.join();
+    }
+}
+
+struct Task {
+    wake: mpsc::Sender<()>,
+    thread: JoinHandle<()>,
+}
+
+impl Task {
+    fn start(
+        stopped: Arc<AtomicBool>,
+        mut delay: Duration,
+        mut update: impl FnMut(&AtomicBool) -> Option<Duration> + Send + 'static,
+    ) -> Self {
+        let (wake, wait) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(delay) {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                match update(&stopped) {
+                    Some(next) => delay = next,
+                    None => break,
+                }
+            }
+        });
+        Self { wake, thread }
+    }
 }
 
 #[cfg(test)]
@@ -305,5 +443,43 @@ mod tests {
                 .monotonic_ns,
             lease.monotonic_ns
         );
+    }
+
+    #[test]
+    fn blocked_rotation_leaves_heartbeat_running_and_can_be_stopped() {
+        let (rotation, entered) = mpsc::sync_channel(0);
+        let (heartbeat, renewed) = mpsc::channel();
+        let rotation_active = Arc::new(AtomicBool::new(false));
+        let rotation_observed = Arc::clone(&rotation_active);
+        let cadence = Duration::from_millis(10);
+        let bound = Duration::from_secs(2);
+        let task = Maintenance::start(
+            cadence,
+            move |_| {
+                if rotation_observed.load(Ordering::Acquire) {
+                    let _ = heartbeat.send(());
+                }
+                Some(cadence)
+            },
+            Duration::ZERO,
+            move |stopped| {
+                rotation_active.store(true, Ordering::Release);
+                let _ = rotation.send(());
+                while !stopped.load(Ordering::Acquire) {
+                    thread::sleep(cadence);
+                }
+                None
+            },
+        );
+        entered.recv_timeout(bound).unwrap();
+        // Observe independent renewals while rotation remains in progress.
+        renewed.recv_timeout(bound).unwrap();
+        renewed.recv_timeout(bound).unwrap();
+        let (finished, complete) = mpsc::channel();
+        thread::spawn(move || {
+            task.stop();
+            let _ = finished.send(());
+        });
+        complete.recv_timeout(bound).unwrap();
     }
 }

@@ -18,7 +18,6 @@ use std::path::Path;
 use std::process::{self, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
@@ -80,26 +79,7 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
     home.write_json("lease.json", &lease)?;
     worker.renew(&lease)?;
     let authority = Arc::new(AtomicBool::new(true));
-    let (shutdown, quit) = mpsc::channel();
-    let renewer = {
-        let worker = worker.clone();
-        let authority = Arc::clone(&authority);
-        thread::spawn(move || {
-            let mut delay = Duration::from_secs(20);
-            while let Err(mpsc::RecvTimeoutError::Timeout) = quit.recv_timeout(delay) {
-                match worker.renew_tick() {
-                    Ok(()) => delay = Duration::from_secs(20),
-                    Err(error) if error.retryable() && worker.validity().is_ok() => {
-                        delay = Duration::from_secs(1);
-                    }
-                    Err(_) => {
-                        authority.store(false, Ordering::Release);
-                        return;
-                    }
-                }
-            }
-        })
-    };
+    let maintenance = worker.maintain(Arc::clone(&authority));
     let result = (|| {
         let queued = recover(&worker, &runs)?;
         let initial_activation = reserved["active_version_id"].is_null();
@@ -171,8 +151,7 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
         }
         Ok(())
     })();
-    let _ = shutdown.send(());
-    let _ = renewer.join();
+    maintenance.stop();
     let released = worker
         .request(Method::DELETE, "/worker/lease")
         .and_then(|request| request.timeout(Duration::from_secs(5)).send(&[204]));

@@ -5,11 +5,15 @@ use reqwest::blocking::{Client as HttpClient, Response};
 use reqwest::{Method, Url, redirect::Policy};
 use serde::Deserialize;
 use serde_json::Value;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 use std::{env, fs};
+
+const KEYRING_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,18 +26,17 @@ struct Config {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Credential {
+pub struct Credential {
     service: String,
     issuer: String,
-    user_id: String,
-    email: String,
-    access_token: String,
+    pub user_id: String,
+    pub email: String,
+    pub access_token: String,
 }
 
 pub struct Session {
     pub transport: Transport,
     pub issuer: String,
-    pub client_id: String,
     pub user_id: String,
     pub email: String,
     pub bearer: String,
@@ -73,23 +76,16 @@ pub fn load_session() -> Result<Session> {
     }
     trusted_url(&config.issuer)?;
     let origin = service.origin().ascii_serialization();
-    let stored = keyring(&origin)?;
-    let credential: Credential = serde_json::from_value(decode(&stored)?)
-        .map_err(|_| Error::local("The account in the credential store is invalid"))?;
-    if credential.service != origin
-        || credential.issuer != config.issuer
-        || !local::uuid(&credential.user_id)
-        || !bearer_valid(&credential.access_token)
-    {
-        return Err(Error::local(
-            "The stored account does not match the configured deployment",
-        ));
-    }
+    let credential = stored_credential(
+        &origin,
+        &config.issuer,
+        Validity::budget(KEYRING_TIMEOUT),
+        &AtomicBool::new(false),
+    )?;
     let transport = Transport::new(origin)?;
     let session = Session {
         transport,
         issuer: config.issuer,
-        client_id: config.client_id,
         user_id: credential.user_id,
         email: credential.email,
         bearer: credential.access_token,
@@ -101,19 +97,21 @@ pub fn load_session() -> Result<Session> {
 impl Session {
     pub fn verify(&self) -> Result<()> {
         let account = self.request(Method::GET, "/me").json(&[200])?;
-        if required_id(&account, "user_id")? != self.user_id
-            || required_string(&account, "email")? != self.email
-        {
-            return Err(Error::local(
-                "The authenticated account differs from the credential store",
-            ));
-        }
-        Ok(())
+        verify_account(&account, &self.user_id, &self.email)
     }
 
     pub fn request(&self, method: Method, path: &str) -> Request {
         self.transport.request(method, path, &self.bearer)
     }
+}
+
+pub fn verify_account(account: &Value, user_id: &str, email: &str) -> Result<()> {
+    if required_id(account, "user_id")? != user_id || required_string(account, "email")? != email {
+        return Err(Error::local(
+            "The authenticated account differs from the credential store",
+        ));
+    }
+    Ok(())
 }
 
 fn xdg_dir(variable: &str, home_suffix: &str) -> Result<PathBuf> {
@@ -151,7 +149,28 @@ fn trusted_url(setting: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn keyring(origin: &str) -> Result<Vec<u8>> {
+pub fn stored_credential(
+    origin: &str,
+    issuer: &str,
+    deadline: Validity,
+    stopped: &AtomicBool,
+) -> Result<Credential> {
+    let stored = keyring(origin, deadline, stopped)?;
+    let credential: Credential = serde_json::from_value(decode(&stored)?)
+        .map_err(|_| Error::local("The account in the credential store is invalid"))?;
+    if credential.service != origin
+        || credential.issuer != issuer
+        || !local::uuid(&credential.user_id)
+        || !bearer_valid(&credential.access_token)
+    {
+        return Err(Error::local(
+            "The stored account does not match the configured deployment",
+        ));
+    }
+    Ok(credential)
+}
+
+fn keyring(origin: &str, deadline: Validity, stopped: &AtomicBool) -> Result<Vec<u8>> {
     #[cfg(target_os = "linux")]
     let mut command = {
         let mut command = Command::new("secret-tool");
@@ -171,20 +190,86 @@ fn keyring(origin: &str) -> Result<Vec<u8>> {
         ]);
         command
     };
-    let unavailable = || {
-        Error::local(
-            "Could not read the active account from the OS credential store. Configure your credential store and sign in.",
-        )
-    };
-    let output = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| unavailable())?;
-    if !output.status.success() || output.stdout.len() > JSON_LIMIT || output.stdout.is_empty() {
+    credential_stdout(&mut command, deadline, stopped)
+}
+
+fn unavailable() -> Error {
+    Error::local(
+        "Could not read the active account from the OS credential store. Configure your credential store and sign in.",
+    )
+}
+
+fn credential_stdout(
+    command: &mut Command,
+    deadline: Validity,
+    stopped: &AtomicBool,
+) -> Result<Vec<u8>> {
+    if stopped.load(Ordering::Acquire) || deadline.check().is_err() {
         return Err(unavailable());
     }
-    Ok(output.stdout)
+    let mut child = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| unavailable())?;
+    let result = read_credential_stdout(&mut child, deadline, stopped);
+    if result.is_err() && !child.try_wait().is_ok_and(|status| status.is_some()) {
+        let _ = child.kill();
+        // Reap the terminated helper without extending the lookup's deadline.
+        if !child.try_wait().is_ok_and(|status| status.is_some()) {
+            let _ = thread::Builder::new().spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+    result
+}
+
+fn read_credential_stdout(
+    child: &mut Child,
+    deadline: Validity,
+    stopped: &AtomicBool,
+) -> Result<Vec<u8>> {
+    let mut stdout = child.stdout.take().ok_or_else(unavailable)?;
+    let flags = rustix::fs::fcntl_getfl(&stdout).map_err(|_| unavailable())?;
+    rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK)
+        .map_err(|_| unavailable())?;
+    let mut output = Vec::new();
+    let mut bytes = [0; 4096];
+    let mut eof = false;
+    while !stopped.load(Ordering::Acquire) {
+        let remaining = deadline.remaining().map_err(|_| unavailable())?;
+        if !eof {
+            match stdout.read(&mut bytes) {
+                Ok(0) => eof = true,
+                Ok(count) => {
+                    output.extend_from_slice(&bytes[..count]);
+                    if output.len() > JSON_LIMIT {
+                        return Err(unavailable());
+                    }
+                    continue;
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(_) => return Err(unavailable()),
+            }
+        }
+        if let Some(status) = child.try_wait().map_err(|_| unavailable())? {
+            if !status.success() {
+                return Err(unavailable());
+            }
+            if eof {
+                return if output.is_empty() {
+                    Err(unavailable())
+                } else {
+                    Ok(output)
+                };
+            }
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    Err(unavailable())
 }
 
 pub fn bearer_valid(token: &str) -> bool {
@@ -322,4 +407,24 @@ pub fn with_cursor(path: &str, cursor: &str) -> Result<String> {
         url.path(),
         url.query().unwrap_or_default()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn credential_lookup_returns_when_a_helper_exceeds_its_budget() {
+        let mut blocked = Command::new("/bin/sleep");
+        blocked.arg("60");
+        let start = Instant::now();
+        let result = credential_stdout(
+            &mut blocked,
+            Validity::budget(Duration::from_millis(50)),
+            &AtomicBool::new(false),
+        );
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 }
