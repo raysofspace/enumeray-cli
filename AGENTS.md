@@ -14,6 +14,7 @@ service checkout, read its `AGENTS.md`, `PROGRESS.md` and the next milestone
 in `ROADMAP.md` on v2. Check the service's recorded public pin against this
 checkout. Keep delivery status in that one progress record. For standalone
 public changes, use the requested feature and its catalogue evidence here.
+The service checkout's `CODEX-GOAL.md` coordinates delivery through M10.
 
 ## Start with the specification
 
@@ -23,15 +24,52 @@ and AI agents. Follow the [specification-first workflow](spec/README.md#specific
 1. Find the [journey](spec/product/user-journeys.md), the [feature ID](spec/FEATURES.md),
    its owning contract and the [acceptance case](spec/verification/acceptance.md).
    For tooling or governance, identify the milestone and checks it protects.
-2. When intent changes, edit the owning specification, examples and acceptance
-   criteria first. Resolve conflicts there. Derive regression tests and code
-   from the approved behaviour. Fix drift in the implementation.
+2. Treat the specification as read-only during implementation. Follow
+   [spec approval](#spec-approval) when the contract needs a decision. Fix
+   drift in code, tests or derived copy against the approved contract.
 3. Derive help, documentation and landing page claims from the same contract.
    Check the target release before claiming availability. Regenerate affected
    references from their canonical sources.
 4. Report IDs, checks, exact revisions, any v1 component reused and why, changes
    in complexity, and remaining gaps. Update status only with the evidence
    required by the catalogue. Passing fixtures alone cannot verify a feature.
+
+### Spec approval
+
+Record the approved specification revision for each repository in scope.
+In paired work, start from the service revision and its recorded public
+pin. Compare each candidate's `spec/` tree with its approved tree before
+integration.
+
+Get explicit maintainer approval for the concrete proposal before editing
+either repository's `spec/` tree. This includes service architecture,
+schemas, examples, acceptance cases and catalogue updates. Cite the feature
+or milestone, owning clauses, intended observable behaviour and affected
+cases. Hold dependent work while the decision is open. Land approved
+spec changes in separate PRs before implementing the affected behaviour.
+Record the new approved revisions and rerun affected checks. Apply the
+catalogue's evidence requirements to every proposed status update.
+
+## Independent feature review
+
+Explicitly spawn a fresh reviewer for each feature slice. Give the
+reviewer a read-only role and no inherited conversation. Use
+`fork_turns="none"` where available or start a new Codex review chat.
+Provide the milestone, feature IDs, approved contracts and acceptance
+cases, exact base and candidate revisions for each affected repository,
+and reproducible check commands.
+
+Ask the reviewer to derive the expected behaviour before inspecting the
+diff and tests. Withhold the author's rationale and earlier findings until
+the first verdict. Require a verdict for each feature ID with the contract
+clause, observed behaviour, code or test evidence, and any unverified case.
+
+The coordinator routes findings to the developer in Codex. The developer
+returns the fix commit and check results. Record reviewed revisions,
+evidence and unresolved findings in the linked PRs. Resolve blocking
+findings and recheck the final candidate revisions before integration.
+Spawn a fresh reviewer for the combined milestone exit criteria before
+advancing the handoff.
 
 ## Boundaries
 
