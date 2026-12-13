@@ -262,11 +262,13 @@ The second command verifies and reuses the downloaded file. Read
 full collection.
 The record includes the publisher's account ID and verified email as
 recorded when the service accepted the run. It also includes the description
-from the version pinned at acceptance. If the author later publishes a
-version with a different default threshold, the saved description still
-explains the original version's default. If the output is pending, add
-`--wait`. If the share is offline or Lee's grant has been revoked, the
-accepted run stays accessible to Lee through its retention period.
+from the version pinned at acceptance and the actual parameters and input
+fingerprints. The saved description tells Lee that the original default
+was 100 kWh. The record's `parameters.max_kwh` is 120 because that is the
+value Lee used. Lee can compare a local copy of `readings.csv` with its
+saved byte count and SHA-256. If the output is pending, add `--wait`. If
+the share is offline or Lee's grant has been revoked, the accepted run stays
+accessible to Lee through its retention period.
 
 ## Upgrade without disturbing existing work
 

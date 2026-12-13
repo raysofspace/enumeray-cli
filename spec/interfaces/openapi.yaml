@@ -491,6 +491,24 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Run'}
         default: {$ref: '#/components/responses/Failure'}
+  /runs/{run_id}/inputs:
+    parameters:
+      - {$ref: '#/components/parameters/Run'}
+    get:
+      operationId: getAcceptedInputs
+      summary: Read the accepted input metadata for one run
+      tags: [Runs]
+      description: Original submitter only. Available while the run is retained.
+      x-user-scopes: ['runs:read']
+      security:
+        - {User: []}
+      responses:
+        '200':
+          description: Effective parameters and input inventory recorded at acceptance.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AcceptedInputs'}
+        default: {$ref: '#/components/responses/Failure'}
   /runs/{run_id}/cancel:
     parameters:
       - {$ref: '#/components/parameters/Run'}
@@ -1304,6 +1322,21 @@ components:
       minItems: 0
       maxItems: 10000
       items: {$ref: '#/components/schemas/Entry'}
+    InputInventory:
+      description: Accepted or frozen input entries in Entries order, with only the metadata needed to identify each file.
+      type: array
+      maxItems: 10000
+      items:
+        oneOf:
+          - {$ref: '#/components/schemas/Directory'}
+          - type: object
+            additionalProperties: false
+            required: [kind, path, size, sha256]
+            properties:
+              kind: {const: file}
+              path: {$ref: '#/components/schemas/Path'}
+              size: {type: integer, minimum: 0, maximum: 167772160000}
+              sha256: {$ref: '#/components/schemas/Digest'}
     Parameters:
       description: The selected version further closes the set of keys and constrains each value.
       type: object
@@ -1332,6 +1365,26 @@ components:
               size: 39
               sha256: 21d8c2440182161b8094b3584ce7e49ce486858d84d38f088f246bf168e8137e
               blob_id: 550e8400-e29b-41d4-a716-446655440002
+    AcceptedInputs:
+      description: Immutable input metadata for the run and its pinned version.
+      type: object
+      additionalProperties: false
+      required: [run_id, version_id, parameters, inputs]
+      properties:
+        run_id: {$ref: '#/components/schemas/Id'}
+        version_id: {$ref: '#/components/schemas/Id'}
+        parameters: {$ref: '#/components/schemas/Parameters'}
+        inputs: {$ref: '#/components/schemas/InputInventory'}
+      examples:
+        - run_id: 550e8400-e29b-41d4-a716-446655440003
+          version_id: 550e8400-e29b-41d4-a716-446655440001
+          parameters:
+            max_kwh: 120
+          inputs:
+            - kind: file
+              path: readings.csv
+              size: 39
+              sha256: 21d8c2440182161b8094b3584ce7e49ce486858d84d38f088f246bf168e8137e
     Receipt:
       description: Immutable acceptance response. Replay always returns this initial representation.
       type: object

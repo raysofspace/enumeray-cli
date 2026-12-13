@@ -172,10 +172,20 @@ its required parent directories only. Reverify matching files and saved
 ranges and request only missing bytes. Keep the matching journal after
 selected-file success so a later full collection can use the same destination.
 
-For a full collection, verify the entire retained output tree before
-reporting success. Write the result record last with an atomic no-replacement
-install. Preserve an existing matching record as a point-in-time snapshot.
-Keep the journal until the full result record is durable.
+For a full collection, read the [accepted input metadata](../interfaces/api.md#accepted-input-metadata)
+after observing a terminal outcome and finalized result. Before any blob
+request or output write, validate the response and require its run and version
+IDs to match the run observation. Treat input paths as data for the result
+record. If the read fails or the response is invalid, report the error and
+preserve existing files and resumable state.
+
+Under the destination lock, compare an existing result record's parameters
+and input entries with the authorized metadata using canonical JSON. A
+mismatch is a file conflict. Reverify the entire retained output tree before
+reporting success. Write the record, including the accepted input metadata,
+last with an atomic no-replacement install. Preserve an existing matching
+record as a point-in-time snapshot. Keep the journal until the full result
+record is durable.
 
 ### Selective collection
 

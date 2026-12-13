@@ -505,12 +505,15 @@ check with an inventory one byte over it. Require exit 2 and
 **[Recover a result from another machine](../interfaces/cli.md#collect-by-service-run-id)**
 
 Submit to two shares as one recipient using separate workspaces. Include a
-pending run and a finalized run. Give the finalized run's version a
-multiline description. Produce a multi-range file at `reports/summary.csv`
-and a different file at `summary.csv`. After finalization, have the publisher
-activate a new version with different description text, change their verified
-email under the same account and rename the share. Check that `describe` shows
-the new description and email. Revoke the grant and stop the worker.
+pending run and a finalized run. Use a multiline description and a default
+threshold of 100 for the finalized run's publication. Submit with a threshold
+of 120, a known input file and an empty input directory. Produce a multi-range
+file at `reports/summary.csv` and a different file at `summary.csv`. After
+acceptance, edit the original input file. After finalization, have the
+publisher activate a new version with a different description and a default
+threshold of 150. Change the publisher's verified email under the same account
+and rename the share. Check that `describe` shows the new description, default
+and email. Revoke the grant and stop the worker.
 Collect the finalized run from its original workspace with an export.
 Require the accepted publisher ID and email and the original description,
 including line breaks, in both `run.json` records. Sign in as the original
@@ -532,28 +535,43 @@ the new directory. Require the pending report for the unfinished result.
 Compare finalized paths, kinds, file sizes, completeness and the deadline
 with the service observation. Require one JSON result with the service
 `run_id` and `observation`. Verify zero blob reads and no workspace or
-output files created. A malformed UUID, missing `--outputs`, local run
+output files created. Require zero accepted-input metadata requests during
+listing and inspection. A malformed UUID, missing `--outputs`, local run
 selector or `--watch` with `--run-id` exits 2 before service requests.
 
 Use `collect --run-id RUN_ID --output DIR --file reports/summary.csv` for
 the finalized run. Interrupt after a verified range checkpoint and resume
 with a new invocation. Verify both invocations request only the selected
 blob, with only missing ranges requested on resume. Check that the installed
-bytes match and that other outputs and `result.json` are absent. Require exit 0 with `collection: "partial"` and
-the absolute `file_path`. Select a missing path, a directory and an unsafe
+bytes match and that other outputs and `result.json` are absent. Require
+zero accepted-input metadata requests and exit 0 with `collection: "partial"`
+and the absolute `file_path`. Select a missing path, a directory and an unsafe
 path in separate invocations. Require exit 2 before blob reads or output
 writes. Try a conflicting destination and preserve its contents.
 
-Run `collect --run-id RUN_ID --output DIR` on the same destination.
+Run `collect --run-id RUN_ID --output DIR` on the same destination. Inject
+an input metadata reply for a different run. Require exit 1 before blob
+requests or output writes. Preserve the matching selected file and resume
+with the correct metadata for the original submitter after revocation.
 Reverify the selected file with zero further blob reads for it, collect the
 remaining entries and install the matching [result
 record](../interfaces/workspace.md#recovered-results) last. Require
 `collection: "verified"`, the accepted publisher ID, original email and
-exact original description in `result.json`. Require the original email in
-human collection output and confirm one admission and launch overall.
-Collect a pending run without waiting and require exit 3 before creating
-output paths. Require `410 run_expired` for inspection and collection after
-retention ends. Preserve existing local files.
+exact original description in `result.json`. Check the saved threshold is
+120 and the input inventory matches the accepted file's relative path,
+size, SHA-256 and the empty directory. Require zero input blob requests.
+Require the original email in human collection output and confirm one
+admission and launch overall.
+
+Edit the saved threshold in a separate copy of the recovered result.
+Require a file conflict on full collection and preserve the destination.
+
+Send the input metadata request under a different user, including the share
+owner, and require `404 not_found`. Require denial with an assigned worker
+credential as well. Collect a pending run without waiting and require exit 3
+before creating output paths. Require `410 run_expired` for the submitter's
+inspection, input metadata read and collection at expiry. Preserve existing
+local files.
 
 ### Execution and recovery
 
@@ -748,6 +766,11 @@ same recorded publisher in subsequent observations. Require the description
 from the accepted version after a later activation and acceptance replay.
 Reject a submission containing a caller-supplied publisher or description
 before it creates a run.
+
+Submit directly with a declared parameter default left implicit. Read the
+accepted input metadata and require the materialized value from the pinned
+version. Replay the submission after activating a version with another
+default. Require the original receipt and the same accepted input metadata.
 
 #### RN-02
 

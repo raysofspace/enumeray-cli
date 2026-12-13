@@ -18,7 +18,7 @@ The [OpenAPI 3.1 contract](openapi.yaml) defines every request, response, parame
 | Owner | `shares:manage` | Reserve or recover the owner's share, register and activate its versions, manage recipients and issue its worker token. |
 | Owner or recipient | `shares:read` | Redeem a valid invitation as its intended recipient. List published shares and describe published versions as their owner or current grantee. |
 | Submitter | `runs:write` | Stage own inputs and submit to accessible shares. Request cancellation of one's own accepted runs. |
-| Submitter | `runs:read` | List and inspect own retained runs, and read their logs and output bytes. |
+| Submitter | `runs:read` | List and inspect own retained runs, and read their accepted input metadata, logs and output bytes. |
 | Bound worker | `Worker` scheme | Lease, claim and reconcile work for exactly one share. Read assigned inputs and upload logs and outputs under that assignment. Check staged-release reclamation for the bound share. |
 
 The worker uses a short-lived `enumeray-worker` audience credential, never the owner's bearer. A worker ID alone grants nothing. Worker tokens cannot access user or management operations. User tokens cannot call `/worker/*`. Shared file endpoints authorize the relevant user scope **or** a worker token and the active `X-Lease-Id`. Recheck resource ownership on each part, continuation and download. A share owner has no general HTTP access to recipients' run records. The author's machine necessarily sees the work it executes.
@@ -132,6 +132,7 @@ Redemption is atomic and single-use. After a lost reply the same account present
 | `POST /runs` | `Submission` → `201 Receipt` | Require a durable `Idempotency-Key`. A successful replay returns the original acceptance receipt. |
 | `GET /runs` | `cursor`, `limit` → `200 RunPage` | List the signed-in submitter's own retained runs across shares. |
 | `GET /runs/{run_id}` | Empty → `200 Run` | Current observation with its revision, outcome, cancellation, times, log closure, nullable final manifest and recorded expiry. Poll this resource for collection. |
+| `GET /runs/{run_id}/inputs` | Empty → `200 AcceptedInputs` | Read the original submitter's accepted parameter values and input inventory metadata. |
 | `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
 | `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
 
@@ -188,6 +189,24 @@ Return `Run.description` from the immutable published contract of the run's
 pinned version. Preserve the text and line breaks. Use an empty string when
 the author omitted the description. Serve it with the Run observation under
 the existing accepted-run authorization through the run's retention deadline.
+
+### Accepted input metadata
+
+`GET /runs/{run_id}/inputs` requires `runs:read` and the run's immutable
+submitter account ID. The submitter can read it in any execution state
+through run retention, including after grant revocation or supersession.
+Return `404 not_found` for foreign or unknown runs and `410 run_expired`
+to the original submitter at expiry.
+
+Return the run ID, the pinned version ID and the effective parameters saved
+at acceptance, including defaults resolved by admission. Project the accepted
+input entries in their original normalized path order. Include directory
+entries and each file's relative path, byte count and SHA-256. Apply the
+[ordinary input inventory rules](inputs-outputs.md#inventory-and-finalization),
+including the exclusion of the generated `parameters.json`. File metadata
+contains just `kind, path, size, sha256`. Read the accepted values and
+entries from one committed view with the run's ownership and expiry check.
+Serve the response from stored metadata without accessing input contents.
 
 ## Outbound worker
 

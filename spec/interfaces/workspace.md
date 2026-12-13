@@ -135,9 +135,13 @@ directory. Full collection also publishes `result.json`.
 binds the recovered files to the service, signed-in submitter and
 point-in-time terminal observation, including `observation.publisher`
 from acceptance and `observation.description` from the pinned version.
-Publish the record after verifying every retained entry.
-A recovered result is independent of the original workspace and its frozen
-inputs.
+Store the service's [accepted input metadata](api.md#accepted-input-metadata)
+as `parameters` and `inputs`, using the same shape as the workspace run
+record. These fields contain the effective values and the input directory
+entries and file fingerprints. Use `{}` and `[]` for an empty parameter
+object and input inventory. Protect the record as user data. Publish it
+after verifying every retained output entry. A recovered result is
+independent of the original workspace and its frozen inputs.
 
 Keep the recovery journal under the client's protected
 [local state base](configuration.md), keyed by the normalized absolute

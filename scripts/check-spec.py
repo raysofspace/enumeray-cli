@@ -341,8 +341,23 @@ def check_meter(validators, components):
 
     require(record["inputs"] == [file_entry(inputs / "readings.csv")], "Meter snapshot drift")
     recovered_schema = validators["recovered-result.schema.json"]
-    recovered = {key: record[key] for key in ("schema_version", "service", "user_id", "observation")}
+    accepted_inputs = components["AcceptedInputs"]["examples"][0]
+    require(accepted_inputs == {
+        "run_id": observation["run_id"],
+        "version_id": observation["version_id"],
+        "parameters": record["parameters"],
+        "inputs": record["inputs"],
+    }, "Accepted input metadata differs from the meter submission")
+    recovered_fields = ("schema_version", "service", "user_id", "parameters", "inputs", "observation")
+    recovered = {key: record[key] for key in recovered_fields}
     recovered_schema.validate(recovered)
+    recovered_schema.validate(dict(recovered, parameters={}, inputs=[]))
+    for field in ("parameters", "inputs"):
+        incomplete = {key: value for key, value in recovered.items() if key != field}
+        require(not recovered_schema.is_valid(incomplete),
+                f"Recovered result accepted missing {field}")
+    require(not recovered_schema.is_valid(dict(recovered, inputs=record["request"]["entries"])),
+            "Recovered input metadata accepted blob IDs")
     require(observation["description"] == publication["description"],
             "Meter run description differs from the pinned publication")
     empty_description = dict(observation, description="")

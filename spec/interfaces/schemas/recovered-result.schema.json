@@ -7,6 +7,8 @@
     "schema_version",
     "service",
     "user_id",
+    "parameters",
+    "inputs",
     "observation"
   ],
   "properties": {
@@ -20,6 +22,12 @@
     },
     "user_id": {
       "$ref": "../openapi.yaml#/components/schemas/Id"
+    },
+    "parameters": {
+      "$ref": "../openapi.yaml#/components/schemas/Parameters"
+    },
+    "inputs": {
+      "$ref": "../openapi.yaml#/components/schemas/InputInventory"
     },
     "observation": {
       "allOf": [

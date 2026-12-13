@@ -348,10 +348,11 @@ Use `--output DIR` or, by default, `./RUN_ID/` as the results directory
 for that execution. With `--file OUTPUT_PATH`, verify and install only
 that file under the destination's `outputs/` and report its absolute path.
 Resume the same command after an interruption. A full collection to the same
-destination reuses matching verified files and ranges and publishes the
-[result record](workspace.md#recovered-results) after verifying the entire
-retained inventory. A selected-file collection leaves any matching existing
-record in place and publishes no new record. Apply the
+destination reuses matching verified files and ranges. It fetches the
+[accepted input metadata](api.md#accepted-input-metadata) and publishes it
+with the [result record](workspace.md#recovered-results) after verifying
+the entire retained inventory. A selected-file collection leaves any
+matching existing record in place and publishes no new record. Apply the
 [recovery destination rules](../behaviour/transfers.md#recover-a-result-by-service-run-id).
 
 Report the execution outcome, completeness, publisher email recorded at
