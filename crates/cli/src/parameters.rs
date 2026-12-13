@@ -2,6 +2,8 @@
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+pub const MAX_BYTES: usize = 1 << 20;
+
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 pub fn valid_declaration(schema: &Value) -> bool {
