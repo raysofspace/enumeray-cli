@@ -3,6 +3,7 @@ mod net;
 mod publication;
 mod sharing;
 mod submission;
+mod worker_session;
 
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -160,6 +161,24 @@ pub struct Output {
 }
 
 impl Output {
+    pub fn submission_notice(&self, local_id: &str, publisher: &str) -> Result<()> {
+        if self.json {
+            return Ok(());
+        }
+        let publisher: String = publisher.chars().flat_map(|character| {
+            let terminal_control = character.is_control()
+                || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if terminal_control { character.escape_default().collect::<Vec<_>>() } else { vec![character] }
+        }).collect();
+        let mut stderr = io::stderr().lock();
+        writeln!(
+            stderr,
+            "Run {local_id}. Inputs go through the service to the worker of verified publisher {publisher}."
+        )?;
+        stderr.flush()?;
+        Ok(())
+    }
+
     pub fn emit(&self, event: &str, data: Value) -> Result<()> {
         let mut stdout = io::stdout().lock();
         if self.json {
@@ -390,6 +409,9 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
 }
 
 fn main() -> ExitCode {
+    // Rust-created descriptors are close-on-exec. Cover descriptors inherited
+    // from the caller before any of the CLI or supervisor's subprocesses start.
+    close_fds::set_fds_cloexec(3, &[]);
     let mut argv = env::args_os();
     let program = argv.next();
     let values: Vec<_> = argv.collect();
@@ -398,8 +420,17 @@ fn main() -> ExitCode {
         .is_some_and(|name| name == sharing::SUPERVISOR)
     {
         return match values.as_slice() {
-            [job, release] if sharing::supervise(Path::new(job), Path::new(release)).is_ok() => {
-                ExitCode::SUCCESS
+            [job, release, mono, wall] => {
+                let validity = mono.to_str().zip(wall.to_str()).and_then(|(mono, wall)| {
+                    worker_session::Validity::from_local_arguments(mono, wall)
+                });
+                if validity.is_some_and(|validity| {
+                    sharing::supervise(Path::new(job), Path::new(release), validity).is_ok()
+                }) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
             }
             _ => ExitCode::FAILURE,
         };

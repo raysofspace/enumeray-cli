@@ -1,16 +1,18 @@
 use crate::local::{
     self, Dir, canonical, empty_parameters, hash, required_id, required_number, required_string,
 };
-use crate::net::{self, Request, Session, Transport};
+use crate::net::{self, Session};
 use crate::publication::{self, Release};
 use crate::submission::copy_hashed;
+use crate::worker_session::{Validity, Worker};
 use crate::{Error, Output, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Method;
 use rustix::fs::Mode;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Command, Stdio};
@@ -24,39 +26,6 @@ use uuid::Uuid;
 pub const SUPERVISOR: &str = "enumeray-local-supervisor";
 const PART_SIZE: usize = 16 * 1024 * 1024;
 const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
-
-#[derive(Clone)]
-struct Worker {
-    transport: Transport,
-    token: String,
-    lease: String,
-}
-
-impl Worker {
-    fn request(&self, method: Method, path: &str) -> Request {
-        self.transport
-            .request(method, path, &self.token)
-            .lease(&self.lease)
-    }
-
-    fn renew(&self, body: &Value) -> Result<Value> {
-        let renewed = self
-            .transport
-            .request(Method::PUT, "/worker/lease", &self.token)
-            .value(body)?
-            .json(&[200])?;
-        if required_id(&renewed, "lease_id")? != self.lease {
-            return Err(Error::local(
-                "The worker lease response changed its identity",
-            ));
-        }
-        Ok(renewed)
-    }
-
-    fn inspect(&self, path: &str) -> Result<Value> {
-        self.request(Method::GET, path).json(&[200])
-    }
-}
 
 pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
     let project_meta = project.ensure(".enumeray")?;
@@ -103,28 +72,10 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
             "Replacing a previously published version is unavailable in this development build",
         ));
     }
-    let credential = session
-        .request(Method::POST, &format!("{share_path}/workers"))
-        .value(&json!({"worker_id": worker_id}))?
-        .json(&[201])?;
-    let token = required_string(&credential, "access_token")?;
-    if credential["worker_id"] != worker_id
-        || credential["share"] != share
-        || !net::bearer_valid(token)
-        || token == session.bearer
-    {
-        return Err(Error::local(
-            "The issued worker credential has an invalid binding",
-        ));
-    }
     let interrupted = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&interrupted))?;
-    let worker = Worker {
-        transport: session.transport.clone(),
-        token: token.to_owned(),
-        lease: local::unique(),
-    };
+    let worker = Worker::issue(session, share, worker_id)?;
     let lease = json!({"lease_id": worker.lease, "ready": false});
     home.write_json("lease.json", &lease)?;
     worker.renew(&lease)?;
@@ -134,12 +85,17 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
         let worker = worker.clone();
         let authority = Arc::clone(&authority);
         thread::spawn(move || {
-            while let Err(mpsc::RecvTimeoutError::Timeout) =
-                quit.recv_timeout(Duration::from_secs(20))
-            {
-                if worker.renew(&json!({"lease_id": worker.lease})).is_err() {
-                    authority.store(false, Ordering::Release);
-                    return;
+            let mut delay = Duration::from_secs(20);
+            while let Err(mpsc::RecvTimeoutError::Timeout) = quit.recv_timeout(delay) {
+                match worker.renew_tick() {
+                    Ok(()) => delay = Duration::from_secs(20),
+                    Err(error) if error.retryable() && worker.validity().is_ok() => {
+                        delay = Duration::from_secs(1);
+                    }
+                    Err(_) => {
+                        authority.store(false, Ordering::Release);
+                        return;
+                    }
                 }
             }
         })
@@ -203,6 +159,7 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
             context.execute(assignment)?;
         }
         while !interrupted.load(Ordering::Acquire) && authority.load(Ordering::Acquire) {
+            worker.validity()?;
             if let Some(assignment) = claim(&worker, &home, share, version)? {
                 context.execute(assignment)?;
             } else {
@@ -218,8 +175,7 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
     let _ = renewer.join();
     let released = worker
         .request(Method::DELETE, "/worker/lease")
-        .timeout(Duration::from_secs(5))
-        .send(&[204]);
+        .and_then(|request| request.timeout(Duration::from_secs(5)).send(&[204]));
     result?;
     released?;
     output.emit(
@@ -350,7 +306,7 @@ fn claim(worker: &Worker, home: &Dir, share: &str, version: &str) -> Result<Opti
     let body = json!({"lease_id": worker.lease});
     let key = saved_key(home, "claim.json", &body)?;
     let assignment = worker
-        .request(Method::POST, "/worker/claim")
+        .request(Method::POST, "/worker/claim")?
         .key(&key)
         .json(&[200, 204]);
     let assignment = match assignment {
@@ -423,6 +379,7 @@ impl ExecutionContext<'_> {
             let mut intent = json!({"schema_version": 1, "run_id": run_id, "assignment_id": assignment_id,
                 "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent"});
             job.write_json("launch.json", &intent)?;
+            let checked = self.worker.validity()?;
             current = self.worker.inspect(&endpoint)?;
             if current["assignment_id"] != assignment_id
                 || current["run"]["run_id"] != run_id
@@ -433,6 +390,8 @@ impl ExecutionContext<'_> {
             if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
                 return Ok(());
             }
+            let validity = checked.earliest(self.worker.validity()?);
+            validity.check()?;
             if current["run"]["cancellation"] == "requested" {
                 intent["state"] = json!("cancelled");
                 intent["started_at"] = Value::Null;
@@ -444,16 +403,19 @@ impl ExecutionContext<'_> {
                         "The assignment is no longer queued for its first launch",
                     ));
                 }
-                let process = Command::new(std::env::current_exe()?)
+                let executable = std::env::current_exe()?;
+                let mut launch = Command::new(executable);
+                launch
                     .arg0(SUPERVISOR)
                     .args([job.path.as_os_str(), self.release.dir.path.as_os_str()])
+                    .args(validity.local_arguments())
                     .process_group(0)
                     .env_clear()
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                match process {
+                    .stderr(Stdio::null());
+                validity.check()?;
+                match launch.spawn() {
                     Ok(process) => supervisor = Some(process),
                     Err(_) => {
                         intent["state"] = json!("failed");
@@ -468,6 +430,7 @@ impl ExecutionContext<'_> {
             if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
                 return Ok(());
             }
+            self.worker.validity()?;
             let snapshot = job.json("launch.json")?;
             if snapshot["assignment_id"] != assignment_id
                 || snapshot["run_id"] != run_id
@@ -540,7 +503,7 @@ impl ExecutionContext<'_> {
         )?;
         let finalized = self
             .worker
-            .request(Method::PUT, &format!("{endpoint}/result"))
+            .request(Method::PUT, &format!("{endpoint}/result"))?
             .value(&result)?
             .json(&[200])?;
         if finalized != result {
@@ -585,7 +548,8 @@ fn prepare_execution(job: &Dir, parameters: &Value) -> Result<()> {
     job.rename(".prepare", job, "execution")
 }
 
-pub fn supervise(job: &Path, release: &Path) -> Result<()> {
+pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
+    validity.check()?;
     let job = Dir::open(job, false)?;
     let _singleton = job.lock("supervisor.lock")?;
     let root = Dir::open(release, false)?;
@@ -606,17 +570,14 @@ pub fn supervise(job: &Path, release: &Path) -> Result<()> {
     let work = tree.child("work")?;
     let inputs = tree.child("inputs")?;
     let outputs = tree.child("outputs")?;
-    let stdout = std::fs::OpenOptions::new()
-        .append(true)
-        .open(logs.path.join("stdout"))?;
-    let stderr = std::fs::OpenOptions::new()
-        .append(true)
-        .open(logs.path.join("stderr"))?;
+    let stdout = logs.append_file("stdout")?;
+    let stderr = logs.append_file("stderr")?;
     journal["state"] = json!("spawning");
     journal["supervisor_pid"] = json!(process::id());
     job.write_json("launch.json", &journal)?;
     let began = local::now()?;
-    let spawned = Command::new(root.path.join(&entry))
+    let mut launch = Command::new(root.path.join(&entry));
+    launch
         .arg(&inputs.path)
         .arg(&outputs.path)
         .current_dir(&work.path)
@@ -629,9 +590,9 @@ pub fn supervise(job: &Path, release: &Path) -> Result<()> {
         .env("TOOL_RUN_DIR", &tree.path)
         .env("TOOL_MODEL_DIR", &root.path)
         .env("HOME", &tree.path)
-        .env("PATH", "/usr/bin:/bin")
-        .spawn();
-    match spawned {
+        .env("PATH", "/usr/bin:/bin");
+    validity.check()?;
+    match launch.spawn() {
         Ok(mut process) => {
             journal["state"] = json!("running");
             journal["started_at"] = json!(began);
@@ -668,7 +629,7 @@ fn report(
     let body =
         json!({"revision": revision, "state": state, "started_at": start, "finished_at": finish});
     let updated = worker
-        .request(Method::PUT, &format!("{endpoint}/execution"))
+        .request(Method::PUT, &format!("{endpoint}/execution"))?
         .value(&body)?
         .json(&[200])?;
     if updated["assignment_id"] != observation["assignment_id"]
@@ -699,7 +660,7 @@ fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir)
                 continue;
             }
             let response = worker
-                .request(Method::PUT, &format!("{endpoint}/logs"))
+                .request(Method::PUT, &format!("{endpoint}/logs"))?
                 .value(&json!({"items": [record], "close": false}))?
                 .json(&[200])?;
             if response["next_offset"] != offset {
@@ -713,7 +674,7 @@ fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir)
         return Err(Error::local("Saved logs are behind the service log offset"));
     }
     let response = worker
-        .request(Method::PUT, &format!("{endpoint}/logs"))
+        .request(Method::PUT, &format!("{endpoint}/logs"))?
         .value(&json!({"items": [], "close": true}))?
         .json(&[200])?;
     if response["closed"] != true || response["next_offset"] != offset {
@@ -749,30 +710,57 @@ fn publish_outputs(
             continue;
         }
         let maximum = cap.saturating_sub(total).min(167_772_160_000);
-        let source = outputs.file(name)?;
-        let (size, sha256) = copy_hashed((&source).take(maximum + 1), io::sink())?;
-        if size > maximum {
+        let Some((snapshot, size, sha256)) =
+            snapshot_output(&uploads, outputs, name, &stat, maximum)?
+        else {
             complete = false;
             continue;
-        }
-        let after = outputs
-            .stat(name)?
-            .ok_or_else(|| Error::local("An output disappeared after execution"))?;
-        if !local::same_file(&stat, &after) {
-            complete = false;
-            continue;
-        }
+        };
         let run = required_id(&assignment["run"], "run_id")?;
         let assigned = required_id(assignment, "assignment_id")?;
         let reservation = json!({"target": {"kind": "output", "run_id": run, "assignment_id": assigned}, "size": size, "sha256": sha256});
         let key = saved_key(&uploads, &format!("{index}.json"), &reservation)?;
-        let blob = publish_file(worker, &key, &reservation, outputs.file(name)?)?;
+        let blob = publish_file(worker, &key, &reservation, snapshot)?;
         total += size;
         entries.push(
             json!({"path": name, "kind": "file", "size": size, "sha256": sha256, "blob_id": blob}),
         );
     }
     Ok(json!({"complete": complete, "entries": entries}))
+}
+
+fn snapshot_output(
+    snapshot_dir: &Dir,
+    outputs: &Dir,
+    name: &str,
+    before: &rustix::fs::Stat,
+    cap: u64,
+) -> Result<Option<(File, u64, String)>> {
+    let original_size =
+        u64::try_from(before.st_size).map_err(|_| Error::local("Invalid output size"))?;
+    if original_size > cap {
+        return Ok(None);
+    }
+    let source = outputs.file(name)?;
+    let opened = rustix::fs::fstat(&source)
+        .map_err(|_| Error::local("Could not check the opened output file"))?;
+    if !local::same_file(before, &opened) {
+        return Ok(None);
+    }
+    let mut snapshot = snapshot_dir.private_scratch()?;
+    let (size, sha256) = copy_hashed((&source).take(original_size + 1), &mut snapshot)?;
+    let after = rustix::fs::fstat(&source)
+        .map_err(|_| Error::local("Could not check the frozen output file"))?;
+    if size != original_size
+        || !local::same_file(before, &after)
+        || !outputs
+            .stat(name)?
+            .is_some_and(|visible| local::same_file(before, &visible))
+    {
+        return Ok(None);
+    }
+    snapshot.rewind()?;
+    Ok(Some((snapshot, size, sha256)))
 }
 
 fn publish_file(
@@ -782,7 +770,7 @@ fn publish_file(
     mut source: impl Read,
 ) -> Result<String> {
     let upload = worker
-        .request(Method::POST, "/uploads")
+        .request(Method::POST, "/uploads")?
         .key(key)
         .value(reservation)?
         .json(&[201])?;
@@ -804,7 +792,7 @@ fn publish_file(
         source.read_exact(&mut bytes)?;
         let digest = hash(&bytes);
         let reply = worker
-            .request(Method::PUT, &format!("/uploads/{upload_id}/parts/{part}"))
+            .request(Method::PUT, &format!("/uploads/{upload_id}/parts/{part}"))?
             .part(bytes, &digest)
             .json(&[200])?;
         if reply["part"] != part || reply["size"] != size || reply["sha256"] != digest {
@@ -816,7 +804,7 @@ fn publish_file(
         remaining -= size as u64;
     }
     let mut verified = worker
-        .request(Method::POST, &format!("/uploads/{upload_id}/complete"))
+        .request(Method::POST, &format!("/uploads/{upload_id}/complete"))?
         .json(&[200, 202])?;
     for _ in 0..100 {
         if verified["state"] == "verified" {
@@ -824,7 +812,7 @@ fn publish_file(
         }
         thread::sleep(Duration::from_millis(200));
         verified = worker
-            .request(Method::GET, &format!("/uploads/{upload_id}"))
+            .request(Method::GET, &format!("/uploads/{upload_id}"))?
             .json(&[200])?;
     }
     if verified["state"] != "verified"
@@ -838,4 +826,48 @@ fn publish_file(
         ));
     }
     Ok(blob_id.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_source_keeps_frozen_bytes_when_author_output_is_replaced() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let test_dir = parent.mkdir(&local::unique()).unwrap();
+        let outputs = test_dir.mkdir("outputs").unwrap();
+        let uploads = test_dir.mkdir("uploads").unwrap();
+        outputs
+            .write_new("result", b"verified bytes", PRIVATE)
+            .unwrap();
+        let initial = outputs.stat("result").unwrap().unwrap();
+        let (mut frozen, size, sha256) =
+            snapshot_output(&uploads, &outputs, "result", &initial, 100)
+                .unwrap()
+                .unwrap();
+        outputs.remove_file("result").unwrap();
+        outputs
+            .write_new("result", b"replacement", PRIVATE)
+            .unwrap();
+        assert!(uploads.names().unwrap().is_empty());
+        let mut bytes = Vec::new();
+        frozen.read_to_end(&mut bytes).unwrap();
+        assert_eq!(size, 14);
+        assert_eq!(bytes, b"verified bytes");
+        assert_eq!(sha256, hash(&bytes));
+        std::fs::remove_dir_all(test_dir.path).unwrap();
+    }
+
+    #[test]
+    fn log_reopen_rejects_symbolic_link() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let test_dir = parent.mkdir(&local::unique()).unwrap();
+        std::os::unix::fs::symlink("target", test_dir.path.join("stdout")).unwrap();
+        assert!(test_dir.append_file("stdout").is_err());
+        assert!(test_dir.stat("target").unwrap().is_none());
+        std::fs::remove_dir_all(test_dir.path).unwrap();
+    }
 }

@@ -302,13 +302,21 @@ impl Dir {
     }
 
     pub fn file(&self, name: &str) -> Result<File> {
+        self.open_regular(name, OFlags::RDONLY)
+    }
+
+    pub fn append_file(&self, name: &str) -> Result<File> {
+        self.open_regular(name, OFlags::WRONLY | OFlags::APPEND)
+    }
+
+    fn open_regular(&self, name: &str, access: OFlags) -> Result<File> {
         let stat = self
             .stat(name)?
             .ok_or_else(|| Error::local("Required local file is missing"))?;
         if !regular(&stat) {
             return Err(Error::invalid("Expected a regular file with one link"));
         }
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let flags = access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let fd = map_fs(fs::openat(&self.file, name, flags, Mode::empty()))?;
         let opened = map_fs(fs::fstat(&fd))?;
         if !regular(&opened) || !same_file(&stat, &opened) {
@@ -361,6 +369,21 @@ impl Dir {
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         Ok(map_fs(fs::openat(&self.file, name, flags, mode))?.into())
+    }
+
+    pub fn private_scratch(&self) -> Result<File> {
+        let name = format!(".scratch-{}", Uuid::new_v4());
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = map_fs(fs::openat(
+            &self.file,
+            name.as_str(),
+            flags,
+            Mode::RUSR | Mode::WUSR,
+        ))?;
+        // Remove the name before writing bytes so the snapshot cannot be replaced or reopened.
+        self.remove_file(&name)?;
+        Ok(file.into())
     }
 
     pub fn write_new(&self, name: &str, bytes: &[u8], mode: Mode) -> Result<()> {

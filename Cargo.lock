@@ -105,6 +105,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "close_fds"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc416f33de9d59e79e57560f450d21ff8393adcf1cdfc3e6d8fb93d5f88a2ed"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -202,6 +212,7 @@ name = "enumeray-cli"
 version = "2.0.0-dev"
 dependencies = [
  "base64 0.22.1",
+ "close_fds",
  "reqwest",
  "rustix",
  "serde",

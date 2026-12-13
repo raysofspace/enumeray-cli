@@ -38,20 +38,12 @@ pub fn submit(
     if let Some(metadata) = &previous {
         verify_workspace(metadata, session)?;
     }
-    validate_inputs(workspace)?;
     session.verify()?;
     let description = session
         .request(Method::GET, &format!("/shares/{share}"))
         .json(&[200])?;
-    let version = required_id(&description, "version_id")?;
-    if description["share"] != share || !local::simple_contract(&description["inputs"]) {
-        return Err(Error::invalid(
-            "The share requires unsupported input or parameter declarations",
-        ));
-    }
-    if description["online"] != true {
-        return Err(Error::new(1, "share_offline", "The share is offline"));
-    }
+    let (version, publisher) = preflight(&description, share)?;
+    validate_inputs(workspace)?;
     let meta = workspace.ensure(".enumeray")?;
     let runs = workspace.ensure("runs")?;
     let local_id = format!("r{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -88,6 +80,9 @@ pub fn submit(
     }
     let run = runs.child(&name)?;
     let _run_lock = run.lock("record.lock")?;
+    output
+        .submission_notice(&local_id, publisher)
+        .map_err(|error| error.with_details(event_data(&run, &record, true)))?;
     let admission = submit_prepared(session, &run, &mut record, &idempotency_key);
     if let Err(error) = admission {
         return Err(error.with_details(event_data(&run, &record, true)));
@@ -110,6 +105,28 @@ pub fn submit(
     )
 }
 
+fn preflight<'a>(description: &'a Value, share: &str) -> Result<(&'a str, &'a str)> {
+    let version = required_id(description, "version_id")?;
+    if description["share"] != share || !description["online"].is_boolean() {
+        return Err(Error::invalid(
+            "The share description does not match the requested share",
+        ));
+    }
+    if description["online"] == false {
+        let mut offline = Error::new(1, "share_offline", "The share is offline");
+        offline.retryable = true;
+        return Err(offline);
+    }
+    if !local::simple_contract(&description["inputs"]) {
+        return Err(Error::invalid(
+            "The share requires unsupported input or parameter declarations",
+        ));
+    }
+    required_id(&description["publisher"], "user_id")?;
+    let publisher = required_string(&description["publisher"], "email")?;
+    Ok((version, publisher))
+}
+
 fn submit_prepared(session: &Session, run: &Dir, record: &mut Value, key: &str) -> Result<()> {
     let mut attempts = 0;
     let receipt = loop {
@@ -121,8 +138,12 @@ fn submit_prepared(session: &Session, run: &Dir, record: &mut Value, key: &str) 
             .json(&[201])
         {
             Ok(receipt) => break receipt,
-            Err(error) if error.retryable() && attempts < 3 => {
-                thread::sleep(Duration::from_millis(200))
+            Err(error)
+                if error.retryable()
+                    && attempts < 3
+                    && !matches!(error.code.as_str(), "share_offline" | "queue_full") =>
+            {
+                thread::sleep(Duration::from_millis(200));
             }
             Err(error) => return Err(error),
         }
@@ -570,5 +591,20 @@ fn finish(
             Ok(3)
         }
         Err(error) => Err(error.with_details(event)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_description_yields_retryable_error_before_contract_input_checks() {
+        let share = "sh_00000000000000000000000000000000";
+        let description = json!({"share": share, "online": false, "version_id": "550e8400-e29b-41d4-a716-446655440000"});
+        let error = preflight(&description, share).unwrap_err();
+        assert_eq!(error.code, "share_offline");
+        assert_eq!(error.status, 1);
+        assert!(error.retryable());
     }
 }

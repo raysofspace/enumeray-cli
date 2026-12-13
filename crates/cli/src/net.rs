@@ -1,4 +1,5 @@
 use crate::local::{self, Dir, JSON_LIMIT, canonical, decode, required_id, required_string};
+use crate::worker_session::Validity;
 use crate::{Error, Result};
 use reqwest::blocking::{Client as HttpClient, Response};
 use reqwest::{Method, Url, redirect::Policy};
@@ -31,6 +32,8 @@ struct Credential {
 
 pub struct Session {
     pub transport: Transport,
+    pub issuer: String,
+    pub client_id: String,
     pub user_id: String,
     pub email: String,
     pub bearer: String,
@@ -85,6 +88,8 @@ pub fn load_session() -> Result<Session> {
     let transport = Transport::new(origin)?;
     let session = Session {
         transport,
+        issuer: config.issuer,
+        client_id: config.client_id,
         user_id: credential.user_id,
         email: credential.email,
         bearer: credential.access_token,
@@ -220,44 +225,61 @@ impl Transport {
     pub fn request(&self, method: Method, path: &str, token: &str) -> Request {
         let url = format!("{}/api/v2{path}", self.origin);
         let builder = self.client.request(method, url).bearer_auth(token);
-        Request(builder)
+        Request {
+            builder,
+            authority: None,
+        }
     }
 }
 
-pub struct Request(reqwest::blocking::RequestBuilder);
+pub struct Request {
+    builder: reqwest::blocking::RequestBuilder,
+    authority: Option<Validity>,
+}
 
 impl Request {
-    pub fn lease(self, id: &str) -> Self {
-        Self(self.0.header("X-Lease-Id", id))
+    pub fn authorize_until(mut self, validity: Validity) -> Self {
+        self.authority = Some(validity);
+        self
     }
 
-    pub fn key(self, id: &str) -> Self {
-        Self(self.0.header("Idempotency-Key", id))
+    pub fn lease(mut self, id: &str) -> Self {
+        self.builder = self.builder.header("X-Lease-Id", id);
+        self
     }
 
-    pub fn part(self, bytes: Vec<u8>, digest: &str) -> Self {
-        Self(
-            self.0
-                .header("X-Part-SHA256", digest)
-                .header("Content-Type", "application/octet-stream")
-                .body(bytes),
-        )
+    pub fn key(mut self, id: &str) -> Self {
+        self.builder = self.builder.header("Idempotency-Key", id);
+        self
     }
 
-    pub fn value(self, body: &Value) -> Result<Self> {
-        Ok(Self(
-            self.0
-                .header("Content-Type", "application/json")
-                .body(canonical(body)?),
-        ))
+    pub fn part(mut self, bytes: Vec<u8>, digest: &str) -> Self {
+        self.builder = self
+            .builder
+            .header("X-Part-SHA256", digest)
+            .header("Content-Type", "application/octet-stream")
+            .body(bytes);
+        self
     }
 
-    pub fn timeout(self, duration: Duration) -> Self {
-        Self(self.0.timeout(duration))
+    pub fn value(mut self, body: &Value) -> Result<Self> {
+        self.builder = self
+            .builder
+            .header("Content-Type", "application/json")
+            .body(canonical(body)?);
+        Ok(self)
+    }
+
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.builder = self.builder.timeout(duration);
+        self
     }
 
     pub fn send(self, statuses: &[u16]) -> Result<Response> {
-        let response = self.0.send().map_err(|_| Error::network())?;
+        if let Some(authority) = self.authority {
+            authority.check()?;
+        }
+        let response = self.builder.send().map_err(|_| Error::network())?;
         let status = response.status().as_u16();
         if statuses.contains(&status) {
             return Ok(response);
