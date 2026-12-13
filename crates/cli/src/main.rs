@@ -147,8 +147,9 @@ impl Error {
             .as_str()
             .filter(|id| local::uuid(id))
             .map(str::to_owned);
+        // A server error can arrive after the operation committed.
         error.operation_response =
-            matches!(status, 400..=599) && status != 401 && error.request_id.is_some();
+            matches!(status, 400..=499) && status != 401 && error.request_id.is_some();
         error.retryable = !matches!(status, 300..=399 | 401 | 403 | 404 | 410)
             && object["retryable"]
                 .as_bool()
@@ -830,4 +831,27 @@ fn main() -> ExitCode {
         }
     };
     ExitCode::from(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_error_does_not_definitively_reject_the_operation() {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let failure = Error::service(
+            500,
+            &json!({"code": "internal_error", "retryable": false, "request_id": id}),
+        );
+        assert_eq!(failure.request_id.as_deref(), Some(id));
+        assert!(!failure.retryable());
+        assert!(!failure.rejects_operation());
+
+        let denial = Error::service(
+            403,
+            &json!({"code": "forbidden", "retryable": false, "request_id": id}),
+        );
+        assert!(denial.rejects_operation());
+    }
 }
