@@ -283,6 +283,25 @@ paths:
         '204':
           description: Released or already closed. Accepted runs remain pinned.
         default: {$ref: '#/components/responses/Failure'}
+  /worker/versions/{version_id}/reclamation:
+    get:
+      operationId: inspectReleaseReclamation
+      summary: Check service use of a staged release
+      description: Requires the bound worker's live lease and a previously published version of its share.
+        The host must also verify local release use before reclamation.
+      tags: [Workers]
+      security:
+        - {Worker: []}
+      parameters:
+        - {$ref: '#/components/parameters/Lease'}
+        - {$ref: '#/components/parameters/Version'}
+      responses:
+        '200':
+          description: The service's decision for this version and worker lease.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReleaseReclamation'}
+        default: {$ref: '#/components/responses/Failure'}
   /worker/assignments:
     get:
       operationId: listAssignments
@@ -978,6 +997,27 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/Id'}
             - {type: 'null'}
+    ReleaseReclamation:
+      description: A fresh service assessment for a published version under one live lease.
+      type: object
+      additionalProperties: false
+      required: [version_id, digest, lease_id, reclaimable]
+      properties:
+        version_id: {$ref: '#/components/schemas/Id'}
+        digest: {$ref: '#/components/schemas/Digest'}
+        lease_id: {$ref: '#/components/schemas/Id'}
+        reclaimable:
+          type: boolean
+          description: The version is inactive and no accepted run still requires service execution or delivery.
+      examples:
+        - version_id: 550e8400-e29b-41d4-a716-446655440001
+          digest: 'f1291650ce4ecd7b36dea4b249c9c8338b2141a2dcb273a14ff8efe8e2eef89a'
+          lease_id: 550e8400-e29b-41d4-a716-446655440040
+          reclaimable: false
+        - version_id: 550e8400-e29b-41d4-a716-446655440001
+          digest: 'f1291650ce4ecd7b36dea4b249c9c8338b2141a2dcb273a14ff8efe8e2eef89a'
+          lease_id: 550e8400-e29b-41d4-a716-446655440040
+          reclaimable: true
     Activation:
       description: Compare both expected values with the current publication. For first activation use a null
         expected_version_id and expected_activation_seq zero. Trial is null exactly when the candidate omits smoke_test.

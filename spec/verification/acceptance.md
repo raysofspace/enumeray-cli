@@ -226,6 +226,36 @@ Prepare two display-name overrides for A from sequence 3. Commit one and
 require sequence 4. Submit the other with its original expectation, observe
 the same conflict and verify that the committed name survives.
 
+Exercise [staged-release reclamation](#reclaim-staged-releases) on the paired
+service and worker.
+
+### Reclaim staged releases
+
+1. Publish A, accept a run without claiming it and activate B. Check
+   that A stays staged even with an empty assignment list, and that B
+   stays staged as the active version. Claim A's run and finish execution
+   while holding result or log completion. Require the service to keep
+   protecting A. After delivery settles, wait for the worker to reclaim
+   A's staged tree. Compare the author source with the fixture, read A's
+   published contract through the API and collect the exact finalized result.
+2. Close recovery for an unknown execution pinned to a superseded
+   release. Require the service check to allow reclamation, then withhold
+   local proof that the execution and its hooks have stopped using that
+   release. Require the worker to keep it. With a different share's
+   bound worker, require `404 not_found`. With a lost lease, require
+   `409 stale_lease` and discard any delayed positive response.
+3. Race reclamation and reactivation in both orders. When activation
+   wins, keep the staged release. When detachment wins, restage the
+   identical digest before activation, then verify a fresh run uses the
+   original version and bytes. Repeat with unavailable original bytes
+   and require a diagnostic with the current version still serving.
+   With an unresolved activation reply, keep the release until the
+   activation has been reconciled. After a failed service check, keep the
+   release until a new authorized check succeeds.
+4. Interrupt deletion after detachment, stage the same digest again and
+   resume maintenance. Require the new canonical directory to remain
+   usable and the detached directory to be reclaimed.
+
 #### AC-01
 
 **[Invite a verified recipient](../behaviour/access.md)**

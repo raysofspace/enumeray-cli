@@ -69,8 +69,35 @@ Reconcile a lost reply using the exact saved request and key, then read the
 current publication. The stored response confirms the original operation's
 outcome. Use the current owner state to decide what to serve.
 
-The display override never changes the reference or creates a new digest. Each fresh acceptance checks the active pointer again. An accepted run keeps its version and worker, including across restart. Keep every activated release. Unassigned queued work is invisible to the assignment listing, so an empty list cannot authorize local release deletion.
+The display override never changes the reference or creates a new digest. Each fresh acceptance checks the active pointer again. An accepted run keeps its version and worker, including across restart. Its staged release remains protected by the [reclamation rules](#reclaim-staged-releases).
 
 First activation failure leaves an inaccessible reservation. On update failure, keep serving the prior verified version when the worker is healthy, emit a candidate failure diagnostic and leave the display name intact. A worker unable to serve safely must close admission. A new process with a failed candidate can recover the previous active release from the binding. Exit with an error if no usable version exists.
 
 `share --with` issues an invitation only after the requested activation succeeds. Ctrl+C closes admission through [drain or lease release](workers.md#draining-on-shutdown). Lease expiry closes admission if the worker loses contact. The stable share continues to support authorized inspection and access management while offline. Stopping admission is the baseline way to withdraw service. Permanent share deletion is outside this version.
+
+## Reclaim staged releases
+
+The worker reclaims eligible superseded staged copies in bounded background
+passes after startup reconciliation and while it serves the share. Keep
+the activation records and the immutable published version identity.
+
+1. Under the exclusive local worker lock, serialize the reclamation decision
+   for this digest against staging, activation and new local uses of the
+   release. Keep it while a run, trial, hook or pending activation may
+   still use it. Treat unconfirmed execution, incomplete journal evidence
+   and an activation that may still commit as reasons to keep the copy.
+2. While holding that local exclusion, obtain a fresh [service decision](../interfaces/api.md#inspect-staged-release-reclamation).
+   Require a true decision for the same version, digest and still-current
+   lease. If the check fails or the worker loses its lease before detachment,
+   keep the release and check again after reconciliation. Apply the decision
+   within this attempt.
+3. Durably detach the exact `releases/<digest>/` directory by renaming it to a
+   private cleanup path before releasing local exclusion. Delete the
+   detached tree without following links. Retry interrupted deletion
+   against that detached path. The author's project and per-run state are
+   outside the reclamation target.
+
+To reactivate a reclaimed version, stage and verify the exact recorded digest
+and runtime under the same local exclusion before sending activation. Apply
+the usual trial and conditional activation rules. If the release cannot be
+restaged, report the version and preserve the current publication.

@@ -19,7 +19,7 @@ The [OpenAPI 3.1 contract](openapi.yaml) defines every request, response, parame
 | Owner or recipient | `shares:read` | Redeem a valid invitation as its intended recipient. List published shares and describe published versions as their owner or current grantee. |
 | Submitter | `runs:write` | Stage own inputs and submit to accessible shares. Request cancellation of one's own accepted runs. |
 | Submitter | `runs:read` | List and inspect own retained runs, and read their logs and output bytes. |
-| Bound worker | `Worker` scheme | Lease, claim and reconcile work for exactly one share. Read assigned inputs and upload logs and outputs under that assignment. |
+| Bound worker | `Worker` scheme | Lease, claim and reconcile work for exactly one share. Read assigned inputs and upload logs and outputs under that assignment. Check staged-release reclamation for the bound share. |
 
 The worker uses a short-lived `enumeray-worker` audience credential, never the owner's bearer. A worker ID alone grants nothing. Worker tokens cannot access user or management operations. User tokens cannot call `/worker/*`. Shared file endpoints authorize the relevant user scope **or** a worker token and the active `X-Lease-Id`. Recheck resource ownership on each part, continuation and download. A share owner has no general HTTP access to recipients' run records. The author's machine necessarily sees the work it executes.
 
@@ -81,6 +81,11 @@ Use the `active_version_id` and `activation_seq` returned together in
 A reservation starts with a null active version and sequence 0. Read the
 pair before preparing the activation and preserve it through staging and
 trial. Recovering a reservation returns the current pair.
+
+The bound host serializes staging and activation with [local release
+reclamation](../behaviour/sharing.md#reclaim-staged-releases). Send a fresh
+activation only after verifying the presence of the exact staged release
+on that host.
 
 For a fresh activation, check the owner, candidate, trial, `worker_id` and
 ready `lease_id` with `draining: false`. Compare both expected values under
@@ -147,13 +152,14 @@ A missing start time remains `null`. A confirmed terminal state has `finished_at
 
 ## Outbound worker
 
-All calls originate at the host. A signed-in owner obtains a worker credential. The worker presents that credential and its live `X-Lease-Id` for each assignment and transfer call. The lease acquisition body supplies its own ID. The service fences stale generations at commit, including long polls completing after lease expiry.
+All calls originate at the host. A signed-in owner obtains a worker credential. The worker presents that credential and its live `X-Lease-Id` for assignments, transfers and reclamation checks. The lease acquisition body supplies its own ID. The service fences stale generations at commit, including long polls completing after lease expiry.
 
 | Method and path | Request and successful response | Semantics |
 | --- | --- | --- |
 | `POST /shares/{share}/workers` | `WorkerBinding` → `201 WorkerCredential` | Owner only. First call binds the worker UUID permanently to this share. Issue a 15-minute bearer. |
 | `PUT /worker/lease` | `LeaseRequest` → `200 Lease` | Establish a fresh generation, renew it, change readiness or close admission for a drain. |
 | `DELETE /worker/lease` | Empty → `204` | Release the lease and fence this generation. Safe to repeat without affecting a successor. |
+| `GET /worker/versions/{version_id}/reclamation` | Empty → `200 ReleaseReclamation` | Check whether a previously published release can be reclaimed. Require the bound worker's live lease. |
 | `GET /worker/assignments` | `cursor`, `limit` → `200 AssignmentPage` | Recover a stable snapshot of unfinished retained assignments, including terminal runs with open logs or a pending result. Read the recovery disposition before acting. |
 | `POST /worker/claim` | Empty, optional `wait` → `200 Assignment` or `204` | Claim one pinned run or report no work. Use a fresh key for each new poll. |
 | `GET /worker/assignments/{run_id}` | Empty → `200 Assignment` | Check assignment identity, next revision and log position, current result and cancellation. |
@@ -168,6 +174,23 @@ All calls originate at the host. A signed-in owner obtains a worker credential. 
 3. Before becoming ready, page through all assigned work and reconcile it with the local journal and [execution evidence](execution.md). Include scheduler jobs and work pinned to older versions. Read or repair existing assignments while recovering. Hold new claims and admission. Recover release digests and quarantine uncertain launches. If the lease is lost during normal service, reacquire from the beginning. During a drain, follow the shutdown protocol.
 4. Set `ready: true` under the same lease only when reconciliation is complete. A live ready lease permits claims of accepted work pinned to the worker. Fresh admissions and activations also require `draining: false`. Renew independently of long polls, execution and byte transfers. Releasing or losing the lease closes admission and fences future service writes. It never implicitly cancels jobs or reassigns them.
 5. On shutdown [drain or detach](../behaviour/workers.md#draining-on-shutdown), then close the lease and preserve evidence. If release cannot reach the service, expiry supplies the bound. A restarted process uses a new generation after the prior one closes. A stale call returns `409 stale_lease`. Never rely on a client's clock or an old success response as launch permission.
+
+### Inspect staged release reclamation
+
+Read the published version, share's active pointer, current worker lease
+and pending run pins in one service decision serialized with activation
+and admission. Return `reclaimable: true` only if the version is inactive
+and every accepted run pinned to it has settled service delivery or had
+its recovery closed. Count unassigned queued work. A pin with null
+`expires_at` is still pending. Retained metadata and files from a run
+with a recorded expiry can coexist with reclamation.
+
+Return the version ID, its recorded digest, the checked lease ID and
+the decision. Return `409 stale_lease` when the authenticated worker's
+lease is fenced. Return `404 not_found` for an unknown, foreign or
+unpublished version. Use the response only for the local
+[reclamation attempt](../behaviour/sharing.md#reclaim-staged-releases)
+that requested it.
 
 ### Configure the waiting-run limit
 

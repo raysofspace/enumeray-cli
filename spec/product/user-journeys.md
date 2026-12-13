@@ -235,6 +235,11 @@ Previously accepted runs, including jobs still queued, use their original
 release. If the worker reports the old release or runtime is missing, restore
 the matching private release or runtime to reopen that version.
 
+After the queued jobs have finished and their results and logs have
+settled, the worker can remove its staged copy of the superseded release.
+If the author later reactivates that version, the worker stages and
+verifies the matching files again.
+
 If another publication commits during the update, the service rejects the
 outdated activation, including after a rollback to the same version. Review
 the current version before starting the update again.

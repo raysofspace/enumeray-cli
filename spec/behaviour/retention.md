@@ -10,7 +10,7 @@ Retention is measured by server UTC time. User-visible expiry ends access atomic
 | Access and replay | Invitation, consumed verifier and sensitive replay lifetimes follow [access](access.md) and [API replay](../interfaces/api.md#replay-and-concurrent-mutations). Destroy invalidated secret envelopes immediately. Retain the audit identity of a revocation. |
 | Empty claim reply | Reclaim the replay record after the original lease is permanently closed. Preserve the lease fence. See [empty claim replies](../interfaces/api.md#empty-claim-replies). |
 | Run key | Preserve an irreversible keyed request fingerprint, principal, operation, key and expired run ID as a permanent tombstone. No file names, parameters, logs, tokens or bytes in this record. An expired replay cannot create work. |
-| Host state | Retain unresolved trials, intents, workspaces and unsent reports. Reclaim a finished run's working files only after terminal, output and log acknowledgements are durable. Keep activation records and every activated release. An assignment list cannot prove that a superseded release has no queued pins. |
+| Host state | Retain unresolved trials, intents, workspaces and unsent reports. Reclaim a finished run's working files only after terminal, output and log acknowledgements are durable. Keep activation records. The worker reclaims inactive staged copies under the [release reclamation rules](sharing.md#reclaim-staged-releases). |
 | Recipient copies | Remain under the recipient's control. Completed transfer scratch is removable after verification. No service action remotely deletes a local bundle or export. |
 
 ## Run retention
