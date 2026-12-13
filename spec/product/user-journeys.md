@@ -270,6 +270,23 @@ saved byte count and SHA-256. If the output is pending, add `--wait`. If
 the share is offline or Lee's grant has been revoked, the accepted run stays
 accessible to Lee through its retention period.
 
+### Inspect or stop an active run from another machine
+
+If `runs` shows that another run is still active, use its listed ID to
+follow the retained logs and new entries.
+
+```sh
+enumeray logs --run-id RUN_ID --follow
+```
+
+If Lee decides to stop that run, use the same ID from another terminal.
+The command waits for the actual terminal outcome, including normal
+completion if it wins the race with cancellation.
+
+```sh
+enumeray cancel --run-id RUN_ID --wait
+```
+
 ## Upgrade without disturbing existing work
 
 The author edits `run.py`, stops the foreground worker, and runs

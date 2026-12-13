@@ -573,6 +573,33 @@ before creating output paths. Require `410 run_expired` for the submitter's
 inspection, input metadata read and collection at expiry. Preserve existing
 local files.
 
+### Logs and cancellation from another machine
+
+Use a separate cancellable run that emits distinguishable stdout and stderr
+records. Revoke the grant after acceptance while the run is still active.
+From an empty directory in a new home, sign in as the submitter and obtain
+the service UUID from `runs`. Read `logs --run-id RUN_ID --stream stderr`.
+Require the retained stderr bytes through the initial snapshot boundary.
+In JSON mode, follow both streams with `logs --run-id RUN_ID --follow`.
+Disconnect after a page is consumed, resume from its cursor and require
+each retained offset once in service order.
+
+Hold terminal confirmation and drop a committed cancellation reply for
+`cancel --run-id RUN_ID`. Require its retry to report the same run and
+`requested` disposition. Repeat with `--wait`. Confirm termination while
+holding log closure. Require one JSON result with `run_id`,
+the actual terminal observation and exit 0. Then close the logs and require
+the follower to drain the retained history before exiting. In a separate
+race, let the program finish normally while cancellation is pending. Require
+`cancel --run-id RUN_ID --wait` to report `succeeded` and `superseded`.
+
+Try both commands under another account, including the share owner.
+Require `404 not_found` before any log bytes or cancellation mutation.
+At expiry require `410 run_expired` for the submitter. For each command
+try a malformed UUID and a valid UUID combined with a local run selector.
+Require exit 2 before service requests. Throughout, verify that the new
+directory has no run records or output files created by these commands.
+
 ### Execution and recovery
 
 #### WK-01
@@ -778,6 +805,9 @@ default. Require the original receipt and the same accepted input metadata.
 
 Race claim with cancellation. Pre-claim cancellation returns a closed log and finalized empty incomplete manifest. After claim, disconnect and repeat cancellation. One durable request survives. Unsupported cancellation exits 1. Natural completion remains successful with superseded disposition.
 
+Exercise repeated cancellation and terminal observation in the
+[service ID case](#logs-and-cancellation-from-another-machine).
+
 Run a cancellable publication with a five-second execution budget and one
 worker slot under a controlled clock. Verify its deadline uses the proven
 start. Restart before expiry and recover the same deadline under the
@@ -860,6 +890,9 @@ with a full queue and verify that automatic cancellation releases the place.
 **[Reconnect logs and report truncation](../behaviour/logging.md)**
 
 Split arbitrary bytes across streams and pages. Drop the append reply and disconnect a follower mid-page. Observe each offset once in order during that follow. Verify stream filters, empty pages, literal marker text, forced truncation at the configured boundary and final closure.
+
+Exercise cursor recovery without a workspace in the
+[service ID case](#logs-and-cancellation-from-another-machine).
 
 ### Files and protocol
 

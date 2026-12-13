@@ -6,7 +6,19 @@ Separate a failed transport attempt from the logical action. Before each side ef
 
 Apply [HTTP replay rules](../interfaces/api.md#replay-and-concurrent-mutations). Retry transport interruption, retryable 5xx and rate limits with exponential delays starting at 250 ms, doubling to a 10-second ceiling with full jitter. Respect a longer `Retry-After`. Refresh expired authorization once. Never downgrade TLS, follow a credentialed cross-origin redirect, retry validation or permission failures blindly, or substitute a fresh mutation key.
 
-Bound each ordinary connection attempt to ten seconds and each stalled response to 60 seconds without progress. A finite operation returns exit 1 after five consecutive failed attempts with its local reference, last trustworthy observation and recovery action. Waiting and following can wait indefinitely for **healthy** pending observations when no [collection deadline](../interfaces/cli.md#limit-the-wait-for-collection) applies. Apply the same failure budget to a sustained service outage and preserve the cursor or journal. A foreground worker keeps reconciling with capped backoff while enforcing lease loss locally. Ctrl+C interrupts waits, independent of server state.
+Bound each ordinary connection attempt to ten seconds and each stalled
+response to 60 seconds without progress. A finite operation returns exit 1
+after five consecutive failed attempts. Report the recovery action and
+include the run reference and last trustworthy observation when available.
+Use the service UUID as the run reference for a command using `--run-id`.
+
+Waiting and following can wait indefinitely for **healthy** pending
+observations when no [collection deadline](../interfaces/cli.md#limit-the-wait-for-collection)
+applies. Apply the same failure budget to a sustained service outage.
+[Log readers](logging.md) keep their cursor within the invocation, and
+transfers preserve their journals. A foreground worker keeps reconciling
+with capped backoff while enforcing lease loss locally. Ctrl+C interrupts
+waits, independent of server state.
 
 ## Decision table
 

@@ -23,8 +23,8 @@ submit --resume RUN [--wait [--require-success] [--wait-timeout DURATION]]
 runs
 status [RUN] [--watch | --outputs]
 status --run-id RUN_ID --outputs
-logs [RUN] [--follow] [--stream stdout|stderr|all]
-cancel [RUN] [--wait]
+logs [RUN | --run-id RUN_ID] [--follow] [--stream stdout|stderr|all]
+cancel [RUN | --run-id RUN_ID] [--wait]
 collect [RUN] [--output DIR | --file OUTPUT_PATH] [--wait]
 collect --run-id RUN_ID [--output DIR] [--file OUTPUT_PATH] [--wait]
 
@@ -43,7 +43,7 @@ Global `-C DIR` selects an existing directory before resolving relative command 
 
 * `SHARE` is the opaque reference printed on activation, e.g. `sh_0123456789abcdef0123456789abcdef`. A display name, path or URL cannot select a share.
 * `VERSION_ID` is a canonical lower-case UUID such as the `version_id` reported by `describe`. Reject an invalid ID as an invocation error.
-* `RUN_ID` is a canonical lower-case service run UUID, such as a run ID printed by `runs`. An invalid UUID is an invocation error.
+* `RUN_ID` is a canonical lower-case service run UUID, such as a run ID printed by `runs`. Use `--run-id` as the sole run selector with the signed-in submitter on the configured service. An invalid UUID or a simultaneous local `RUN` selector exits 2 before service requests or workspace changes.
 * `RUN` is an exact workspace-local ID or alias. No prefix, directory timestamp, global search or implicit most recent run. When one run is required and the count differs from one, report available references with exit 2. An explicit unknown or ambiguous reference also exits 2.
 * A display `NAME` is a nonblank string of 1–120 characters without control characters. A run alias follows [workspace rules](workspace.md#identity). A mailbox must satisfy the [access rules](../behaviour/access.md).
 * `PATH` and `DIR` may be absolute or relative. The CLI must detect unsafe paths and collisions **before** replacing or transmitting any affected file.
@@ -256,8 +256,8 @@ workspace records.
 
 Without a target, list every local run in directory order, including interrupted preparations and submissions. With a target, report one. Include local phase, receipt if any, version, observed execution and cancellation, timestamps, log closure, result availability, completeness and local collection status. When a refresh fails, mark that observation stale, retain the last data and exit 1. An empty workspace returns an empty list successfully.
 
-Use the [merged run observation](workspace.md#merge-run-observations) for
-status, cancellation waits and collection decisions, including
+For workspace-local runs, use the [merged run observation](workspace.md#merge-run-observations)
+for status, cancellation waits and collection decisions, including
 `submit --wait`. A delayed older reply uses the newer saved observation
 for reporting. Apply the usual refresh failure rules when an observation
 cannot be obtained or the service reports an access or expiry error.
@@ -292,15 +292,45 @@ same output details as workspace `status RUN --outputs`, including
 pending, empty and unavailable inventories and the download deadline.
 Read only service metadata and use no local workspace record. Return a
 service error on denial or expiry. This mode requires `--outputs`.
-Combining it with a local `RUN` or `--watch` exits 2 before a service request.
+Combining it with `--watch` exits 2 before a service request.
 
 ### logs
 
-Require one accepted run. Replay retained bytes in service order. Default `--stream all` forwards stdout and stderr separately, with diagnostics clearly distinguished. The other selectors emit only the selected stream to its corresponding descriptor. Without `--follow`, drain through the initial high-water mark. `--follow` continues until the service reports that the retained history is closed and drained. Resume disrupted reads by cursor. Report missing history explicitly. Ctrl+C ends following only. [Log semantics](../behaviour/logging.md)
+Select one accepted run by the workspace `RUN` rules or by `--run-id RUN_ID`.
+With a service run ID, read `GET /runs/{run_id}/logs` from any directory
+without using a workspace record. Apply the same submitter authorization
+through retention, including after grant revocation.
+
+Replay retained bytes in service order. Default `--stream all` forwards
+stdout and stderr separately, with diagnostics clearly distinguished. The
+other selectors emit only the selected stream to its corresponding descriptor.
+Without `--follow`, drain through the initial high-water mark. `--follow`
+continues until the service reports that the retained history is closed and
+drained. Resume disrupted reads by cursor within the same invocation.
+Report missing history explicitly. Ctrl+C ends following only.
+[Log semantics](../behaviour/logging.md)
 
 ### cancel
 
-Require one accepted run. Return the recorded cancellation and observed state. Repetition is safe. Queued work without an assignment can finalize immediately. For assigned work with no cancellation capability, report unsupported and exit 1. `--wait` observes until confirmed terminal, including normal completion winning a race. Ctrl+C leaves a recorded request durable. Cancelling a terminal run reports that outcome without mutation. If recovery closes before terminal confirmation, `cancel --wait` ends with `recovery_closed` and exit 1. [Run states](../behaviour/runs.md)
+Select one accepted run by the workspace `RUN` rules or by `--run-id RUN_ID`.
+With a service run ID, send `POST /runs/{run_id}/cancel` from any
+directory without using a workspace record. Apply the same submitter
+authorization through retention, including after grant revocation.
+On a lost reply, retry the same request for the same run ID.
+
+Return the recorded cancellation and observed state. Repetition is safe.
+Queued work without an assignment can finalize immediately. For assigned
+work with no cancellation capability, report `cancellation_unsupported`
+and exit 1. With `--wait`, poll `GET /runs/{run_id}` if the cancellation reply
+is nonterminal. Report the confirmed terminal outcome, including normal
+completion winning a race. In service run ID mode, validate each returned
+observation against the selected ID. Use the highest valid observation
+within the invocation under the
+[revision comparison rules](workspace.md#merge-run-observations).
+Ctrl+C leaves a recorded request durable. Cancelling a terminal run reports
+that outcome without mutation. If recovery closes before terminal
+confirmation, `cancel --wait` ends with `recovery_closed` and exit 1.
+[Run states](../behaviour/runs.md)
 
 ### collect
 
@@ -356,8 +386,7 @@ matching existing record in place and publishes no new record. Apply the
 [recovery destination rules](../behaviour/transfers.md#recover-a-result-by-service-run-id).
 
 Report the execution outcome, completeness, publisher email recorded at
-acceptance and absolute destination on success. A workspace-local `RUN`
-combined with `--run-id` exits 2 before network or file changes.
+acceptance and absolute destination on success.
 
 ## Account and access
 
@@ -389,7 +418,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `status` with workspace-local runs | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response. The inventory is in `observation.result` and the nullable deadline is in `observation.expires_at`. |
 | `status --run-id RUN_ID --outputs` | `result` with `run_id, observation` (Run). Use the `status` command field. The inventory is in `observation.result` and the nullable deadline is in `observation.expires_at`. |
 | `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |
-| `cancel` | `local_id, observation` (Run), including cancellation and outcome. |
+| `cancel` | `observation` (Run), including cancellation and outcome. Include `local_id` for a workspace-local selection or `run_id` with `--run-id`. Use the `cancel` command field for both modes. |
 | `collect` with a workspace-local run | `local_id, observation, collection, path` and optional `export` path. On successful `--file` collection also include `file_path`, the absolute path of the selected local file. Pending reports the normal run fields with unfinished collection. |
 | `collect --run-id` | `run_id, observation, collection, path`. Use the `collect` command field. `collection` is `"verified"` after a successful full collection, `"partial"` after a successful `--file` selection and `"absent"` when a result is pending. On successful `--file` selection include `file_path`, the absolute path of the selected file. |
 | `auth` operations | `service, signed_in` and, if signed in, `user_id, email`. |
