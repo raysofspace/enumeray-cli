@@ -129,7 +129,14 @@ Plan the declared outputs for each run around the service's
 [transfer caps](../interfaces/api.md#transfer-protocol). A published result
 can include up to 10,000 entries, with directories counted as entries, and
 up to 1 TiB of file contents. Individual files can be up to
-167,772,160,000 bytes.
+167,772,160,000 bytes. To set a 100 MiB output limit for this share, start
+the worker with the byte limit.
+
+```sh
+enumeray share . --max-output-bytes 104857600
+```
+
+The service records the effective output cap when accepting each run.
 
 If valid output exceeds the entry or byte limit, the worker selects entries
 from required slots first, then considers optional entries. It uses a fixed

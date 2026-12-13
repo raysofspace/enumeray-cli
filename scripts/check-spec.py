@@ -144,15 +144,16 @@ def contracts():
             validator(f"{API.as_uri()}#/components/schemas/{name}").validate(example)
     lease_request = validator(f"{API.as_uri()}#/components/schemas/LeaseRequest")
     acquisition = components["LeaseRequest"]["examples"][0]
-    for cap in (None, 0, 52428800, 2**40):
-        lease_request.validate(dict(acquisition, max_input_bytes=cap))
-    for cap in (-1, 0.5, True, "50MiB", 2**40 + 1):
-        require(not lease_request.is_valid(dict(acquisition, max_input_bytes=cap)),
-                f"Lease request schema accepted invalid input byte limit {cap!r}")
-    for incompatible in ({"ready": True}, {"draining": True}):
-        renewal = dict(acquisition, max_input_bytes=52428800, **incompatible)
-        require(not lease_request.is_valid(renewal),
-                "Lease request schema accepted an input byte limit outside acquisition")
+    for field in ("max_input_bytes", "max_output_bytes"):
+        for cap in (None, 0, 52428800, 2**40):
+            lease_request.validate(dict(acquisition, **{field: cap}))
+        for cap in (-1, 0.5, True, "50MiB", 2**40 + 1):
+            require(not lease_request.is_valid(dict(acquisition, **{field: cap})),
+                    f"Lease request schema accepted invalid {field} value {cap!r}")
+        for incompatible in ({"ready": True}, {"draining": True}):
+            renewal = dict(acquisition, **{field: 52428800}, **incompatible)
+            require(not lease_request.is_valid(renewal),
+                    f"Lease request schema accepted {field} outside acquisition")
     print(f"Checked {len(operations)} operations, {len(components)} API schemas and local references")
     return {path.name: validator(path.as_uri()) for path in schemas}, components
 
@@ -229,6 +230,10 @@ def check_meter(validators, components):
         require(record["observation"][key] == record["receipt"][key], f"Meter {key} mismatch")
 
     observation = record["observation"]
+    missing_output_limit = dict(observation)
+    del missing_output_limit["max_output_bytes"]
+    require(not schema.is_valid(dict(record, observation=missing_output_limit)),
+            "Run record accepted a missing output byte limit")
     initial = dict(observation, observation_revision=0, state="queued", started_at=None,
                    finished_at=None, logs_closed=False, expires_at=None, result=None)
     schema.validate(dict(record, observation=initial, collection="absent"))

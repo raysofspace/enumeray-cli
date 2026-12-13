@@ -900,16 +900,17 @@ components:
       properties:
         user_id: {$ref: '#/components/schemas/Id'}
         email: {$ref: '#/components/schemas/Email'}
-    InputByteLimit:
+    RunByteLimit:
       type: integer
       minimum: 0
       maximum: 1099511627776
-      description: Total input file bytes allowed per run.
+      description: Total file bytes allowed in one input or output inventory for a run.
     Description:
       description: Published contract, share owner identity and availability for an authorized principal.
       type: object
       additionalProperties: false
-      required: [share, name, version_id, publisher, online, max_input_bytes, description, inputs, outputs, can_cancel]
+      required: [share, name, version_id, publisher, online, max_input_bytes, max_output_bytes, description, inputs,
+        outputs, can_cancel]
       properties:
         share: {$ref: '#/components/schemas/ShareRef'}
         name: {$ref: ./schemas/publication.schema.json#/$defs/label}
@@ -918,7 +919,8 @@ components:
         online:
           type: boolean
           description: The active version is accepting new runs under a live ready lease with draining false.
-        max_input_bytes: {$ref: '#/components/schemas/InputByteLimit'}
+        max_input_bytes: {$ref: '#/components/schemas/RunByteLimit'}
+        max_output_bytes: {$ref: '#/components/schemas/RunByteLimit'}
         description: {type: string, maxLength: 4096, default: ''}
         inputs: {$ref: ./schemas/publication.schema.json#/$defs/inputs}
         outputs: {$ref: ./schemas/publication.schema.json#/$defs/outputs}
@@ -932,6 +934,7 @@ components:
             email: owner@example.org
           online: true
           max_input_bytes: 1099511627776
+          max_output_bytes: 1099511627776
           description: ''
           inputs:
             parameters: {type: object, properties: {}, additionalProperties: false}
@@ -1150,12 +1153,18 @@ components:
         max_input_bytes:
           description: Set the share's input byte limit on acquisition. Null restores the default. Omission keeps the saved value.
           oneOf:
-            - {$ref: '#/components/schemas/InputByteLimit'}
+            - {$ref: '#/components/schemas/RunByteLimit'}
+            - {type: 'null'}
+        max_output_bytes:
+          description: Set the share's output byte limit on acquisition. Null restores the default. Omission keeps the saved value.
+          oneOf:
+            - {$ref: '#/components/schemas/RunByteLimit'}
             - {type: 'null'}
       if:
         anyOf:
           - required: [max_queued]
           - required: [max_input_bytes]
+          - required: [max_output_bytes]
       then:
         properties:
           ready: {const: false}
@@ -1170,13 +1179,14 @@ components:
           ready: false
           max_queued: 10
           max_input_bytes: 52428800
+          max_output_bytes: 104857600
         - lease_id: 550e8400-e29b-41d4-a716-446655440042
           ready: false
           max_queued: null
     Lease:
       type: object
       additionalProperties: false
-      required: [lease_id, ready, draining, max_queued, max_input_bytes, expires_at]
+      required: [lease_id, ready, draining, max_queued, max_input_bytes, max_output_bytes, expires_at]
       properties:
         lease_id: {$ref: '#/components/schemas/Id'}
         ready: {type: boolean}
@@ -1188,7 +1198,8 @@ components:
           minimum: 1
           maximum: 4294967295
           description: Effective waiting-run limit for the bound share. Null means unlimited.
-        max_input_bytes: {$ref: '#/components/schemas/InputByteLimit'}
+        max_input_bytes: {$ref: '#/components/schemas/RunByteLimit'}
+        max_output_bytes: {$ref: '#/components/schemas/RunByteLimit'}
         expires_at: {$ref: '#/components/schemas/Timestamp'}
       examples:
         - lease_id: 550e8400-e29b-41d4-a716-446655440040
@@ -1196,6 +1207,7 @@ components:
           draining: true
           max_queued: 10
           max_input_bytes: 52428800
+          max_output_bytes: 104857600
           expires_at: '2026-07-26T14:01:00Z'
     File:
       type: object
@@ -1297,8 +1309,8 @@ components:
       description: A service-issued observation of an accepted run, including its recorded publisher.
       type: object
       additionalProperties: false
-      required: [run_id, share, version_id, publisher, observation_revision, state, cancellation, accepted_at,
-        started_at, finished_at, logs_closed, result, recovery, expires_at]
+      required: [run_id, share, version_id, publisher, max_output_bytes, observation_revision, state, cancellation,
+        accepted_at, started_at, finished_at, logs_closed, result, recovery, expires_at]
       properties:
         run_id: {$ref: '#/components/schemas/Id'}
         share: {$ref: '#/components/schemas/ShareRef'}
@@ -1306,6 +1318,9 @@ components:
         publisher:
           description: The publisher identity recorded at acceptance.
           $ref: '#/components/schemas/Publisher'
+        max_output_bytes:
+          description: The output byte limit recorded at acceptance.
+          $ref: '#/components/schemas/RunByteLimit'
         observation_revision:
           type: integer
           minimum: 0
@@ -1344,6 +1359,7 @@ components:
           publisher:
             user_id: 550e8400-e29b-41d4-a716-446655440010
             email: owner@example.org
+          max_output_bytes: 1099511627776
           observation_revision: 4
           state: succeeded
           accepted_at: '2026-12-11T09:00:05Z'

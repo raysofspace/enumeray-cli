@@ -22,10 +22,10 @@ The private [state base](configuration.md) holds `workers/<worker_id>/` with an 
 
 Private worker state also records the saved `max_parallel` count for the bound share. Write the count atomically under the worker lock. See [parallel job limit](../behaviour/workers.md#parallel-job-limit) for recovery and defaults.
 
-The service saves the share's waiting-run and input byte limits. Persist
-the exact lease acquisition request in the existing lease journal before
-sending it. Include the lease ID and any `max_queued` or `max_input_bytes`
-setting. See [lease configuration](api.md#configure-the-input-byte-limit).
+The service saves the share's waiting-run limit and both file byte limits.
+Persist the exact lease acquisition request in the existing lease journal
+before sending it. Include the lease ID and any supplied limit settings.
+See [lease configuration](api.md#configure-input-and-output-byte-limits).
 
 ## Recipient workspace
 
@@ -93,9 +93,9 @@ when the record has a saved observation.
   differing content as a revision conflict.
 * For a higher revision, store the complete observation. It may skip
   revisions and may resolve `unknown` to `running`. It must preserve fixed
-  identity, the publisher recorded at acceptance, any confirmed terminal
-  state, known start and finish times, closed logs, a finalized result,
-  closed recovery and a recorded expiry.
+  identity, the publisher and output limit recorded at acceptance, any
+  confirmed terminal state, known start and finish times, closed logs,
+  a finalized result, closed recovery and a recorded expiry.
 
 On a revision conflict, including an attempt to regress a fixed fact,
 preserve the saved observation and collected files. Report the local error

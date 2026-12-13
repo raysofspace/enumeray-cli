@@ -80,8 +80,8 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
 4. Inject a valid-shaped reply with the same revision and different
    content. Require exit 1 with `revision_conflict` and preserved record
    and files. Repeat with a higher revision that changes a finalized
-   result or the publisher recorded at acceptance. An identical observation
-   at the saved revision is safe to replay.
+   result, the publisher or the output cap recorded at acceptance. An identical
+   observation at the saved revision is safe to replay.
 
 ## Recover from a worker-state backup
 
@@ -832,6 +832,23 @@ and resume. Require the same retained paths, bytes and omissions. Finalize
 with `state: "succeeded"` and `complete: false`. Collect exactly the retained
 files and verify them. With `--wait --require-success`, require exit 1
 with `success_required` after verification.
+
+Set a small share output cap and accept a run while holding its claim.
+Use a fixture with a required report and an optional archive whose
+combined bytes fit that cap. Lower the cap to the report's length and
+start a successor lease on the same version. Accept a second run with
+identical inputs. Require the first assignment to carry the old cap and
+deliver both files. Require the second to carry the new cap, retain the
+report, set `complete: false` and reserve no upload for the archive. Check
+the author's warning and private omission diagnostics, and show each
+accepted cap in `status RUN --outputs`.
+
+Under a separate disposable assignment accepted with the smaller cap,
+raise the share setting again before finalizing. Use verified files to
+propose a total above the recorded cap and within the current share
+setting. Require `413 limit_exceeded` with no committed result or output
+attachments. Retry with a bounded manifest and verify the resulting
+files. Repeating the successful finalization recovers the same manifest.
 
 #### IO-06
 

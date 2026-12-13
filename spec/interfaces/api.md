@@ -120,7 +120,7 @@ Redemption is atomic and single-use. After a lost reply the same account present
 | `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
 | `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
 
-Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Apply the current [input byte limit](../behaviour/transfers.md#input-byte-limit) and [waiting-run limit](../behaviour/runs.md#waiting-run-limit) in the same transaction before attaching files. Pin the version, worker, share display name, publisher identity, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
+Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Apply the current [input byte limit](../behaviour/transfers.md#input-byte-limit) and [waiting-run limit](../behaviour/runs.md#waiting-run-limit) in the same transaction before attaching files. Pin the version, worker, share display name, publisher identity, effective output byte limit, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
 For a valid fresh submission at the waiting-run limit return `409 queue_full` with
 `retryable: true`. The description's `online` field reports the lease's
 availability. The service checks waiting capacity at admission.
@@ -225,23 +225,26 @@ Renew and change readiness with `max_queued` omitted after acquisition
 is confirmed. Closing a lease preserves the share's saved limit.
 A closed or expired generation returns `409 stale_lease`.
 
-### Configure the input byte limit
+### Configure input and output byte limits
 
-The bound worker sets `max_input_bytes` on lease acquisition with
-`ready: false` and the drain flag omitted. Use an integer in bytes from
-zero through 1 TiB. Explicit null restores the 1 TiB default. Omission
-uses the saved setting, initially null. Save the setting on the share,
-independently of the active version. Use the same acquisition, fencing
-and matching replay rules as for the [waiting-run limit](#configure-the-waiting-run-limit).
-For replay compare the requested override with the saved setting, including
-null. Both settings can be supplied in the same acquisition and commit
-together with the new lease. Normal renewals omit both settings.
+The bound worker sets `max_input_bytes` and `max_output_bytes` on lease
+acquisition with `ready: false` and the drain flag omitted. Each setting
+is an integer in bytes from zero through 1 TiB. Explicit null restores
+the 1 TiB default for that direction. Omission uses its saved setting,
+initially null. Save the overrides on the share independently of the
+active version. Use the same acquisition, fencing and matching replay
+rules as for the [waiting-run limit](#configure-the-waiting-run-limit).
+For replay compare each supplied override with its saved setting,
+including null. The worker may supply any combination of the three
+limits. Commit them together with the new lease. Normal renewals omit
+all three settings.
 
-Return the effective numeric limit in `Lease.max_input_bytes` and in
-every authorized `Description.max_input_bytes`. Read the cap with the
-current share facts used by the description, including when the share
-is offline. Accepted runs keep their original inputs and receipt
-when the cap changes.
+Return the effective numeric byte limits in `Lease` and every authorized
+`Description`. Read both with the current share facts used by the
+description, including when the share is offline. Apply the current input
+cap to fresh admission and record the effective output cap with that
+acceptance. Previously accepted runs retain their recorded output cap,
+inputs and receipt.
 
 ### Close admission for a drain
 
@@ -292,7 +295,7 @@ After the program and optional fetch complete, upload eligible outputs for this 
 | `GET /blobs/{blob_id}` | Optional `Range` → `200` or `206` octets | Deliver immutable input bytes to the assigned worker or finalized result bytes to the submitter. |
 
 1. Select an `input` target with `share, version_id` under an authorized submitter or an `output` target with `run_id, assignment_id` under the assigned worker. Scope each reservation to that principal and target. Verify access again before attachment. A matching checksum does not grant access to another caller's object.
-2. Use fixed 16 MiB parts, numbered 1–10,000. The final part contains exactly the remaining bytes. Empty files have zero parts and still require completion. Enforce at most 167,772,160,000 bytes per file, 10,000 entries including directories and 1 TiB per direction per run. Parts can arrive out of order. Verify each length and SHA-256 before acknowledging. Repeating identical bytes is safe. Conflicts return `409 part_conflict`. Check the per-file bound and quota at reservation and the full inventory limits at run admission or result finalization. A bound exceeded at these stages returns `413 limit_exceeded`. The worker applies [aggregate output selection](../behaviour/transfers.md#apply-aggregate-output-limits) before proposing a manifest. Result finalization checks the submitted inventory atomically before making any attachments. See the [limit checks](../behaviour/transfers.md#limit-checks).
+2. Use fixed 16 MiB parts, numbered 1–10,000. The final part contains exactly the remaining bytes. Empty files have zero parts and still require completion. Enforce at most 167,772,160,000 bytes per file, 10,000 entries including directories and 1 TiB per direction per run. Parts can arrive out of order. Verify each length and SHA-256 before acknowledging. Repeating identical bytes is safe. Conflicts return `409 part_conflict`. Check the per-file bound and quota at reservation and the full inventory limits at run admission or result finalization. A bound exceeded at these stages returns `413 limit_exceeded`. The worker applies [aggregate output selection](../behaviour/transfers.md#apply-aggregate-output-limits) before proposing a manifest. Result finalization atomically checks the complete submitted inventory against the run's recorded output byte limit before making any attachments. See the [limit checks](../behaviour/transfers.md#limit-checks).
 3. On completion reject missing parts, freeze the set and verify the full object size and SHA-256. A mismatch fails `422 digest_mismatch`, invalidates the corrupt payload and permits a fresh transfer against the same immutable reservation. Polling a failed verification returns that error. Repeat completion safely after any lost reply. Open transfers expire after 24 hours of inactivity. Only committed part writes extend that window. Verified unattached blobs expire seven days after verification. An attached object follows its run's retention.
 4. For an ambiguous submission, replay `POST /runs` first. A committed request wins even after the initial upload expiry. On `410 blob_expired` with no acceptance, reserve a new upload using a fresh transfer key and `restore_blob_id` for the retained reservation. Require the exact owner, target, size and digest. Reject an attached or mismatched reservation. Restore the original blob ID, verify the frozen bytes again and retry the unchanged run request. An expired upload ID alone does not establish run failure.
 5. For a full download require `200`. For `Range: bytes=START-END` or `bytes=START-` require `206`, inclusive `Content-Range` with full size, `Content-Length` and the expected full-file `X-Blob-SHA256`. Clip an oversized end to the final byte. Reject multiple ranges, invalid bounds and starts past the file with `416`. A zero-byte file uses a full read. Verify the reassembled file before installing. The [transfer specification](../behaviour/transfers.md) governs local snapshots, conflicts and resumable writes.

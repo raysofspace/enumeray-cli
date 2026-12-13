@@ -14,7 +14,7 @@ The service makes the admission decision at commit.
    complete verified inventory, then check the [waiting-run limit](#waiting-run-limit).
    Serialize cap changes and admission. A committed acceptance replay still
    follows step 2.
-5. Commit the pin, share display name, [publisher identity](../interfaces/api.md#publisher-on-an-accepted-run), effective input record, file attachments, queue row and immutable receipt together. A lost response is recovered via step 2. Before commit there is no accepted run and invalid submissions consume no execution capacity.
+5. Commit the pin, share display name, [publisher identity](../interfaces/api.md#publisher-on-an-accepted-run), [effective output byte limit](transfers.md#apply-aggregate-output-limits), effective input record, file attachments, queue row and immutable receipt together. A lost response is recovered via step 2. Before commit there is no accepted run and invalid submissions consume no execution capacity.
 
 The accepted identity includes service, share, version, worker and submitter. Claim binds at most one assignment. Execute only from the pinned release. Reusing an idempotency key for `submit --resume` is mandatory. Giving the same data to a new `submit` intentionally produces another run.
 

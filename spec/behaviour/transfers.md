@@ -88,6 +88,14 @@ to the omitted file.
 
 ### Apply aggregate output limits
 
+At acceptance the service records the share's effective output file byte
+limit in `Run.max_output_bytes`. It defaults to 1 TiB and the author can
+set a lower cap with [`share --max-output-bytes`](../interfaces/cli.md#share).
+Use the limit in the assignment's run when selecting outputs, including
+after recovery. Count file bytes at each retained path. A zero-byte cap
+allows directories and zero-byte files within the entry count limit. The
+log capture limit applies separately.
+
 After applying the safe path, declaration and per-file rules, consider
 eligible entries from required output slots first, including descendants
 of required directory slots. Then consider eligible entries from optional
@@ -95,9 +103,10 @@ slots. Within each group, use ascending unsigned UTF-8 bytes of the relative
 path. This visits a directory before its descendants.
 
 A candidate can be retained only when it is a top-level output or its
-parent is retained. Include it only if it fits both the entry count and
-total byte caps. Check the remaining allowances before copying file bytes. Continue scanning so a later entry can
-still fit. Apply the normal safe staging and verification rules to each
+parent is retained. Include it only if it fits both the entry count
+limit and the run's recorded output byte limit. Check the remaining
+allowances before copying file bytes. Continue scanning so a later entry
+can still fit. Apply the normal safe staging and verification rules to each
 candidate that fits. Charge one entry for each included directory or
 file and count the full file length at each retained file path. Use the
 usual inventory path order when serializing the manifest.
@@ -111,9 +120,14 @@ If an aggregate cap causes omissions, finalize the verified selection with
 `complete: false`. When the snapshot is recorded, report a warning in the
 author's `share` diagnostics with the run ID, the limits reached, the
 eligible and retained entry counts and byte totals, and the omitted entry
-count. Include the location of the private diagnostics listing the omitted
-paths and reasons. The service validates the bounded manifest as submitted
-before attaching any outputs.
+count. For a byte-limit omission report the run's recorded limit in bytes.
+Include the location of the private diagnostics listing the omitted paths
+and reasons. The service sums verified file lengths in the proposed
+manifest and checks the same recorded limit before attaching any output.
+An oversized manifest returns `413 limit_exceeded` with `retryable: false`,
+the proposed total and the recorded limit. The assignment can retry
+finalization with a conforming manifest. A finalized manifest follows
+the usual immutable replay rules.
 
 ## Download, collect and export
 

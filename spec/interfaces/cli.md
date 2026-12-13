@@ -9,7 +9,8 @@ enumeray [-C DIR] [--json] COMMAND
 enumeray [-h | --help | --version]
 
 share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT]
-      [--max-queued LIMIT] [--max-input-bytes LIMIT] [--drain-on-stop]
+      [--max-queued LIMIT] [--max-input-bytes LIMIT] [--max-output-bytes LIMIT]
+      [--drain-on-stop]
 shares
 describe SHARE
 init SHARE [PATH]
@@ -78,7 +79,13 @@ ceiling. Invalid values exit 2 before local or service changes. Restart
 with the flag to set or clear the saved cap. An ordinary restart uses
 the last committed setting. Report the effective cap with the share's
 ready announcement. See [input byte limits](../behaviour/transfers.md#input-byte-limit)
-and [lease configuration](api.md#configure-the-input-byte-limit).
+and [lease configuration](api.md#configure-input-and-output-byte-limits).
+
+`--max-output-bytes LIMIT` caps total output file bytes per run for the bound
+share. It accepts the same byte count and `default` syntax as
+`--max-input-bytes`. Restart with the flag to set or clear the saved cap.
+Report the effective cap with the share's ready announcement. Each run
+uses the output cap recorded at acceptance. See the [output selection rules](../behaviour/transfers.md#apply-aggregate-output-limits).
 
 When an output cap causes omissions, show the [output limit warning](../behaviour/transfers.md#apply-aggregate-output-limits) on the author's diagnostic stream. Use stderr in human and JSON modes. See the [author guidance](../examples/README.md#output-limits-for-shared-programs).
 
@@ -104,7 +111,7 @@ directory. An empty list exits 0.
 
 ### describe
 
-Read the current authorized description including reference, version, name, availability, cancellation capability, parameters, defaults, required slots, declared outputs and the effective input byte limit. Show the publisher's verified email and the total input file byte limit per run in human output. The JSON description includes the publisher's account ID and verified email. Show the version's [recipient guidance](publication.md#recipient-guidance) from `description`. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
+Read the current authorized description including reference, version, name, availability, cancellation capability, parameters, defaults, required slots, declared outputs and the effective input and output byte limits. Show the publisher's verified email and both file byte limits per run in human output. The JSON description includes the publisher's account ID and verified email. Show the version's [recipient guidance](publication.md#recipient-guidance) from `description`. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
 
 ### init
 
@@ -246,9 +253,10 @@ execution or recovery closure. Do not wait for final files. Use the same
 rule when the run is already terminal or recovery is closed. Ctrl+C ends observation only.
 
 `--outputs` selects one run using the normal `RUN` rules and adds its finalized
-output inventory to the human-readable status. Show whether the result is
-complete and list each path and kind in manifest order, with the size in bytes
-for each file. Report a finalized empty inventory explicitly. With no
+output inventory to the human-readable status. Show the recorded output
+byte limit when available. For a finalized result, show completeness and
+each path and kind in manifest order, with the size in bytes for each file.
+Report a finalized empty inventory explicitly. With no
 finalized inventory, report delivery as pending while recovery remains
 possible and as unavailable after recovery closes. Show the recorded
 `expires_at` timestamp in UTC as the download deadline. If no deadline has
@@ -320,7 +328,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 
 | Command or event | Required data |
 | --- | --- |
-| `share` live | `ready` with `share, version_id, name, online, max_queued, max_input_bytes` when first available and again when a different version becomes active. A null `max_queued` uses the ordinary admission rules. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
+| `share` live | `ready` with `share, version_id, name, online, max_queued, max_input_bytes, max_output_bytes` when first available and again when a different version becomes active. A null `max_queued` uses the ordinary admission rules. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
 | `shares` | `shares` array of `ShareSummary` values in display order. |
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |
