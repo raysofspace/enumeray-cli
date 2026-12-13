@@ -268,8 +268,11 @@ release and runtime are ready, the same share accepts work on the old version
 while the worker tests the edited program. A failed trial leaves the old
 version serving. After activation, new submissions use the new version.
 Previously accepted runs, including jobs still queued, use their original
-release. If the worker reports the old release or runtime is missing, restore
-the matching private release or runtime to reopen that version.
+release. If the old runtime is missing, the author can stage and test the
+replacement while the share is closed. After successful activation, the same
+share opens on the replacement. An unclaimed run pinned to the old version
+waits until its recovery deadline. Restoring the old runtime and staged
+release in time lets that run proceed while the replacement serves new work.
 
 After the queued jobs have finished and their results and logs have
 settled, the worker can remove its staged copy of the superseded release.

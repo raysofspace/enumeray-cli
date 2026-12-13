@@ -38,25 +38,25 @@ to null. Use the same configured duration for both cases below.
 ### Unclaimed runs during worker outages
 
 Open a window with `reason: "worker_unavailable"` for each unassigned queued
-run when its pinned worker loses its live ready lease or the service commits
-a loss of readiness. A live ready lease still authorizes claims during a
-drain or while the worker waits for a free job slot. Base the deadline on
-the recorded lease expiry or the commit time of the explicit loss of claim
-authority. Use the configured recovery duration when recording that loss.
-Persist the deadline and use it after restart or delayed maintenance.
-Renewals or acquisitions that leave the worker unready preserve the window.
+run when its pinned version loses [claim eligibility](../interfaces/api.md#report-claimable-versions).
+A live ready lease can still claim eligible versions during a drain or
+when a job slot becomes free. Base the deadline on the recorded lease expiry
+or the commit time when the lease or version lost claim eligibility.
+Use the configured recovery duration when recording that loss. Persist
+the deadline across restart or delayed maintenance. Renewals and activation
+of a different version preserve the window while the pin is unavailable.
 
-If the worker becomes ready to claim before the deadline, clear the window
-and keep the original acceptance order. A later loss of readiness opens a
-new window. An explicit pre-assignment cancellation before the deadline
-clears the open window and finalizes normally.
+If the pinned version becomes claimable before the deadline, clear the
+window and keep the original acceptance order. A later loss of eligibility
+opens a new window. An explicit pre-assignment cancellation before the
+deadline clears the open window and finalizes normally.
 
 At or after the deadline, apply closure if the run is still queued and
-unassigned and its worker did not regain readiness before the deadline.
-Serialize the decision with lease readiness, claim and cancellation. Apply
-any due closure before allowing a claim or counting waiting runs for fresh
-admission, even when the worker returns after the deadline or maintenance
-has not yet run. Apply the same decision on a fresh authorized run read or
+unassigned and the pinned version did not become claimable before the
+deadline. Serialize the decision with version eligibility, claim and
+cancellation. Apply any due closure before allowing a claim or counting
+waiting runs for fresh admission, even when the version returns after the
+deadline or maintenance has not yet run. Apply the same decision on a fresh authorized run read or
 listing snapshot. During an open window the run stays queued and keeps its
 version pin.
 

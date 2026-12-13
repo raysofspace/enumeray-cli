@@ -9,7 +9,7 @@ The service makes the admission decision at commit.
 
 1. Authenticate the active account and check the operation scope. Parse a strictly bounded, well-formed request. Identify the logical mutation by account, operation and idempotency key. Compare the canonical original request before applying defaults. Serialize attempts for that key.
 2. On matching committed acceptance return the original Receipt before checking mutable access, active version, lease or input expiry. A changed request under the same key conflicts. An expired run returns `run_expired`. Never create another run in either case.
-3. For a fresh request recheck private access, exact active version and a live, ready worker lease with `draining: false`. Apply declared defaults, validate the effective object, slots and the caller's verified immutable input references. Lock against access changes, activation, drain, lease closure and cleanup through commit. Reject a stale version, even if its interface is identical. Return `409 share_offline` with no accepted run if the share has no live, ready lease accepting submissions.
+3. For a fresh request recheck private access, exact active version and a live, ready worker lease with `draining: false` and that version in its claimable set. Apply declared defaults, validate the effective object, slots and the caller's verified immutable input references. Lock against access changes, activation, drain, lease closure and cleanup through commit. Reject a stale version, even if its interface is identical. Return `409 share_offline` with no accepted run if the share has no live, ready lease accepting submissions.
 4. Apply the current [input byte limit](transfers.md#input-byte-limit) to the
    complete verified inventory, then check the [waiting-run limit](#waiting-run-limit).
    Serialize cap changes and admission. A committed acceptance replay still
@@ -36,7 +36,8 @@ capacity opens. An accepted key still recovers its original receipt.
 
 Continue claiming and processing all previously accepted runs after lowering
 the limit. Fresh admissions resume when the waiting count drops below the
-new limit. With the limit unset, the usual admission rules apply.
+new limit. With the limit unset, the usual admission rules apply. Count unassigned runs with an unavailable
+pinned release until they are claimed or cancelled.
 
 ## Execution
 

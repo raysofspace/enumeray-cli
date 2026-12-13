@@ -144,6 +144,25 @@ def contracts():
             validator(f"{API.as_uri()}#/components/schemas/{name}").validate(example)
     lease_request = validator(f"{API.as_uri()}#/components/schemas/LeaseRequest")
     acquisition = components["LeaseRequest"]["examples"][0]
+    version_id = components["Description"]["examples"][0]["version_id"]
+    lease_request.validate(dict(acquisition, ready=False, ready_versions=[]))
+    for invalid in (
+        dict(acquisition, ready=True),
+        {"lease_id": acquisition["lease_id"], "ready_versions": []},
+        dict(acquisition, ready_versions=[version_id]),
+        dict(acquisition, ready=True, ready_versions=[version_id, version_id]),
+        dict(acquisition, ready=True, ready_versions=[version_id], draining=True),
+        dict(acquisition, ready_versions=[], max_queued=5),
+    ):
+        require(not lease_request.is_valid(invalid),
+                "Lease request accepted an invalid readiness update")
+    activation_schema = validator(f"{API.as_uri()}#/components/schemas/Activation")
+    first_activation, later_activation = components["Activation"]["examples"]
+    activation_schema.validate(dict(later_activation, open_admission=True))
+    require(not activation_schema.is_valid(dict(first_activation, open_admission=True)),
+            "Activation schema accepted opening admission on first publication")
+    require(not activation_schema.is_valid(dict(later_activation, open_admission=False)),
+            "Activation schema accepted an explicit false admission flag")
     for field in ("max_input_bytes", "max_output_bytes"):
         for cap in (None, 0, 52428800, 2**40):
             lease_request.validate(dict(acquisition, **{field: cap}))

@@ -111,9 +111,9 @@ paths:
       operationId: activateVersion
       summary: Atomically activate the candidate and name
       tags: [Sharing]
-      description: Require a matching ready lease with draining false, the expected active version and activation sequence,
-        and a passing trial when declared. Compare and increment the sequence in the publication transaction.
-        A stale expectation returns 409 version_changed.
+      description: Check the live lease with draining false, the expected publication and any declared trial.
+        A verified replacement may open an unready lease with open_admission. Commit the selected version's
+        claim eligibility with activation. A stale expectation returns 409 version_changed.
       x-user-scopes: ['shares:manage']
       security:
         - {User: []}
@@ -254,8 +254,8 @@ paths:
       operationId: renewLease
       summary: Acquire, renew, change readiness or close admission for a drain
       tags: [Workers]
-      description: Renew every 20 seconds. Set the share's waiting-run limit when acquiring a generation.
-        Setting draining true closes admission for the remainder of the live generation.
+      description: Renew every 20 seconds. Set share limits on acquisition. Renewals omitting readiness preserve
+        the claimable versions. Setting draining true closes admission for the remainder of the live generation.
         An expired or released lease ID cannot be revived.
       security:
         - {Worker: []}
@@ -325,8 +325,8 @@ paths:
       operationId: claimAssignment
       summary: Claim one pinned queued run
       tags: [Workers]
-      description: Requires a ready lease, including while draining. Retry with the original lease and key.
-        The service rejects a fenced lease before replaying or claiming any work.
+      description: Select the oldest queued run whose pinned version is claimable on the live ready lease.
+        Retry with the original lease and key. Check fencing before replay or claim.
       security:
         - {Worker: []}
       parameters:
@@ -340,9 +340,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Assignment'}
         '204':
-          description: No claimable work across all pinned versions when this poll settled.
-            An exact retry on the original authorized lease can return this recorded outcome.
-            Generate a fresh key for the next poll.
+          description: No eligible work when this poll settled. A draining lease requires an empty waiting queue.
+            A drain waiting for unavailable versions returns 409 share_offline.
+            An exact retry on the original authorized lease can return the recorded 204.
         default: {$ref: '#/components/responses/Failure'}
   /worker/assignments/{run_id}:
     parameters:
@@ -454,8 +454,8 @@ paths:
       operationId: submitRun
       summary: Accept or replay a version-pinned invocation
       tags: [Runs]
-      description: Under one transaction recheck the grant, active version, ready worker lease with draining false,
-        effective values, immutable file links and waiting-run capacity. Consult accepted keys before fresh admission.
+      description: Under one transaction recheck the grant, active version, its eligibility on the ready lease with
+        draining false, effective values, immutable file links and waiting capacity. Consult accepted keys first.
       x-user-scopes: ['runs:write']
       security:
         - {User: []}
@@ -923,7 +923,7 @@ components:
         publisher: {$ref: '#/components/schemas/Publisher'}
         online:
           type: boolean
-          description: The active version is accepting new runs under a live ready lease with draining false.
+          description: The active version is claimable on the live ready lease and draining is false.
         max_input_bytes: {$ref: '#/components/schemas/RunByteLimit'}
         max_output_bytes: {$ref: '#/components/schemas/RunByteLimit'}
         description: {type: string, maxLength: 4096, default: ''}
@@ -1067,6 +1067,14 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/TrialPass'}
             - {type: 'null'}
+        open_admission:
+          type: boolean
+          const: true
+          description: Set the live unready lease ready and make the replacement claimable as part of activation.
+      if: {required: [open_admission]}
+      then:
+        properties:
+          expected_version_id: {$ref: '#/components/schemas/Id'}
       examples:
         - expected_version_id: null
           expected_activation_seq: 0
@@ -1154,13 +1162,18 @@ components:
         access_token: {type: string, minLength: 32, maxLength: 8192}
         expires_at: {$ref: '#/components/schemas/Timestamp'}
     LeaseRequest:
-      description: Persist a fresh UUID before acquiring. Repeat the same ID to renew. Begin with ready false.
+      description: Acquire with ready false and no ready_versions. Renew the live generation by lease ID.
       type: object
       additionalProperties: false
-      required: [lease_id, ready]
+      required: [lease_id]
       properties:
         lease_id: {$ref: '#/components/schemas/Id'}
         ready: {type: boolean}
+        ready_versions:
+          description: Replace the claimable set of the live lease.
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/Id'}
         draining:
           type: boolean
           const: true
@@ -1180,20 +1193,41 @@ components:
           oneOf:
             - {$ref: '#/components/schemas/RunByteLimit'}
             - {type: 'null'}
-      if:
-        anyOf:
-          - required: [max_queued]
-          - required: [max_input_bytes]
-          - required: [max_output_bytes]
-      then:
-        properties:
-          ready: {const: false}
-        not: {required: [draining]}
+      dependentSchemas:
+        ready_versions: {required: [ready]}
+        draining:
+          not: {required: [ready]}
+      allOf:
+        - if:
+            anyOf:
+              - required: [max_queued]
+              - required: [max_input_bytes]
+              - required: [max_output_bytes]
+          then:
+            required: [ready]
+            properties:
+              ready: {const: false}
+            not:
+              anyOf:
+                - required: [draining]
+                - required: [ready_versions]
+        - if:
+            required: [ready]
+            properties:
+              ready: {const: true}
+          then:
+            required: [ready_versions]
+          else:
+            properties:
+              ready_versions: {maxItems: 0}
       examples:
         - lease_id: 550e8400-e29b-41d4-a716-446655440040
           ready: false
         - lease_id: 550e8400-e29b-41d4-a716-446655440040
+        - lease_id: 550e8400-e29b-41d4-a716-446655440040
           ready: true
+          ready_versions: [550e8400-e29b-41d4-a716-446655440001]
+        - lease_id: 550e8400-e29b-41d4-a716-446655440040
           draining: true
         - lease_id: 550e8400-e29b-41d4-a716-446655440041
           ready: false
@@ -1206,10 +1240,15 @@ components:
     Lease:
       type: object
       additionalProperties: false
-      required: [lease_id, ready, draining, max_queued, max_input_bytes, max_output_bytes, expires_at]
+      required: [lease_id, ready, ready_versions, draining, max_queued, max_input_bytes, max_output_bytes, expires_at]
       properties:
         lease_id: {$ref: '#/components/schemas/Id'}
         ready: {type: boolean}
+        ready_versions:
+          description: Versions eligible for claims under this lease, sorted by version UUID.
+          type: array
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/Id'}
         draining:
           type: boolean
           description: Admission is closed for the rest of this lease generation when true.
@@ -1221,9 +1260,16 @@ components:
         max_input_bytes: {$ref: '#/components/schemas/RunByteLimit'}
         max_output_bytes: {$ref: '#/components/schemas/RunByteLimit'}
         expires_at: {$ref: '#/components/schemas/Timestamp'}
+      if:
+        properties:
+          ready: {const: false}
+      then:
+        properties:
+          ready_versions: {maxItems: 0}
       examples:
         - lease_id: 550e8400-e29b-41d4-a716-446655440040
           ready: true
+          ready_versions: [550e8400-e29b-41d4-a716-446655440001]
           draining: true
           max_queued: 10
           max_input_bytes: 52428800
@@ -1320,7 +1366,7 @@ components:
         reason:
           type: string
           enum: [worker_unavailable, execution_or_delivery]
-          description: A worker outage before claim, or unresolved execution or delivery on an assignment.
+          description: An unavailable pinned version before claim, or unresolved execution or delivery on an assignment.
         deadline:
           description: Recorded UTC deadline for the recovery window.
           $ref: '#/components/schemas/Timestamp'

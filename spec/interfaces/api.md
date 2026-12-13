@@ -30,8 +30,8 @@ The worker uses a short-lived `enumeray-worker` audience credential, never the o
 | `GET /shares` | `cursor`, `limit` → `200 SharePage` | List published shares the signed-in account owns or has a current grant to access. |
 | `PUT /shares/{share}` | Empty → `200 ReservedShare` | Reserve the locally generated random reference or return the owner's existing binding. Return its active version and activation counter from one observation. Persist the reference before the first call. A collision with another owner returns `409 share_conflict`. |
 | `POST /shares/{share}/versions` | `Candidate` → `201 Version` | Validate the public contract and register the staged digest. Return the version and, when needed, a trial ID. |
-| `POST /shares/{share}/versions/{version_id}/activate` | `Activation` → `200 Description` | Atomically compare the active pointer and activation counter, prove readiness and publish the version and display name. |
-| `GET /shares/{share}` | Optional `version_id` → `200 Description` | Return the active or explicitly selected previously published contract with the publisher identity. Hide unactivated candidates. Only the active version with an unexpired, ready lease and `draining: false` reports `online: true`. |
+| `POST /shares/{share}/versions/{version_id}/activate` | `Activation` → `200 Description` | Atomically compare the active pointer and activation counter, check the lease and publish the version for claims. A replacement can make an unready lease ready in the same commit. |
+| `GET /shares/{share}` | Optional `version_id` → `200 Description` | Return the active or explicitly selected previously published contract with the publisher identity. Hide unactivated candidates. Only the claimable active version with `draining: false` reports `online: true`. |
 | `POST /shares/{share}/invitations` | `Recipient` → `201 Invitation` | Issue a fresh private file for one address. |
 | `POST /shares/{share}/redeem` | `Redemption` → `200 Access` | Consume the token and grant access to the matching verified account. |
 | `GET /shares/{share}/access` | `cursor`, `limit` → `200 AccessPage` | List unexpired invitations and live grants by original normalized address. |
@@ -91,14 +91,27 @@ activation only after verifying the presence of the exact staged release
 on that host.
 
 For a fresh activation, check the owner, candidate, trial, `worker_id` and
-ready `lease_id` with `draining: false`. Compare both expected values under
-the share lock in the same transaction. On either mismatch return
+live `lease_id` with `draining: false`. Compare both expected publication values
+under the share lock in the same transaction. On either mismatch return
 `409 version_changed` with `retryable: false` and leave the publication
 untouched. Return `409 stale_lease` for a stale generation, `409 share_offline`
 for a draining lease or `409 trial_required` for missing or superseded proof.
 
-Commit the version, display name and incremented `activation_seq` together.
-Increment by one for every newly committed activation, including a rollback
+Ordinary activation requires `ready: true` on that lease. For
+`open_admission: true`, require a live unready lease, an existing active
+version and a different candidate. This is the bound host's attestation
+that it reconciled prior assignments and verified the candidate's staged
+release and runtime while the active release is unavailable. An incompatible
+readiness or replacement request fails with `409 invalid_transition`.
+
+Commit the version, display name and incremented `activation_seq`, and add
+the selected version to the lease's claimable set in the same transaction.
+For `open_admission: true`, also set `ready: true`. The existing unready
+lease had an empty set, so the replacement is the first claimable version.
+An exact activation replay returns its previous response and preserves the
+current lease state and claimable set.
+
+Increment the sequence by one for every newly committed activation, including a rollback
 and a display-name change on the same version. Candidate registration, lease
 changes and successful replays leave the counter unchanged. Return
 `409 invalid_transition` if an increment would exceed the wire range. Carry
@@ -122,7 +135,7 @@ Redemption is atomic and single-use. After a lost reply the same account present
 | `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
 | `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
 
-Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Apply the current [input byte limit](../behaviour/transfers.md#input-byte-limit) and [waiting-run limit](../behaviour/runs.md#waiting-run-limit) in the same transaction before attaching files. Pin the version, worker, share display name, publisher identity, effective output byte limit, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
+Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, its claim eligibility under the unexpired lease with `draining: false` and verified object availability. Apply the current [input byte limit](../behaviour/transfers.md#input-byte-limit) and [waiting-run limit](../behaviour/runs.md#waiting-run-limit) in the same transaction before attaching files. Pin the version, worker, share display name, publisher identity, effective output byte limit, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
 For a valid fresh submission at the waiting-run limit return `409 queue_full` with
 `retryable: true`. The description's `online` field reports the lease's
 availability. The service applies due [unclaimed run closures](../behaviour/retention.md#unclaimed-runs-during-worker-outages)
@@ -198,8 +211,40 @@ All calls originate at the host. A signed-in owner obtains a worker credential. 
 1. Hold the exclusive host lock. Load the saved worker binding. Issue or renew its credential as the authenticated owner. Losing this response permits another issuance for the same worker. Token renewal changes neither the assignment nor the lease. A different worker ID fails `409 worker_bound`. Loss of the owner's authority fences the worker.
 2. Persist a fresh random UUID as `lease_id`. Acquire with `ready: false`. At most one unexpired generation exists per worker. Renew the same generation every 20 seconds. A successful renewal sets expiry 60 seconds after server commit. Serialize renewals and readiness changes. A different live generation conflicts. A closed or expired ID can never be reused.
 3. Before becoming ready, page through all assigned work and reconcile it with the local journal and [execution evidence](execution.md). Include scheduler jobs and work pinned to older versions. Read or repair existing assignments while recovering. Hold new claims and admission. Recover release digests and quarantine uncertain launches. If the lease is lost during normal service, reacquire from the beginning. During a drain, follow the shutdown protocol.
-4. Set `ready: true` under the same lease only when reconciliation is complete. A live ready lease permits claims of accepted work pinned to the worker. Fresh admissions and activations also require `draining: false`. Renew independently of long polls, execution and byte transfers. Releasing or losing the lease closes admission and fences future service writes. Loss of a live ready lease opens [recovery for unclaimed queued runs](../behaviour/retention.md#unclaimed-runs-during-worker-outages). The lease transition itself leaves existing assignments bound to their original execution.
+4. When reconciliation is complete, report readiness and the verified
+   versions under the same lease. Use [replacement activation](#candidate-activation)
+   to open a different version from an unready lease. Renew independently
+   of long polls, execution and byte transfers. Releasing or losing the lease
+   closes admission and fences future service writes. Loss of claim eligibility
+   opens [recovery for unclaimed queued runs](../behaviour/retention.md#unclaimed-runs-during-worker-outages).
+   Existing assignments stay bound to the original execution.
 5. On shutdown [drain or detach](../behaviour/workers.md#draining-on-shutdown), then close the lease and preserve evidence. If release cannot reach the service, expiry supplies the bound. A restarted process uses a new generation after the prior one closes. A stale call returns `409 stale_lease`. Never rely on a client's clock or an old success response as launch permission.
+
+### Report claimable versions
+
+For a fresh lease, require `ready: false` with `ready_versions` omitted.
+Start with an empty set. A matching acquisition replay renews the lease
+and returns its current readiness and set.
+On the matching live lease, `ready: true` requires `ready_versions`, the
+complete set of published versions whose staged bytes and runtimes the
+worker has verified. Require the active version in the set when one exists.
+For first publication the set is empty until activation. To close admission
+and clear the set on a live lease, send `ready: false, ready_versions: []`.
+Reject foreign, unknown or unpublished version IDs in the set with
+`404 not_found` and an invalid
+readiness transition with `409 invalid_transition`.
+
+Omit both fields on ordinary renewals and drain requests. These requests
+preserve readiness and the claimable set. Return `ready_versions` sorted by
+version UUID in every `Lease` response. A version is claimable only while
+listed on its bound worker's live ready lease. The set governs new claims.
+Existing assignments use their original pins and normal lease checks.
+
+The worker serializes explicit availability updates and activations.
+Confirm a pending change before sending a different change. If a
+superseded request could still write to the lease, fence that generation
+before changing readiness or the set under a successor. Heartbeats may
+continue while an activation reply is outstanding.
 
 ### Inspect staged release reclamation
 
@@ -274,14 +319,19 @@ activation attempts under this lease fail with retryable `409 share_offline`.
 Authorized descriptions report `online: false`. Read, cancel and collect
 operations for accepted runs retain their normal authorization.
 
-The flag leaves ready claims and assigned work authorized under the normal
-live-lease checks. A fresh claim under a ready draining lease returns `204`
-only when there is no unassigned run still queued for that worker, including
-work pinned to an earlier version.
+The flag preserves claim eligibility and assigned work under the normal
+live-lease checks. Under a ready draining lease, a fresh claim returns
+`204` only when there is no unassigned queued work after due closures.
+If the poll ends with only unavailable versions in the queue, return
+retryable `409 share_offline` with a diagnostic that queued runs are
+waiting for their releases. Keep the drain open while the worker waits.
 
 ### Assignment and observation
 
-Claim serializes with pre-assignment cancellation and [unclaimed run closure](../behaviour/retention.md#unclaimed-runs-during-worker-outages). Apply due closure before selecting work. Select one eligible run in ascending `accepted_at, run_id` order and create one immutable `assignment_id`. Return that identity, the current `run`, immutable effective `submission`, release `digest`, execution `revision` and `next_offset`. Reinspect the assignment before acting on a recovered or repeated claim. A recovery-closed assignment cannot authorize a launch. The worker must check its binding, pinned digest and inputs, persist launch intent and reconcile any previous intent before deciding to launch. A lost claim or launcher reply grants no authority to launch twice.
+Claim serializes with pre-assignment cancellation and [unclaimed run closure](../behaviour/retention.md#unclaimed-runs-during-worker-outages). Apply due closure before selecting work. Only queued runs pinned to the
+versions in the live ready lease's claimable set are eligible. Select the
+oldest eligible run in ascending `accepted_at, run_id` order and create one
+immutable `assignment_id`. Return that identity, the current `run`, immutable effective `submission`, release `digest`, execution `revision` and `next_offset`. Reinspect the assignment before acting on a recovered or repeated claim. A recovery-closed assignment cannot authorize a launch. The worker must check its binding, pinned digest and inputs, persist launch intent and reconcile any previous intent before deciding to launch. A lost claim or launcher reply grants no authority to launch twice.
 
 Start the assignment's worker revision at zero. An execution report uses the next consecutive worker revision. Accept an identical repeat as a read of current state. Reject a gap, changed history, conflicting terminal report or backward transition without trusted recovery evidence. State `queued` can also describe an assigned scheduler job awaiting start. `unknown` can resolve to confirmed queued, running or terminal evidence. Leave `started_at` null when a start cannot be established. For state-only external completion, use the first authoritative terminal observation as `finished_at` when no trustworthy end time is available. Service-generated uncertainty after a lease loss does not consume a worker revision. Fresh evidence resolving that uncertainty must advance the revision, even if the state matches the last worker report.
 
@@ -320,7 +370,11 @@ cancellation and terminal evidence rules govern the final disposition.
 * Log `offset` starts at zero and increases by one per record across stdout and stderr. Encode 1–65,536 bytes per record as standard padded RFC 4648 base64. Up to 100 consecutive records fit a batch. Accept exact duplicate prefixes, reject gaps or changed data and append only the unseen suffix atomically. `next_offset` is the first uncommitted record. `close: true` seals both streams only after a terminal observation. It can accompany the last records or an empty batch. Repeat a lost close safely.
 * The combined log budget is 1 GiB of decoded payload. Reserve the final 30 bytes. If another byte would exceed the ordinary budget, split the data at the boundary, emit a final stderr record containing exactly `[enumeray: log limit reached]\n` with one LF, and set `truncated_at` in that batch to the marker's global offset. The service checks the limit and marker before committing the flag. Keep draining program pipes while discarding excess. Reject further appends beyond the marker. Closing remains explicit. Acknowledgements and pages report `truncated_at` as that offset or `null`. A program printing this text by itself sets no flag.
 * `GET /runs/{run_id}/logs` defaults to `stream=all` and `wait=0`. Capture a high-water offset at the first page. `next_cursor` identifies both the next scanned offset and this boundary, even for an empty page. A filter may skip offsets. Set `snapshot_end` after scanning to the boundary. Finite readers stop there. A following reader presents that cursor again to open the next bounded snapshot. `closed` means no later matching record remains and either both streams are sealed or recovery is closed. Log cursors live as long as their retained logs.
-* A poll with `wait=1` through `25` waits up to that many seconds for new matching logs, stream or recovery closure, or a claimable run. Return an empty `200 LogPage` or `204` claim at timeout. Record each processed page's cursor only after consuming its records. On reconnect use the last consumed cursor and deduplicate offsets.
+* A poll with `wait=1` through `25` waits up to that many seconds for new
+  matching logs, stream or recovery closure, or a claimable run. Return an
+  empty `200 LogPage` at timeout. For claims, apply the same empty and drain
+  rules at timeout as at any other poll completion. Record each processed
+  page's cursor only after consuming its records. On reconnect use the last consumed cursor and deduplicate offsets.
 
 ## Transfer protocol
 

@@ -250,8 +250,39 @@ that returns the committed response while the lease drains. The current
 description reports `online: false`. When drain wins, require retryable
 `409 share_offline` with the pointer, name and sequence unchanged.
 
-Exercise [staged-release reclamation](#reclaim-staged-releases) on the paired
+Exercise [replacement of an unavailable active release](#replace-an-unavailable-active-release)
+and [staged-release reclamation](#reclaim-staged-releases) on the paired
 service and worker.
+
+### Replace an unavailable active release
+
+1. Publish A, accept unassigned runs pinned to it and make its staged release
+   or runtime unavailable. Restart the bound worker. With the new lease
+   unready and admission closed, stage B and hold its required trial. Require
+   A to remain active and offline, with its queued runs still pinned and
+   their recovery deadlines recorded. Fail the trial in a separate attempt,
+   and verify the active pointer, sequence and unready lease are preserved.
+2. Pass B's trial and activate it with `open_admission: true`. Race fresh
+   admission against the activation commit in both orders. Require A to stay
+   offline up to the commit. After the commit, the same share takes fresh
+   submissions for B with `ready: true` and only B in `ready_versions`.
+   Drop the activation reply, run a heartbeat and replay the key. Require
+   one activation sequence increment and a claimable B. Exercise stale
+   activation expectations and a fenced lease. Require neither to publish
+   a candidate or change readiness.
+3. Claim B work while the older unassigned A runs retain their queue
+   positions and deadlines. Reverify A and report it before the deadline.
+   Require the oldest eligible A run to execute from the original A
+   release while B stays current. In a separate outage, restore A at or
+   after the deadline and require the cancelled run to stay unassigned.
+   Confirm the same acceptance receipt with no second launch.
+4. Leave only unavailable A runs in a ready draining lease's queue.
+   Require a retryable refusal instead of an empty-queue confirmation.
+   After the remaining runs recover or close, require the normal drain
+   completion checks to pass. Publish a verified older version in a
+   readiness update, then renew with readiness omitted and verify the set
+   is preserved. Reject an unknown, foreign or unpublished version in a
+   readiness update.
 
 ### Reclaim staged releases
 

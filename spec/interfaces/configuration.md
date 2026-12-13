@@ -32,7 +32,8 @@ Overrides must be absolute filesystem paths. Empty or relative XDG locations fal
 
 The authenticated owner obtains a short-lived worker credential scoped to one
 share and its bound worker ID. The worker uses it to acquire a lease before
-claiming any work. A ready lease allows claims. To inspect an assigned run,
+claiming any work. A ready lease allows claims for its reported versions.
+To inspect an assigned run,
 read its inputs or report its results, the worker needs a live lease and that
 run's assignment to its worker ID. See the [worker session protocol](../behaviour/workers.md#session-protocol).
 

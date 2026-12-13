@@ -55,9 +55,10 @@ Global `-C DIR` selects an existing directory before resolving relative command 
 Use `PATH` or `.`. Require a trusted host and writable private state. Lock the project binding. To publish, validate [publication.json](publication.md), resolve the runtime, stage the declared release, run any required trial and activate. Print the stable share reference, active version, display name and availability as soon as ready. Continue serving in the foreground. An already serving process rejects a second local instance.
 
 To update, stop and restart `share` in the same project with its private
-state. Resume the usable active release before reading the edited project.
-Report the restored active version when it becomes available and report the
-replacement version after activation. [Update procedure](../behaviour/sharing.md#publish-an-update)
+state. Resume a usable active release before reading the edited project.
+If the active release cannot run, stage and test the replacement while
+admission is closed. Report the active version when it becomes available
+and report the replacement after activation. [Update procedure](../behaviour/sharing.md#publish-an-update)
 
 `--name` supplies a display name on successful activation. Without it, preserve the current display name, using the manifest name initially. `--with` creates a private invitation after activation, writes it exclusively and reports its path. If invitation creation or handoff fails, report the completed activation and the failed step separately. Preserve the active serving loop and provide the `access invite` recovery command. A fatal start failure exits 1 or 2. By default Ctrl+C closes admission, detaches safely and exits 130. [Sharing lifecycle](../behaviour/sharing.md)
 
@@ -232,9 +233,9 @@ read every page in newest-first order. Show each run's service ID, share name
 at submission, share reference, acceptance time, execution state and result
 availability. Show the recovery state and UTC recovery deadline when open,
 and the UTC download deadline when set. For `worker_unavailable`, report
-that the run is waiting for the worker while recovery is open, or that it
-was cancelled before launch because the worker stayed unavailable after
-closure. An empty list exits 0.
+that the run is waiting for its pinned version to become available on the
+worker. After closure, report that it was cancelled before launch because
+the version stayed unavailable. An empty list exits 0.
 The command works from any directory and reads neither result files nor local
 workspace records.
 

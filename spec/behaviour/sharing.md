@@ -27,14 +27,35 @@ Editing source in the project leaves those installed bytes intact.
   admission to the active version. Then stage and test the edited project as
   a candidate while the active release continues serving. A broken edit or
   failed trial leaves that release available as long as it remains usable.
-* If the active staged release or runtime is unavailable, leave that version
-  offline and identify the affected version and missing or invalid dependency
-  as appropriate. Continue safe reconciliation and reporting. Recover the
-  matching staged release and runtime to resume serving that version.
+* If the active staged release or runtime is unavailable, leave admission
+  closed and identify the affected version and dependency. Continue safe
+  reconciliation and reporting. Either restore that exact release and runtime
+  or [publish a verified replacement](#replace-an-unavailable-active-release)
+  under the same share.
 
 Activation selects the version for new submissions. Previously accepted runs,
 including queued runs, keep their original pin and use the matching release. See
 [activation and availability](#activation-and-availability).
+
+### Replace an unavailable active release
+
+After reconciling prior assignments on the bound host, keep its lease
+unready while staging and verifying the replacement. If the candidate
+declares a trial, run it under the usual job slot limit. Keep the saved
+activation expectations and trial evidence. Request
+[`open_admission: true`](../interfaces/api.md#candidate-activation)
+when activating a different verified version. The service publishes the
+candidate and makes it claimable in the same commit that makes the lease
+ready. A failed trial or rejected activation leaves admission closed.
+
+When B replaces unavailable A, new runs pin to B. The worker claims the
+oldest eligible run among the versions it has verified. An unclaimed A run
+keeps its [recovery deadline](retention.md#unclaimed-runs-during-worker-outages)
+and waiting place. To resume that work, restore the exact staged release and
+recorded runtime, then [advertise A for claims](../interfaces/api.md#report-claimable-versions)
+before its deadline. This leaves B selected for fresh submissions.
+Existing assignments remain bound to the original execution evidence and
+release.
 
 ## Trial
 
@@ -65,8 +86,9 @@ after capturing the pair if it is needed for the candidate. Persist the
 exact activation request and key before sending.
 
 [Activation](../interfaces/api.md#candidate-activation) commits the active
-version, display name and incremented sequence atomically. Reactivating the
-same version also increments the sequence. If an update prepared at A's
+version, display name, incremented sequence and claim eligibility atomically.
+Replacement from an unready lease also makes that lease ready in the same
+commit. Reactivating the same version also increments the sequence. If an update prepared at A's
 first activation arrives after A was replaced and then restored, the later
 sequence rejects it. A losing writer reports the conflict and reads the current
 publication. A fresh activation requires the author's decision and a new key
@@ -74,7 +96,9 @@ with newly observed expectations.
 
 Reconcile a lost reply using the exact saved request and key, then read the
 current publication. The stored response confirms the original operation's
-outcome. Use the current owner state to decide what to serve.
+outcome. If the original lease is fenced, inspect the current publication
+and reconcile under the successor lease. Use the current publication and
+lease response to decide what to serve.
 
 The display override never changes the reference or creates a new digest. Each fresh acceptance checks the active pointer again. An accepted run keeps its version and worker, including across restart. Its staged release remains protected by the [reclamation rules](#reclaim-staged-releases).
 
@@ -98,8 +122,9 @@ the activation records and the immutable published version identity.
    lease. If the check fails or the worker loses its lease before detachment,
    keep the release and check again after reconciliation. Apply the decision
    within this attempt.
-3. Durably detach the exact `releases/<digest>/` directory by renaming it to a
-   private cleanup path before releasing local exclusion. Delete the
+3. Withdraw any claim eligibility for that version under the same local
+   exclusion. Durably detach the exact `releases/<digest>/` directory by
+   renaming it to a private cleanup path before releasing local exclusion. Delete the
    detached tree without following links. Retry interrupted deletion
    against that detached path. The author's project and per-run state are
    outside the reclamation target.
