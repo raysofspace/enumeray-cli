@@ -786,6 +786,11 @@ pub fn smoke_fixture(root: &Dir, manifest: &Value) -> Result<Option<SmokeFixture
     };
     let parameters = crate::parameters::effective(&manifest["inputs"]["parameters"], &raw)
         .map_err(|_| Error::invalid("The smoke fixture parameters are invalid"))?;
+    if canonical(&parameters)?.len() > crate::parameters::MAX_BYTES {
+        return Err(Error::invalid(
+            "The effective smoke fixture parameters exceed 1 MiB",
+        ));
+    }
     let seconds = smoke_seconds(&manifest["smoke_test_timeout_seconds"]).unwrap_or(120);
     Ok(Some(SmokeFixture {
         inputs,
@@ -828,6 +833,62 @@ pub fn file_tree(root: &Dir, slots: &Value, parameters: bool) -> Result<Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoke_fixture_rejects_effective_parameters_one_byte_over_the_limit() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let home = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let project = home.mkdir("project").unwrap();
+        let releases = home.mkdir("releases").unwrap();
+        let mut manifest = decode(include_bytes!(
+            "../../../spec/examples/hello-world/author/publication.json"
+        ))
+        .unwrap();
+        manifest["smoke_test"] = json!("smoke");
+        project
+            .write_new("run", b"#!/bin/sh\n", Mode::RUSR | Mode::XUSR)
+            .unwrap();
+        let fixture = project.mkdir("smoke").unwrap();
+        fixture.mkdir("inputs").unwrap();
+        fixture
+            .mkdir("expected")
+            .unwrap()
+            .write_new("hello.txt", b"Hello, world!\n", Mode::RUSR)
+            .unwrap();
+
+        let overhead = canonical(&json!({"message": ""})).unwrap().len();
+        let fit = crate::parameters::MAX_BYTES - overhead;
+        for extra in [0, 1] {
+            let default = "x".repeat(fit + extra);
+            manifest["inputs"]["parameters"]["properties"]["message"] =
+                json!({"type": "string", "default": default});
+            assert!(local::input_contract(&manifest["inputs"]));
+            project.write_json("publication.json", &manifest).unwrap();
+            let candidate = stage(&project, &releases);
+            if extra == 0 {
+                let staged = candidate.unwrap();
+                let fixture = smoke_fixture(&staged.dir, &staged.manifest)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    canonical(&fixture.parameters).unwrap().len(),
+                    crate::parameters::MAX_BYTES
+                );
+            } else {
+                let error = candidate
+                    .err()
+                    .expect("stage rejected the oversized effective fixture");
+                assert_eq!(
+                    error.message,
+                    "The effective smoke fixture parameters exceed 1 MiB"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&home.path).unwrap();
+    }
 
     #[test]
     fn python_probe_and_launch_stay_bound_after_atomic_replacement() {

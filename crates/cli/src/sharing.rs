@@ -7,7 +7,7 @@ use crate::worker_session::{Validity, Worker};
 use crate::{Error, Output, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Method;
-use rustix::fs::Mode;
+use rustix::fs::{Mode, Stat, fstat};
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -845,6 +845,8 @@ struct LocalProgram<'a> {
     program: Program,
     job: &'a Dir,
     tree: &'a Dir,
+    release: &'a Release,
+    entry_identity: Stat,
     inputs: Dir,
     outputs: Dir,
     work: Dir,
@@ -852,13 +854,21 @@ struct LocalProgram<'a> {
 
 impl LocalProgram<'_> {
     fn spawn(&mut self) -> Result<Child> {
-        if !self.tree.is_bound_to(self.job, "execution")?
+        let job = Dir::open(&self.job.path, false)?;
+        let release = Dir::open(&self.release.dir.path, false)?;
+        if !same_directory(&job, self.job)?
+            || !same_directory(&release, &self.release.dir)?
+            || !local::same_file(
+                &self.entry_identity,
+                &entrypoint_identity(&release, &self.release.entrypoint)?,
+            )
+            || !self.tree.is_bound_to(&job, "execution")?
             || !self.inputs.is_bound_to(self.tree, "inputs")?
             || !self.outputs.is_bound_to(self.tree, "outputs")?
             || !self.work.is_bound_to(self.tree, "work")?
         {
             return Err(Error::local(
-                "The verified execution directories changed before launch",
+                "The verified execution or staged release paths changed before launch",
             ));
         }
         self.program
@@ -868,12 +878,33 @@ impl LocalProgram<'_> {
     }
 }
 
+fn same_directory(left: &Dir, right: &Dir) -> Result<bool> {
+    let left = left.identity()?;
+    let right = right.identity()?;
+    Ok((left.st_dev, left.st_ino) == (right.st_dev, right.st_ino))
+}
+
+fn entrypoint_identity(root: &Dir, entrypoint: &str) -> Result<Stat> {
+    let file = if let Some((parent, name)) = entrypoint.rsplit_once('/') {
+        let mut components = parent.split('/');
+        let mut dir = root.child(components.next().unwrap_or_default())?;
+        for component in components {
+            dir = dir.child(component)?;
+        }
+        dir.file(name)?
+    } else {
+        root.file(entrypoint)?
+    };
+    fstat(&file).map_err(|_| Error::local("Could not check the staged entrypoint"))
+}
+
 fn local_program<'a>(
-    release: &Release,
+    release: &'a Release,
     job: &'a Dir,
     tree: &'a Dir,
     id: &str,
 ) -> Result<LocalProgram<'a>> {
+    let entry_identity = entrypoint_identity(&release.dir, &release.entrypoint)?;
     let inputs = tree.child("inputs")?;
     let outputs = tree.child("outputs")?;
     let work = tree.child("work")?;
@@ -902,6 +933,8 @@ fn local_program<'a>(
         program,
         job,
         tree,
+        release,
+        entry_identity,
         inputs,
         outputs,
         work,
@@ -955,24 +988,8 @@ fn smoke_trial(
     let attestation = json!({"trial_id": id, "digest": release.digest, "outcome": "passed"});
     let job = home.ensure("trials")?.ensure(id)?;
     let _lock = job.lock("trial.lock")?;
-    if job.stat("trial.json")?.is_some() {
-        let record = job.json("trial.json")?;
-        let time = |key| -> Result<_> {
-            OffsetDateTime::parse(required_string(&record, key)?, &Rfc3339)
-                .map_err(|_| Error::local("The saved smoke trial timeline is invalid"))
-        };
-        if record["trial_id"] == id
-            && record["digest"] == release.digest
-            && record["state"] == "passed"
-            && record["workspace"] == json!(job.path.join("execution"))
-            && time("started_at")? <= time("finished_at")?
-            && time("finished_at")? < time("deadline")?
-        {
-            return Ok(attestation);
-        }
-        return Err(Error::local(
-            "The previous smoke trial has no reusable passing result. Its original evidence was retained.",
-        ));
+    if saved_trial_pass(&job, id, &release.digest)? {
+        return Ok(attestation);
     }
     if already_active {
         return Err(Error::local(
@@ -1066,13 +1083,14 @@ fn smoke_trial(
             &check,
         )?;
         release.revalidate()?;
-        persist_trial_pass(&job, &mut record, || {
-            // Sample after the comparison evidence is durable. A crash
-            // before this point leaves a provisional result, never a pass.
-            let finished_at = OffsetDateTime::now_utc();
-            clock.check_at(Instant::now(), finished_at)?;
+        let finished_at = OffsetDateTime::now_utc();
+        check()?;
+        persist_trial_pass(&job, &mut record, finished_at, || {
+            // Certify only an already durable positive proof.
+            let confirmed_at = OffsetDateTime::now_utc();
+            clock.check_at(Instant::now(), confirmed_at)?;
             check()?;
-            Ok(finished_at)
+            Ok(confirmed_at)
         })
     })();
     if let Err(error) = &result {
@@ -1090,19 +1108,72 @@ fn smoke_trial(
     Ok(attestation)
 }
 
+fn saved_trial_pass(job: &Dir, id: &str, digest: &str) -> Result<bool> {
+    if job.stat("trial.json")?.is_none() {
+        return Ok(false);
+    }
+    let record = job.json("trial.json")?;
+    let time = |key| -> Result<_> {
+        OffsetDateTime::parse(required_string(&record, key)?, &Rfc3339)
+            .map_err(|_| Error::local("The saved smoke trial timeline is invalid"))
+    };
+    if record["schema_version"] == 1
+        && record["trial_id"] == id
+        && record["digest"] == digest
+        && record["state"] == "passed"
+        && record["workspace"] == json!(job.path.join("execution"))
+        && record["durably_confirmed_at"].is_string()
+    {
+        let finished_at = time("finished_at")?;
+        let confirmed_at = time("durably_confirmed_at")?;
+        if time("started_at")? <= finished_at
+            && finished_at <= confirmed_at
+            && confirmed_at < time("deadline")?
+        {
+            return Ok(true);
+        }
+    }
+    Err(Error::new(
+        1,
+        "trial_unknown",
+        "The previous smoke trial has no confirmed passing result. Its original evidence was retained.",
+    ))
+}
+
 fn persist_trial_pass(
     job: &Dir,
     record: &mut Value,
-    completion: impl FnOnce() -> Result<OffsetDateTime>,
+    finished_at: OffsetDateTime,
+    confirm: impl FnOnce() -> Result<OffsetDateTime>,
 ) -> Result<()> {
-    record["state"] = json!("compared");
-    job.write_json("trial.json", record)?;
-    let finished_at = completion()?
+    let sync = |record: &Value| {
+        job.write_json("trial.json", record).map_err(|_| {
+            Error::new(
+                1,
+                "trial_unknown",
+                "Could not durably save the staged smoke trial proof",
+            )
+        })
+    };
+    let encoded = finished_at
         .format(&Rfc3339)
         .map_err(|_| Error::local("Invalid smoke completion time"))?;
-    record["finished_at"] = json!(finished_at);
+    record["finished_at"] = json!(encoded);
     record["state"] = json!("passed");
-    job.write_json("trial.json", record)
+    sync(record)?;
+    let confirmed_at = confirm()?;
+    if confirmed_at < finished_at {
+        return Err(Error::new(
+            1,
+            "trial_unknown",
+            "The smoke trial clock moved during proof confirmation",
+        ));
+    }
+    let encoded = confirmed_at
+        .format(&Rfc3339)
+        .map_err(|_| Error::local("Invalid smoke proof confirmation time"))?;
+    record["durably_confirmed_at"] = json!(encoded);
+    sync(record)
 }
 
 fn wait_for_trial(child: &mut Child, check: &impl Fn() -> Result<()>) -> Result<()> {
@@ -1522,33 +1593,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn smoke_pass_requires_occurrence_after_comparison_is_durable() {
+    fn smoke_pass_requires_a_timely_flush_of_the_positive_proof() {
         let temp = std::env::temp_dir().canonicalize().unwrap();
         let home = Dir::open(&temp, false)
             .unwrap()
             .mkdir(&local::unique())
             .unwrap();
         let elapsed = Duration::from_secs(240);
+        let id = local::unique();
+        let digest = hash(b"staged fixture");
+        assert!(!saved_trial_pass(&home, &id, &digest).unwrap());
         for budget in [120, 300] {
             let clock = TrialClock::new(Duration::from_secs(budget));
-            let finished_at = clock.started_at + elapsed;
-            let mut record = json!({"state": "intent"});
-            let result = persist_trial_pass(&home, &mut record, || {
+            let finished_at = clock.started_at + Duration::from_secs(90);
+            let confirmed_at = clock.started_at + elapsed;
+            let mut record = json!({
+                "schema_version": 1, "trial_id": id, "digest": digest, "state": "intent",
+                "workspace": home.path.join("execution"),
+                "started_at": clock.started_at.format(&Rfc3339).unwrap(),
+                "deadline": clock.deadline.format(&Rfc3339).unwrap(),
+            });
+            let result = persist_trial_pass(&home, &mut record, finished_at, || {
                 let durable = home.json("trial.json")?;
-                assert_eq!(durable["state"], "compared");
-                assert!(durable.get("finished_at").is_none());
-                clock.check_at(clock.started + elapsed, finished_at)?;
-                Ok(finished_at)
+                assert_eq!(durable["state"], "passed");
+                assert_eq!(
+                    durable["finished_at"],
+                    finished_at.format(&Rfc3339).unwrap()
+                );
+                assert!(durable.get("durably_confirmed_at").is_none());
+                // Before confirmation, recovery sees the same evidence it
+                // would see after a crash. It refuses to certify or relaunch.
+                assert_eq!(
+                    saved_trial_pass(&home, &id, &digest).unwrap_err().code,
+                    "trial_unknown"
+                );
+                clock.check_at(clock.started + elapsed, confirmed_at)?;
+                Ok(confirmed_at)
             });
             let saved = home.json("trial.json").unwrap();
             if budget == 120 {
                 assert_eq!(result.unwrap_err().code, "smoke_test_timeout");
-                assert_eq!(saved["state"], "compared");
-                assert!(saved.get("finished_at").is_none());
+                assert!(saved.get("durably_confirmed_at").is_none());
+                assert_eq!(
+                    saved_trial_pass(&home, &id, &digest).unwrap_err().code,
+                    "trial_unknown"
+                );
             } else {
                 assert!(result.is_ok());
-                assert_eq!(saved["state"], "passed");
-                assert_eq!(saved["finished_at"], finished_at.format(&Rfc3339).unwrap());
+                assert_eq!(
+                    saved["durably_confirmed_at"],
+                    confirmed_at.format(&Rfc3339).unwrap()
+                );
+                assert!(saved_trial_pass(&home, &id, &digest).unwrap());
+                let mut late = saved;
+                late["durably_confirmed_at"] = json!(clock.deadline.format(&Rfc3339).unwrap());
+                home.write_json("trial.json", &late).unwrap();
+                assert_eq!(
+                    saved_trial_pass(&home, &id, &digest).unwrap_err().code,
+                    "trial_unknown"
+                );
             }
         }
         std::fs::remove_dir_all(&home.path).unwrap();
@@ -1644,6 +1747,41 @@ mod tests {
             tree.remove_file(name).unwrap();
             tree.rename("original", &tree, name).unwrap();
         }
+        let mut moved_root = local_program(&release, &job, &tree, &local::unique()).unwrap();
+        home.rename("job", &home, "original-job").unwrap();
+        let other_job = home.mkdir("job").unwrap();
+        prepare_execution(&other_job, &json!({}), |_| Ok(())).unwrap();
+        assert!(moved_root.spawn().is_err());
+        std::fs::remove_dir_all(&other_job.path).unwrap();
+        home.rename("original-job", &home, "job").unwrap();
+
+        let mut moved_release = local_program(&release, &job, &tree, &local::unique()).unwrap();
+        releases
+            .rename(&release.digest, &releases, "original-release")
+            .unwrap();
+        let other_release = releases.mkdir(&release.digest).unwrap();
+        let script = b"#!/bin/sh\nprintf unsafe > \"$2/hello.txt\"\n";
+        other_release
+            .write_new("run", script, PRIVATE | Mode::XUSR)
+            .unwrap();
+        assert!(moved_release.spawn().is_err());
+        std::fs::remove_dir_all(&other_release.path).unwrap();
+        releases
+            .rename("original-release", &releases, &release.digest)
+            .unwrap();
+
+        let mut swapped_entrypoint =
+            local_program(&release, &job, &tree, &local::unique()).unwrap();
+        release
+            .dir
+            .write_new("replacement", script, PRIVATE | Mode::XUSR)
+            .unwrap();
+        release
+            .dir
+            .rename("replacement", &release.dir, "run")
+            .unwrap();
+        assert!(swapped_entrypoint.spawn().is_err());
+        assert!(tree.child("outputs").unwrap().names().unwrap().is_empty());
         assert!(outside.names().unwrap().is_empty());
         std::fs::remove_dir_all(&home.path).unwrap();
     }
