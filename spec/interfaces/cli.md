@@ -278,9 +278,10 @@ Put the verified output tree and its [result record](workspace.md#recovered-resu
 in `--output DIR` or, by default, `./RUN_ID/`. The destination is a results
 directory for that execution. A fresh directory and an existing recovery
 directory matching that run are supported. Resume the same command after
-an interruption. Report the execution outcome, completeness and absolute
-destination on success. Use a valid service UUID with this mode. Conflicting
-workspace-local selectors and `--file` exit 2 before network or file changes.
+an interruption. Report the execution outcome, completeness, publisher
+email recorded at acceptance and absolute destination on success. Use a
+valid service UUID with this mode. Conflicting workspace-local selectors
+and `--file` exit 2 before network or file changes.
 
 ## Account and access
 

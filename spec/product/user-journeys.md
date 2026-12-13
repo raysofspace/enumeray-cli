@@ -216,7 +216,8 @@ enumeray collect --run-id RUN_ID --output meter-results
 ```
 
 Read `meter-results/outputs/exceptions.csv` and the saved `result.json`.
-If the output is still pending, add `--wait` to the collection command. If
+The record includes the publisher's account ID and verified email as
+recorded when the service accepted the run. If the output is still pending, add `--wait` to the collection command. If
 the share is offline or Lee's grant has been revoked, the accepted run stays
 accessible to Lee through its retention period.
 

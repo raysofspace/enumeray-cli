@@ -272,6 +272,20 @@ def check_meter(validators, components):
     recovered_schema = validators["recovered-result.schema.json"]
     recovered = {key: record[key] for key in ("schema_version", "service", "user_id", "observation")}
     recovered_schema.validate(recovered)
+    without_publisher = {key: value for key, value in observation.items() if key != "publisher"}
+    publisher = observation["publisher"]
+    invalid_publisher_observations = (
+        without_publisher,
+        dict(observation, publisher=dict(publisher, user_id="invalid-uuid")),
+        dict(observation, publisher=dict(publisher, email="invalid-email")),
+    )
+    for invalid in invalid_publisher_observations:
+        require(not schema.is_valid(dict(record, observation=invalid)),
+                "Run record accepted a missing or invalid publisher")
+        require(not recovered_schema.is_valid(dict(recovered, observation=invalid)),
+                "Recovered result accepted a missing or invalid publisher")
+    require(not schema.is_valid(dict(record, request=dict(record["request"], publisher=publisher))),
+            "Submission schema accepted caller-supplied publisher identity")
     pending = dict(recovered["observation"], result=None)
     require(not recovered_schema.is_valid(dict(recovered, observation=pending)),
             "A pending run qualified as a recovered result record")

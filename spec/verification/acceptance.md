@@ -80,7 +80,8 @@ Use disposable PostgreSQL and S3-compatible storage, an identity issuer with dis
 4. Inject a valid-shaped reply with the same revision and different
    content. Require exit 1 with `revision_conflict` and preserved record
    and files. Repeat with a higher revision that changes a finalized
-   result. An identical observation at the saved revision is safe to replay.
+   result or the publisher recorded at acceptance. An identical observation
+   at the saved revision is safe to replay.
 
 ## Recover from a worker-state backup
 
@@ -239,7 +240,15 @@ unchanged.
 
 Prepare two display-name overrides for A from sequence 3. Commit one and
 require sequence 4. Submit the other with its original expectation, observe
-the same conflict and verify that the committed name survives.
+the same conflict and verify that the committed name survives. At the maximum
+wire sequence, require a fresh activation to fail with `409 invalid_transition`
+and preserve the committed publication.
+
+Race a valid fresh activation against drain on the same live lease. When
+activation wins, require one counter increment and an exact keyed replay
+that returns the committed response while the lease drains. The current
+description reports `online: false`. When drain wins, require retryable
+`409 share_offline` with the pointer, name and sequence unchanged.
 
 Exercise [staged-release reclamation](#reclaim-staged-releases) on the paired
 service and worker.
@@ -291,8 +300,8 @@ Use distinct verified emails and account UUIDs for the publisher and recipient.
 After the recipient redeems, require `Description.publisher` to match the
 publisher's account. Require the same private `404 not_found` before redemption,
 after revocation and for an unrelated user. Neither publisher value appears
-in the denial. Try a private description, run log, result blob and upload part
-as an unrelated user and as a worker for a different share. Try a worker claim
+in the denial. Try a private description, run detail, run log, result blob
+and upload part as an unrelated user and as a worker for a different share. Try a worker claim
 as an unrelated user. All are denied without exposing names, sizes or owner
 details. A grant alone confers no access to another recipient's output.
 
@@ -446,8 +455,12 @@ or accepting a run.
 
 Submit to two shares as one recipient using separate workspaces. Include a
 pending run and a finalized run. For the finalized run's share, have the
-publisher rename it, revoke the grant and stop the worker. Sign in as
-the original submitter from a new home and empty directory. Require `runs`
+publisher update their verified email under the same account and rename it.
+Check that a current description shows the updated email. Revoke the grant
+and stop the worker. Collect the finalized run from its original workspace
+with an export and require the accepted publisher ID and email in both
+`run.json` records. Sign in as the original submitter from a new home and
+empty directory. Require `runs`
 to show the original share names, timestamps, state and result availability
 across workspaces. Verify the list reads metadata only. Check that the CLI
 reports the service ID needed by recovery even though the original workspace
@@ -462,8 +475,10 @@ or collect the recipient's runs. Reject a cursor transferred to that account.
 Select the finalized run from the listing. Collect by service UUID into a
 fresh destination. Interrupt a download after a verified checkpoint and
 resume the same command. Verify byte equality and the matching [result
-record](../interfaces/workspace.md#recovered-results). Confirm one admission
-and launch overall. Try a conflicting destination and preserve its contents.
+record](../interfaces/workspace.md#recovered-results). Require the accepted
+publisher ID and original email in `result.json` and the original email in
+human collection output. Confirm one admission and launch overall. Try a
+conflicting destination and preserve its contents.
 Collect a pending run without waiting and require exit 3 before creating
 output paths. Require `410 run_expired` for direct collection once retention
 ends and preserve existing local files.
@@ -545,7 +560,10 @@ exit.
 
 Repeat with an unresolved assignment and press Ctrl+C twice. Verify exit 130
 with no cancellation, retention of the queued run and recovery of the original
-assignment on the next start. Confirm admission resumes after recovery.
+assignment on the next start. Require `draining: false` on the successor
+lease and confirm admission resumes after recovery. Replay a drain request
+with the prior lease ID and require `409 stale_lease` with the successor
+lease and its admission unaffected.
 Separately expire the lease during a drain. Verify exit 1 and preserved work,
 with no change to the launch count.
 
@@ -613,6 +631,13 @@ backend and exercised hooks with the qualification evidence.
 **[Admit atomically and replay](../behaviour/runs.md#admission)**
 
 Race duplicate submissions, including a retry after the share changes version. Exactly one queued row and one receipt exist. A changed body on the committed key conflicts. Inject a rollback at attachment and see neither a partial run nor an attached input.
+
+Race a verified publisher email update and acceptance in both commit
+orders. Require `Run.publisher` to hold the bound publisher's account ID
+and the verified email at the acceptance commit. Replay the accepted key
+after another account email update. Require the original receipt and the
+same recorded publisher in subsequent observations. Reject a submission
+containing a caller-supplied publisher before it creates a run.
 
 #### RN-02
 

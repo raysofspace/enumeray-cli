@@ -69,6 +69,7 @@ Apply the share's description authorization to these fields. Return them only
 to the owner or a current grantee. A pending invitation alone confers no
 description access. Hide the identity in denials for unrelated, unredeemed and
 revoked callers using the same private-resource error rules as for the share.
+Accepted run details use the [publisher recorded at acceptance](#publisher-on-an-accepted-run).
 
 ### Candidate activation
 
@@ -119,7 +120,7 @@ Redemption is atomic and single-use. After a lost reply the same account present
 | `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
 | `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
 
-Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Apply the [share's waiting-run limit](../behaviour/runs.md#waiting-run-limit) in the same transaction. Pin the version, worker, share display name, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
+Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Apply the [share's waiting-run limit](../behaviour/runs.md#waiting-run-limit) in the same transaction. Pin the version, worker, share display name, publisher identity, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
 For a valid fresh submission at the limit return `409 queue_full` with
 `retryable: true`. The description's `online` field reports the lease's
 availability. The service checks waiting capacity at admission.
@@ -149,6 +150,20 @@ fencing.
 A pre-assignment cancellation atomically excludes claim, sets `state: "cancelled"` and `cancellation: "confirmed"`, closes logs and finalizes `{"complete":false,"entries":[]}`. After assignment, record `requested` durably when cancellation is supported. Preserve `requested` through worker outages. Reports of cancellation set `confirmed`. A competing success or failure sets `superseded`. An assigned job without cancellation support reports `unsupported` and rejects cancellation with `409 cancellation_unsupported`. A repeated request for a terminal run returns its actual state. `none` means no recorded request or disposition.
 
 A missing start time remains `null`. A confirmed terminal state has `finished_at`. Once final, the execution outcome cannot change. A `null` result means the final inventory is pending while delivery can still recover. After recovery closure it means the inventory is unavailable. A non-null empty result is final. A failed or cancelled run can retain verified partial files. A successful process can also have an incomplete result. A transport outage cannot establish that the job stopped.
+
+### Publisher on an accepted run
+
+During fresh admission, read the share owner's stable account ID and
+verified email from the service account record. Store both with the
+accepted run in the same commit as its version pin. The service derives
+the publisher from the share binding. Submission callers supply only
+the existing `Submission` fields.
+
+Return those stored values as `Run.publisher`, including for assignments
+under the normal worker authorization. Later account email updates and
+share changes leave the recorded identity fixed. Use the existing
+accepted-run authorization for submitter reads, including after grant
+revocation, through the recorded retention deadline.
 
 ## Outbound worker
 

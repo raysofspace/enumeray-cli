@@ -1277,15 +1277,18 @@ components:
             - {$ref: '#/components/schemas/Timestamp'}
             - {type: 'null'}
     Run:
-      description: A service-issued snapshot of execution, cancellation, delivery and retention.
+      description: A service-issued observation of an accepted run, including its recorded publisher.
       type: object
       additionalProperties: false
-      required: [run_id, share, version_id, observation_revision, state, cancellation, accepted_at, started_at,
-        finished_at, logs_closed, result, recovery, expires_at]
+      required: [run_id, share, version_id, publisher, observation_revision, state, cancellation, accepted_at,
+        started_at, finished_at, logs_closed, result, recovery, expires_at]
       properties:
         run_id: {$ref: '#/components/schemas/Id'}
         share: {$ref: '#/components/schemas/ShareRef'}
         version_id: {$ref: '#/components/schemas/Id'}
+        publisher:
+          description: The publisher identity recorded at acceptance.
+          $ref: '#/components/schemas/Publisher'
         observation_revision:
           type: integer
           minimum: 0
@@ -1321,6 +1324,9 @@ components:
         - run_id: 550e8400-e29b-41d4-a716-446655440003
           share: sh_92d03b4f20fc4b2396c3b319d255f1b3
           version_id: 550e8400-e29b-41d4-a716-446655440001
+          publisher:
+            user_id: 550e8400-e29b-41d4-a716-446655440010
+            email: owner@example.org
           observation_revision: 4
           state: succeeded
           accepted_at: '2026-12-11T09:00:05Z'
