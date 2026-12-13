@@ -69,6 +69,7 @@ fn sharing_parse_errors_are_redacted_and_structured() {
             "share",
             vec!["share", "--name=first", "--name", "private-argument"],
         ),
+        ("share", vec!["share", "--name=First\tSecond"]),
         (
             "access invite",
             vec!["access", "--json", "invite", share, "private-argument"],

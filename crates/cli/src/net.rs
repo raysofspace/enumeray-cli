@@ -286,7 +286,9 @@ impl Request {
             let deadline = self
                 .authority
                 .unwrap_or_else(|| Validity::budget(Duration::from_secs(30)));
-            let access = user.bearer(None, deadline, &stopped)?;
+            let access = user
+                .bearer(None, deadline, &stopped)
+                .map_err(Error::before_operation)?;
             let first = self.builder.try_clone().ok_or_else(Error::network)?;
             deadline.check()?;
             let response = first
@@ -295,7 +297,9 @@ impl Request {
                 .map_err(|_| Error::network())?;
             if response.status().as_u16() == 401 {
                 drop(response);
-                let renewed = user.bearer(Some(&access), deadline, &stopped)?;
+                let renewed = user
+                    .bearer(Some(&access), deadline, &stopped)
+                    .map_err(Error::before_operation)?;
                 deadline.check()?;
                 self.builder
                     .bearer_auth(renewed)
@@ -367,6 +371,23 @@ pub fn with_cursor(path: &str, cursor: &str) -> Result<String> {
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+
+    #[test]
+    fn preflight_denial_preserves_request_id_without_rejecting_the_operation() {
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let reply = serde_json::json!({"code": "forbidden", "retryable": false,"request_id": id});
+        let rejection = Error::service(403, &reply);
+        assert!(rejection.rejects_operation());
+        let preflight = rejection.before_operation();
+        assert!(!preflight.rejects_operation());
+        assert_eq!(preflight.request_id.as_deref(), Some(id));
+        let expiry = Error::service(
+            410,
+            &serde_json::json!({"code": "key_expired", "request_id": id}),
+        );
+        assert!(expiry.rejects_operation());
+        assert!(!Error::network().rejects_operation());
+    }
 
     #[test]
     fn retry_after_reads_integer_seconds_and_saturates_large_intervals() {

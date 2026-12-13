@@ -137,6 +137,15 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
     })
 }
 
+pub fn label(value: &str) -> Result<()> {
+    if value.trim().is_empty() || value.chars().count() > 120 {
+        return Err(Error::invalid(
+            "Expected a nonblank publication label of 1–120 characters",
+        ));
+    }
+    Ok(())
+}
+
 fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
     let keys = [
         "schema_version",
@@ -157,7 +166,7 @@ fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
             "Unsupported publication fields or input declarations",
         ));
     }
-    crate::access::label(required_string(manifest, "name")?)?;
+    label(required_string(manifest, "name")?)?;
     if manifest.get("description").is_some_and(|value| {
         !value
             .as_str()
@@ -184,9 +193,9 @@ fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
         {
             return Err(Error::invalid("Unsafe or unsupported output declaration"));
         }
-        if let Some(label) = slot.get("label") {
-            crate::access::label(
-                label
+        if let Some(output_label) = slot.get("label") {
+            label(
+                output_label
                     .as_str()
                     .ok_or_else(|| Error::invalid("Invalid output label"))?,
             )?;

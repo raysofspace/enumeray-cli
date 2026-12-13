@@ -147,7 +147,7 @@ pub fn serve(
             ));
         }
         let name = required_string(&description, "name")?;
-        access::label(name)?;
+        publication::label(name)?;
         output.emit(
             "ready",
             json!({"share": share, "version_id": version, "name": name, "online": true,
@@ -260,32 +260,40 @@ fn resume_release(
     share: &str,
     version: &str,
 ) -> Result<Release> {
-    if home.stat("active.json")?.is_some() {
-        let recorded = home.json("active.json")?;
-        if recorded["version_id"] != version {
-            return Err(Error::local(
-                "The active version differs from the saved release",
-            ));
-        }
-        return Release::open(releases, required_string(&recorded, "digest")?);
-    }
-    // M1 saved the exact registration and key but did not yet record its version beside the digest.
-    let registration = home.json("registration.json")?;
-    let candidate = &registration["request"];
-    let release = Release::open(releases, required_string(candidate, "digest")?)?;
-    if release.candidate() != *candidate {
-        return Err(Error::local(
-            "The staged bytes differ from the saved registration",
-        ));
-    }
-    let published = register_release(session, home, share, candidate)?;
+    let (release, key) = staged_registration(home, releases, version)?;
+    let published = confirm_registration(session, share, &release.candidate(), &key)?;
     if published["version_id"] != version {
         return Err(Error::local(
             "The recorded release is not the active version",
         ));
     }
-    save_release(home, version, &release.digest)?;
+    if home.stat("active.json")?.is_none() {
+        // M1 saved the exact registration and key without a separate version record.
+        save_release(home, version, &release.digest)?;
+    }
     Ok(release)
+}
+
+fn staged_registration(home: &Dir, releases: &Dir, version: &str) -> Result<(Release, String)> {
+    let registration = home.json("registration.json")?;
+    let candidate = &registration["request"];
+    let digest = required_string(candidate, "digest")?;
+    let key = required_id(&registration, "idempotency_key")?;
+    if home.stat("active.json")?.is_some() {
+        let recorded = home.json("active.json")?;
+        if recorded["version_id"] != version || recorded["digest"] != digest {
+            return Err(Error::local(
+                "The active version differs from the saved registration",
+            ));
+        }
+    }
+    let release = Release::open(releases, digest)?;
+    if release.candidate() != *candidate {
+        return Err(Error::local(
+            "The staged bytes differ from the saved registration",
+        ));
+    }
+    Ok((release, key.to_owned()))
 }
 
 fn register_release(
@@ -295,9 +303,18 @@ fn register_release(
     candidate: &Value,
 ) -> Result<Value> {
     let key = saved_key(home, "registration.json", candidate)?;
+    confirm_registration(session, share, candidate, &key)
+}
+
+fn confirm_registration(
+    session: &Session,
+    share: &str,
+    candidate: &Value,
+    key: &str,
+) -> Result<Value> {
     let published = session
         .request(Method::POST, &format!("/shares/{share}/versions"))
-        .key(&key)
+        .key(key)
         .value(candidate)?
         .json(&[201])?;
     required_id(&published, "version_id")?;
@@ -932,6 +949,55 @@ fn publish_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_release_requires_the_original_registration() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let home = parent.mkdir(&local::unique()).unwrap();
+        let project = home.mkdir("project").unwrap();
+        let releases = home.mkdir("releases").unwrap();
+        let mut manifest = local::decode(include_bytes!(
+            "../../../spec/examples/hello-world/author/publication.json"
+        ))
+        .unwrap();
+        manifest["name"] = json!("First\tSecond");
+        manifest["outputs"]["hello.txt"]["label"] = json!("One\nTwo");
+        project.write_json("publication.json", &manifest).unwrap();
+        let executable = Mode::RUSR | Mode::WUSR | Mode::XUSR;
+        project
+            .write_new("run", b"#!/bin/sh\nprintf first", executable)
+            .unwrap();
+        let original = publication::stage(&project, &releases).unwrap();
+        project.remove_file("run").unwrap();
+        project
+            .write_new("run", b"#!/bin/sh\nprintf alternate", executable)
+            .unwrap();
+        let alternate = publication::stage(&project, &releases).unwrap();
+        alternate.revalidate().unwrap();
+        assert_ne!(original.digest, alternate.digest);
+        assert_eq!(original.name().unwrap(), "First\tSecond");
+
+        let candidate = original.candidate();
+        let key = saved_key(&home, "registration.json", &candidate).unwrap();
+        let version = local::unique();
+        save_release(&home, &version, &alternate.digest).unwrap();
+        assert!(staged_registration(&home, &releases, &version).is_err());
+        assert_eq!(
+            home.json("registration.json").unwrap()["idempotency_key"],
+            key
+        );
+
+        save_release(&home, &version, &original.digest).unwrap();
+        let (resumed, resumed_key) = staged_registration(&home, &releases, &version).unwrap();
+        assert_eq!(resumed.digest, original.digest);
+        assert_eq!(resumed_key, key);
+        home.remove_file("active.json").unwrap();
+        let (legacy, legacy_key) = staged_registration(&home, &releases, &version).unwrap();
+        assert_eq!(legacy.digest, original.digest);
+        assert_eq!(legacy_key, key);
+        std::fs::remove_dir_all(home.path).unwrap();
+    }
 
     #[test]
     fn upload_source_keeps_frozen_bytes_when_author_output_is_replaced() {

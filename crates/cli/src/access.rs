@@ -43,16 +43,6 @@ pub fn mailbox(value: &str) -> Result<String> {
     Ok(value.to_ascii_lowercase())
 }
 
-pub fn label(value: &str) -> Result<()> {
-    if value.trim().is_empty() || value.chars().count() > 120 || value.chars().any(char::is_control)
-    {
-        return Err(Error::invalid(
-            "Expected a display name of 1–120 characters without controls",
-        ));
-    }
-    Ok(())
-}
-
 pub fn shares(session: &Session) -> Result<Value> {
     let mut items = pages(session, "/shares", "share")?;
     for item in &items {
@@ -85,7 +75,7 @@ pub fn describe(session: &Session, share: &str) -> Result<Value> {
 }
 
 fn summary(item: &Value) -> Result<()> {
-    label(required_string(item, "name")?)?;
+    crate::publication::label(required_string(item, "name")?)?;
     required_id(&item["publisher"], "user_id")?;
     let email = required_string(&item["publisher"], "email")?;
     if mailbox(email)? != email {
@@ -479,10 +469,7 @@ impl Operation {
                         continue;
                     }
                     // A transport, decoding or sign-in failure leaves acceptance uncertain.
-                    if error.request_id.is_some()
-                        && !error.retryable()
-                        && error.code != "unauthenticated"
-                    {
+                    if error.rejects_operation() {
                         self.finish()?;
                     }
                     return Err(error);
@@ -533,7 +520,7 @@ pub fn render(mut out: impl Write, command: &str, data: &Value) -> Result<()> {
                     out,
                     "{}  {}  {}  {}",
                     item["share"].as_str().unwrap_or(""),
-                    safe(item["name"].as_str().unwrap_or("")),
+                    crate::terminal_line(item["name"].as_str().unwrap_or("")),
                     item["publisher"]["email"].as_str().unwrap_or(""),
                     availability(item)
                 )?;
@@ -543,7 +530,7 @@ pub fn render(mut out: impl Write, command: &str, data: &Value) -> Result<()> {
             writeln!(
                 out,
                 "{} ({}) {}",
-                safe(required_string(data, "name")?),
+                crate::terminal_line(required_string(data, "name")?),
                 availability(data),
                 required_string(data, "share")?
             )?;
@@ -730,6 +717,22 @@ mod tests {
         safe_invitation_root(&root).unwrap();
         assert!(safe_invitation_root(&parent).is_err());
         std_fs::remove_dir_all(parent.path).unwrap();
+    }
+
+    #[test]
+    fn share_listing_accepts_the_wire_label_and_escapes_it_on_one_human_line() {
+        let item = json!({
+            "share": "sh_0123456789abcdef0123456789abcdef",
+            "name": "First\tSecond\nThird\u{202e}",
+            "publisher": {"user_id": "550e8400-e29b-41d4-a716-446655440000", "email": "owner@example.org"},
+            "online": true
+        });
+        summary(&item).unwrap();
+        let mut text = Vec::new();
+        render(&mut text, "shares", &json!({"shares": [item]})).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains("First\\tSecond\\nThird\\u{202e}"));
+        assert_eq!(text.lines().count(), 1);
     }
 
     #[test]

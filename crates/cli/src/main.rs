@@ -47,6 +47,7 @@ pub struct Error {
     retryable: bool,
     retry_after: Option<Duration>,
     request_id: Option<String>,
+    operation_response: bool,
     details: Box<Value>,
 }
 
@@ -59,6 +60,7 @@ impl Error {
             retryable: false,
             retry_after: None,
             request_id: None,
+            operation_response: false,
             details: Box::new(Value::Null),
         }
     }
@@ -145,11 +147,22 @@ impl Error {
             .as_str()
             .filter(|id| local::uuid(id))
             .map(str::to_owned);
+        error.operation_response =
+            matches!(status, 400..=599) && status != 401 && error.request_id.is_some();
         error.retryable = !matches!(status, 300..=399 | 401 | 403 | 404 | 410)
             && object["retryable"]
                 .as_bool()
                 .unwrap_or(matches!(status, 429 | 503));
         error
+    }
+
+    fn before_operation(mut self) -> Self {
+        self.operation_response = false;
+        self
+    }
+
+    fn rejects_operation(&self) -> bool {
+        self.operation_response && !self.retryable && self.code != "unauthenticated"
     }
 
     pub fn retryable(&self) -> bool {
@@ -254,7 +267,7 @@ impl Output {
                     stdout,
                     "{} {} ({}) is online",
                     data["share"].as_str().unwrap_or(""),
-                    terminal_text(data["name"].as_str().unwrap_or("")),
+                    terminal_line(data["name"].as_str().unwrap_or("")),
                     data["version_id"].as_str().unwrap_or("")
                 )?,
                 "result" if self.command == "help" => writeln!(stdout, "{HELP}")?,
@@ -302,6 +315,12 @@ impl Output {
         stdout.flush()?;
         Ok(())
     }
+}
+
+fn terminal_line(value: &str) -> String {
+    terminal_text(value)
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
 }
 
 fn terminal_text(value: &str) -> String {
@@ -556,7 +575,12 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
             }
             if let Some(value) = value_option(arg, "--name", &mut rest)? {
                 let value = value.to_str().ok_or_else(Error::usage)?;
-                access::label(value)?;
+                publication::label(value)?;
+                if value.chars().any(char::is_control) {
+                    return Err(Error::invalid(
+                        "Display names passed with --name cannot contain control characters",
+                    ));
+                }
                 if name.replace(value.to_owned()).is_some() {
                     return Err(Error::usage());
                 }
