@@ -4,6 +4,7 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "name", "source", "entrypoint", "inputs", "outputs"],
+  "dependentRequired": { "smoke_test_timeout_seconds": ["smoke_test"] },
   "properties": {
     "schema_version": { "const": 1 },
     "name": { "$ref": "#/$defs/label" },
@@ -35,7 +36,14 @@
         "fetch": { "$ref": "#/$defs/path" }
       }
     },
-    "smoke_test": { "$ref": "#/$defs/path" }
+    "smoke_test": { "$ref": "#/$defs/path" },
+    "smoke_test_timeout_seconds": {
+      "description": "Time budget in seconds for the declared smoke trial.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295,
+      "default": 120
+    }
   },
   "$defs": {
     "path": {

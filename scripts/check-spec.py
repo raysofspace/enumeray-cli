@@ -186,6 +186,17 @@ def check_projects(validators):
 def check_meter(validators, components):
     case = SPEC / "examples/meter-readings"
     publication = read_json(case / "author/publication.json")
+    publication_schema = validators["publication.schema.json"]
+    for seconds in (1, 120, 300, 4294967295):
+        publication_schema.validate(dict(publication, smoke_test_timeout_seconds=seconds))
+    for seconds in (None, False, "300", -1, 0, 0.5, 4294967296):
+        invalid_timeout = dict(publication, smoke_test_timeout_seconds=seconds)
+        require(not publication_schema.is_valid(invalid_timeout),
+                f"Publication schema accepted invalid smoke trial timeout {seconds!r}")
+    without_fixture = {key: value for key, value in publication.items() if key != "smoke_test"}
+    publication_schema.validate(without_fixture)
+    require(not publication_schema.is_valid(dict(without_fixture, smoke_test_timeout_seconds=300)),
+            "Publication schema accepted a smoke trial timeout without a fixture")
     smoke = case / "author" / publication["smoke_test"]
     inputs = case / "recipient/inputs"
     record = read_json(SPEC / "verification/meter-run.json")

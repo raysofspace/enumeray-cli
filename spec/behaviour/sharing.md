@@ -46,7 +46,14 @@ including queued runs, keep their original pin and use the matching release. See
 | Successful trial | Compare the finalized output tree against the declared expected fixture byte for byte. Persist the passing identity and digest before sending the owner's attestation. |
 | Mismatch, timeout, failure or unknown | Keep the prior activation. Record the evidence and report the failing path or phase. Cancel where supported, retaining uncertain external work for reconciliation. Never publish a timed-out trial on late success. |
 
-The trial waits for a slot under the [parallel job limit](workers.md#parallel-job-limit). Once it has a slot, its 120-second total execution deadline starts before launch and includes external waiting and fetch. Record an absolute UTC deadline and enforce elapsed time while running. An interrupted or uncertain trial keeps its original ID. After confirmed failure, a deliberate new registration with a fresh key gets a new trial UUID, including when a site dependency was repaired and the digest is unchanged. The version ID is stable. A recorded pass is reusable only for the current trial, digest and bound worker. This is a trusted owner's assertion about that host. The service validates the matching trial identity and digest.
+The trial waits for a slot under the [parallel job limit](workers.md#parallel-job-limit).
+Once it has a slot, read `smoke_test_timeout_seconds` from the staged
+manifest or use 120 seconds. Set the deadline from the initial trial
+start before launch. The budget covers launch, execution, hooks, any
+waiting after launch, fetch and comparison. Persist the absolute UTC
+deadline with the trial identity before launch. Enforce elapsed time
+while running and use the recorded deadline on restart. An interrupted
+or uncertain trial keeps its original ID and deadline. After confirmed failure, a deliberate new registration with a fresh key gets a new trial UUID, including when a site dependency was repaired and the digest is unchanged. The version ID is stable. A recorded pass is reusable only for the current trial, digest and bound worker. This is a trusted owner's assertion about that host. The service validates the matching trial identity and digest.
 
 ## Activation and availability
 

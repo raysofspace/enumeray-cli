@@ -186,6 +186,21 @@ After the assignment reaches a confirmed terminal state, observe one trial
 launch. Lose the session while that trial may still be running and verify that
 the replacement worker keeps its slot occupied until it has definitive evidence.
 
+Use a controlled clock and a trial whose comparison would finish 240
+seconds after the recorded start. With no override, require timeout after
+120 seconds.
+Set `smoke_test_timeout_seconds` to 300 and require the exact matching
+result to pass before the deadline. The changed declaration yields a
+different candidate digest. Keep all worker slots occupied before launch
+and verify the budget begins only after the trial gets its slot and starts.
+
+Interrupt the configured trial after launch and edit the timeout in the
+author's project. Resume the original trial under its saved identity,
+digest and deadline. At its recorded deadline, require timeout with the
+prior publication still serving. A late matching result cannot activate
+the candidate. Reject an invalid timeout or a timeout supplied without a
+fixture before registering or launching that candidate.
+
 #### SH-04
 
 **[Activate conditionally and pin work](../behaviour/sharing.md#activation-and-availability)**
