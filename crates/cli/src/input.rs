@@ -13,6 +13,7 @@ pub struct Plan {
     pub parameters: Value,
     pub sources: Value,
     file: Option<Source>,
+    parameter_file: Option<Stat>,
     root: Option<Dir>,
     names: Vec<String>,
 }
@@ -59,6 +60,7 @@ pub fn inspect(
     };
     let files = contract["files"].as_object().expect("checked declaration");
     let mut supplied = json!({});
+    let mut parameter_file = None;
     let mut file = None;
     for name in &names {
         let directory = root.as_ref().expect("the listing has a root");
@@ -83,6 +85,7 @@ pub fn inspect(
                 return Err(bad_path("Parameter file changed or is too large", name));
             }
             supplied = decode(&bytes).map_err(|_| bad_path("Invalid parameter JSON", name))?;
+            parameter_file = Some(stat);
         } else if files.contains_key(name) {
             let ceiling = required_number(description, "max_input_bytes")?.min(MAX_FILE);
             let size = u64::try_from(stat.st_size)
@@ -111,6 +114,7 @@ pub fn inspect(
         parameters,
         sources,
         file,
+        parameter_file,
         root,
         names,
     })
@@ -237,6 +241,18 @@ impl Plan {
                 .push(json!({"kind": "file", "path": item.name, "size": size, "sha256": digest}));
         }
         if let Some(root) = self.root {
+            let parameters = root.stat("parameters.json")?;
+            let unchanged = match (&self.parameter_file, &parameters) {
+                (Some(before), Some(after)) => same_file(before, after),
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged {
+                return Err(bad_path(
+                    "Parameter file changed while freezing",
+                    "parameters.json",
+                ));
+            }
             let current = Dir::open(&root.path, false)?.identity()?;
             let captured = root.identity()?;
             if (current.st_dev, current.st_ino) != (captured.st_dev, captured.st_ino)
@@ -246,5 +262,44 @@ impl Plan {
             }
         }
         Ok(json!(inventory))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freezing_rejects_replaced_parameter_identity_with_the_same_inventory() {
+        let path = std::env::temp_dir().canonicalize().unwrap();
+        let base = Dir::open(&path, false).unwrap();
+        let workspace = base.mkdir(&local::unique()).unwrap();
+        let inputs = workspace.mkdir("inputs").unwrap();
+        let frozen = workspace.mkdir("frozen").unwrap();
+        inputs
+            .write_new("parameters.json", b"{\"threshold\":120}", Mode::RUSR)
+            .unwrap();
+        inputs
+            .write_new("readings.csv", b"fixture", Mode::RUSR)
+            .unwrap();
+        let description = json!({"max_input_bytes": 100, "inputs": {
+            "files": {"readings.csv": {"kind": "file"}},
+            "parameters": {"type": "object", "additionalProperties": false,
+                           "properties": {"threshold": {"type": "integer"}}},
+        }});
+        let state = workspace.path.join("state");
+        let plan = inspect(&workspace, None, &state, &description, &[]).unwrap();
+
+        // Replace the object after safe inspection but preserve the exact names.
+        workspace
+            .write_new("replacement", b"{\"threshold\":130}", Mode::RUSR)
+            .unwrap();
+        workspace
+            .rename("replacement", &inputs, "parameters.json")
+            .unwrap();
+        let error = plan.freeze(&frozen).unwrap_err();
+        assert_eq!(error.code, "invalid_input");
+        assert_eq!(error.details["input_path"], "parameters.json");
+        std::fs::remove_dir_all(&workspace.path).unwrap();
     }
 }

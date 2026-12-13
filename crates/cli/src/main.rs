@@ -523,17 +523,19 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
             _ => return Err(Error::usage()),
         },
         [verb, subcommand, rest @ ..] if *verb == "access" => parse_access(subcommand, rest)?,
-        [verb, rest @ ..] if *verb == "init" => match positional(rest).as_slice() {
-            [share] => Command::Init {
+        [verb, share, rest @ ..] if *verb == "init" => {
+            let path = match rest {
+                [] => PathBuf::from("."),
+                [marker] if *marker == "--" => PathBuf::from("."),
+                [path] if !path.as_bytes().starts_with(b"-") => PathBuf::from(path),
+                [marker, path] if *marker == "--" => PathBuf::from(path),
+                _ => return Err(Error::usage()),
+            };
+            Command::Init {
                 share: share_argument(share)?,
-                path: PathBuf::from("."),
-            },
-            [share, path] => Command::Init {
-                share: share_argument(share)?,
-                path: PathBuf::from(path),
-            },
-            _ => return Err(Error::usage()),
-        },
+                path,
+            }
+        }
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
         [verb, rest @ ..] if *verb == "collect" => {
             let mut selected = None;
@@ -566,13 +568,13 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
     let mut literal = false;
     while let Some(argument) = rest.next() {
         if !literal {
-            if let Some(path) = value_option(argument, "--invite-file", &mut rest)? {
+            if let Some(path) = path_option(argument, "--invite-file", &mut rest)? {
                 if options.invite_file.replace(path.into()).is_some() {
                     return Err(Error::usage());
                 }
                 continue;
             }
-            if let Some(path) = value_option(argument, "--inputs", &mut rest)? {
+            if let Some(path) = path_option(argument, "--inputs", &mut rest)? {
                 if options.input_root.replace(path.into()).is_some() {
                     return Err(Error::usage());
                 }
@@ -685,6 +687,18 @@ fn value_option<'a>(
         return Err(Error::usage());
     }
     Ok(value)
+}
+
+fn path_option<'a>(
+    argument: &'a OsStr,
+    option: &str,
+    rest: &mut std::slice::Iter<'_, &'a OsStr>,
+) -> Result<Option<&'a OsStr>> {
+    let path = value_option(argument, option, rest)?;
+    if argument == option && path.is_some_and(|path| path.as_bytes().starts_with(b"-")) {
+        return Err(Error::usage());
+    }
+    Ok(path)
 }
 
 fn parse_share(args: &[&OsStr]) -> Result<Command> {
