@@ -129,8 +129,9 @@ state only under the normal local verification rules.
 
 ## Recovered results
 
-Collection by service run ID makes a results directory with `outputs/` and
-`result.json`. [The result record schema](schemas/recovered-result.schema.json)
+Collection by service run ID installs files under `outputs/` in a results
+directory. Full collection also publishes `result.json`.
+[The result record schema](schemas/recovered-result.schema.json)
 binds the recovered files to the service, signed-in submitter and
 point-in-time terminal observation, including `observation.publisher`
 from acceptance and `observation.description` from the pinned version.
@@ -138,9 +139,11 @@ Publish the record after verifying every retained entry.
 A recovered result is independent of the original workspace and its frozen
 inputs.
 
-Keep unfinished downloads in a protected journal under the client's
+Keep the recovery journal under the client's protected
 [local state base](configuration.md), keyed by the normalized absolute
-destination. Bind the journal to the origin, account, run ID and destination
-identity. Serialize writers to the same destination with its lock. Preserve
-checkpointed ranges and installed files across interruption. The journal
-stays outside the results directory.
+destination. Serialize writers with the destination lock. Before writing
+outputs, durably bind the journal to the origin, account, run ID, destination
+identity and finalized inventory. Preserve checkpointed ranges and installed
+files across interruption. A selected-file collection can use the same
+journal as a full collection. Keep the binding until a full collection has
+a durable record. The journal stays outside the results directory.

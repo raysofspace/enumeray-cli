@@ -160,20 +160,29 @@ installation rules as [download and collect](#download-collect-and-export).
 Authenticate each blob request through the selected run's output inventory.
 
 Accept an absent or empty destination, or one with a matching private journal
-or [result record](../interfaces/workspace.md#recovered-results). Preflight
-the whole manifest, the destination tree and its record before writing.
-Reject conflicting files and a mismatched origin, account, run identity or
-finalized inventory. Reverify matching files and saved ranges. Request only
-missing bytes. Write the result record last with an atomic no-replacement
-install. If a valid record already exists, preserve that point-in-time
-record and verify the whole output tree before reporting success.
+or [result record](../interfaces/workspace.md#recovered-results). Validate
+the whole manifest and any existing journal or record before writing. Reject
+a mismatched origin, account, run identity or finalized inventory. Under the
+destination lock, preflight the expected output paths for the requested
+collection. Reject conflicts and preserve existing bytes.
+
+Use the same recovery directory and journal for a selected file and a full
+collection. For a selected file, preflight, verify and install the file and
+its required parent directories only. Reverify matching files and saved
+ranges and request only missing bytes. Keep the matching journal after
+selected-file success so a later full collection can use the same destination.
+
+For a full collection, verify the entire retained output tree before
+reporting success. Write the result record last with an atomic no-replacement
+install. Preserve an existing matching record as a point-in-time snapshot.
+Keep the journal until the full result record is durable.
 
 ### Selective collection
 
-Validate the whole finalized manifest, then preflight the destination for
-the selected regular file and its parents. Download just that file and
-materialize the directory entries needed to place it at its manifest path
-in the canonical output tree. Use the same run lock, private transfer
+For a workspace-local run, validate the whole finalized manifest, then
+preflight the destination for the selected regular file and its parents.
+Download just that file and materialize the directories needed to place it
+at its manifest path in the canonical output tree. Use the same run lock, private transfer
 journal, byte verification and no-replacement rules as for a full collection.
 Continue an interrupted transfer from the verified ranges for that entry.
 A full collection can reuse those ranges or an already verified local file.

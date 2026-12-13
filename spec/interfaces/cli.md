@@ -22,10 +22,11 @@ submit [SHARE] --validate-only [--inputs DIR] [--set KEY=JSON]...
 submit --resume RUN [--wait [--require-success] [--wait-timeout DURATION]]
 runs
 status [RUN] [--watch | --outputs]
+status --run-id RUN_ID --outputs
 logs [RUN] [--follow] [--stream stdout|stderr|all]
 cancel [RUN] [--wait]
 collect [RUN] [--output DIR | --file OUTPUT_PATH] [--wait]
-collect --run-id RUN_ID [--output DIR] [--wait]
+collect --run-id RUN_ID [--output DIR] [--file OUTPUT_PATH] [--wait]
 
 auth login
 auth status
@@ -282,6 +283,17 @@ possible and as unavailable after recovery closes. Show the recorded
 been set, say so. Use run metadata without downloading file contents.
 Apply the usual stale observation rules.
 
+#### Inspect outputs by service run ID
+
+`status --run-id RUN_ID --outputs` works from any directory. Read
+`GET /runs/{run_id}` with the signed-in submitter's access on the
+configured service. Report the service run ID, execution status and the
+same output details as workspace `status RUN --outputs`, including
+pending, empty and unavailable inventories and the download deadline.
+Read only service metadata and use no local workspace record. Return a
+service error on denial or expiry. This mode requires `--outputs`.
+Combining it with a local `RUN` or `--watch` exits 2 before a service request.
+
 ### logs
 
 Require one accepted run. Replay retained bytes in service order. Default `--stream all` forwards stdout and stderr separately, with diagnostics clearly distinguished. The other selectors emit only the selected stream to its corresponding descriptor. Without `--follow`, drain through the initial high-water mark. `--follow` continues until the service reports that the retained history is closed and drained. Resume disrupted reads by cursor. Report missing history explicitly. Ctrl+C ends following only. [Log semantics](../behaviour/logging.md)
@@ -310,14 +322,16 @@ example after log closure. Report conflicting files or records with exit 1.
 
 #### Collect one file
 
-`--file OUTPUT_PATH` selects one regular file from the finalized result. The
-normal pending, wait and recovery closure rules apply. An unsafe path, missing
-entry or directory selection exits 2 before downloading file contents or
-changing output paths.
-Verify and install the selected file under the run's canonical `outputs/`
-directory, creating any needed parent directories. Report its local path on
-success. Use the normal conflict and resume rules. A later full collection
-verifies the entire inventory and can reuse the selected file. See
+`--file OUTPUT_PATH` selects one regular file from the finalized result in
+either collection mode. The normal pending, wait and recovery closure rules
+apply. An unsafe path exits 2 before sending a request. A missing entry or
+directory selection exits 2 before downloading file contents or changing
+output paths.
+
+For a workspace-local run, install the verified file under its canonical
+`outputs/` directory and create any needed parent directories. Report its
+local path on success. Use the normal conflict and resume rules. A later
+full collection verifies the entire inventory and can reuse the selected file. See
 [selective collection](../behaviour/transfers.md#selective-collection).
 
 #### Collect by service run ID
@@ -330,14 +344,19 @@ keep the highest valid observation using the [revision comparison](workspace.md#
 A saved recovery record remains a point-in-time record of the verified
 files and includes the pinned version's description in `observation.description`.
 
-Put the verified output tree and its [result record](workspace.md#recovered-results)
-in `--output DIR` or, by default, `./RUN_ID/`. The destination is a results
-directory for that execution. A fresh directory and an existing recovery
-directory matching that run are supported. Resume the same command after
-an interruption. Report the execution outcome, completeness, publisher
-email recorded at acceptance and absolute destination on success. Use a
-valid service UUID with this mode. Conflicting workspace-local selectors
-and `--file` exit 2 before network or file changes.
+Use `--output DIR` or, by default, `./RUN_ID/` as the results directory
+for that execution. With `--file OUTPUT_PATH`, verify and install only
+that file under the destination's `outputs/` and report its absolute path.
+Resume the same command after an interruption. A full collection to the same
+destination reuses matching verified files and ranges and publishes the
+[result record](workspace.md#recovered-results) after verifying the entire
+retained inventory. A selected-file collection leaves any matching existing
+record in place and publishes no new record. Apply the
+[recovery destination rules](../behaviour/transfers.md#recover-a-result-by-service-run-id).
+
+Report the execution outcome, completeness, publisher email recorded at
+acceptance and absolute destination on success. A workspace-local `RUN`
+combined with `--run-id` exits 2 before network or file changes.
 
 ## Account and access
 
@@ -366,11 +385,12 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 | `submit` in submission or resume mode | `local_id, path, receipt` (Receipt). With wait also include the collect fields. Include these same fields alongside the error fields on `success_required`. When a timed wait expires with collection pending, emit one `pending` record with `local_id, path, receipt, observation, collection`. Read `observation` and `collection` from the saved run record. `observation` is null until a `Run` has been saved. |
 | `submit --validate-only` | `result` with `share, version_id, online` from the checked description, `parameters` (effective Parameters), and `parameter_sources` with the same keys and values `"set"`, `"file"` or `"default"`. Use empty objects for both parameter fields when there are no effective parameters. The `command` field is `submit`. |
 | `runs` | `runs` array of `RunSummary` values in service order. |
-| `status` | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response. The inventory is in `observation.result` and the nullable deadline is in `observation.expires_at`. |
+| `status` with workspace-local runs | `runs` array, one entry per selected local record with `local_id, alias, path, phase, version_id, receipt, observation, collection, stale`. Watch uses `status` events with the same one-item array. `--outputs` uses the ordinary one-run response. The inventory is in `observation.result` and the nullable deadline is in `observation.expires_at`. |
+| `status --run-id RUN_ID --outputs` | `result` with `run_id, observation` (Run). Use the `status` command field. The inventory is in `observation.result` and the nullable deadline is in `observation.expires_at`. |
 | `logs` | `items` array of log records with `offset, stream, data` (base64) and `closed` boolean and nullable `truncated_at` offset alongside the array. Live `log` events contain a single record. On observing truncation, also emit `truncated` with `truncated_at` exactly once, regardless of filter. |
 | `cancel` | `local_id, observation` (Run), including cancellation and outcome. |
 | `collect` with a workspace-local run | `local_id, observation, collection, path` and optional `export` path. On successful `--file` collection also include `file_path`, the absolute path of the selected local file. Pending reports the normal run fields with unfinished collection. |
-| `collect --run-id` | `run_id, observation, collection, path`. Use the `collect` command field. `collection` is `"verified"` on success and `"absent"` when a result is pending. |
+| `collect --run-id` | `run_id, observation, collection, path`. Use the `collect` command field. `collection` is `"verified"` after a successful full collection, `"partial"` after a successful `--file` selection and `"absent"` when a result is pending. On successful `--file` selection include `file_path`, the absolute path of the selected file. |
 | `auth` operations | `service, signed_in` and, if signed in, `user_id, email`. |
 | `access invite`, `list`, `accept`, `revoke` | `share` and respectively `path, expires_at`, `items` array, `email` or `email`. |
 | Help, version | `help` string or `version, api_major`. |

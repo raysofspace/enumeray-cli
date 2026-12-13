@@ -243,13 +243,23 @@ enumeray runs
 ```
 
 Find the intended run by the share name and submission time. Use its listed
-ID to recover the retained result.
+ID to see the retained paths, sizes and download deadline.
 
 ```sh
+enumeray status --run-id RUN_ID --outputs
+```
+
+Download the meter report on its own, then use the same destination if
+you want a full verified result and its record.
+
+```sh
+enumeray collect --run-id RUN_ID --output meter-results --file exceptions.csv
 enumeray collect --run-id RUN_ID --output meter-results
 ```
 
-Read `meter-results/outputs/exceptions.csv` and the saved `result.json`.
+The second command verifies and reuses the downloaded file. Read
+`meter-results/outputs/exceptions.csv` and the `result.json` saved by the
+full collection.
 The record includes the publisher's account ID and verified email as
 recorded when the service accepted the run. It also includes the description
 from the version pinned at acceptance. If the author later publishes a

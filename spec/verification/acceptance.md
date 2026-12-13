@@ -506,9 +506,10 @@ check with an inventory one byte over it. Require exit 2 and
 
 Submit to two shares as one recipient using separate workspaces. Include a
 pending run and a finalized run. Give the finalized run's version a
-multiline description. After the run finalizes, have the publisher activate
-a new version with different description text, change their verified email
-under the same account and rename the share. Check that `describe` shows
+multiline description. Produce a multi-range file at `reports/summary.csv`
+and a different file at `summary.csv`. After finalization, have the publisher
+activate a new version with different description text, change their verified
+email under the same account and rename the share. Check that `describe` shows
 the new description and email. Revoke the grant and stop the worker.
 Collect the finalized run from its original workspace with an export.
 Require the accepted publisher ID and email and the original description,
@@ -522,19 +523,37 @@ is absent.
 Use one-item pages and hold the listing across a new acceptance and an
 expiry. Require stable newest-first order, including for two equal acceptance
 times. Skip expired entries on continuation and show the newer run only on a
-fresh listing. A different account, including the share owner, cannot list
-or collect the recipient's runs. Reject a cursor transferred to that account.
+fresh listing. Require denial when a different account, including the share
+owner, tries to list, inspect or collect the recipient's runs. Reject a cursor
+transferred to that account.
 
-Select the finalized run from the listing. Collect by service UUID into a
-fresh destination. Interrupt a download after a verified checkpoint and
-resume the same command. Verify byte equality and the matching [result
-record](../interfaces/workspace.md#recovered-results). Require the accepted
-publisher ID, original email and exact original description in `result.json`.
-Require the original email in human collection output. Confirm one admission
-and launch overall. Try a conflicting destination and preserve its contents.
+Use each listed service UUID with `status --run-id RUN_ID --outputs` from
+the new directory. Require the pending report for the unfinished result.
+Compare finalized paths, kinds, file sizes, completeness and the deadline
+with the service observation. Require one JSON result with the service
+`run_id` and `observation`. Verify zero blob reads and no workspace or
+output files created. A malformed UUID, missing `--outputs`, local run
+selector or `--watch` with `--run-id` exits 2 before service requests.
+
+Use `collect --run-id RUN_ID --output DIR --file reports/summary.csv` for
+the finalized run. Interrupt after a verified range checkpoint and resume
+with a new invocation. Verify both invocations request only the selected
+blob, with only missing ranges requested on resume. Check that the installed
+bytes match and that other outputs and `result.json` are absent. Require exit 0 with `collection: "partial"` and
+the absolute `file_path`. Select a missing path, a directory and an unsafe
+path in separate invocations. Require exit 2 before blob reads or output
+writes. Try a conflicting destination and preserve its contents.
+
+Run `collect --run-id RUN_ID --output DIR` on the same destination.
+Reverify the selected file with zero further blob reads for it, collect the
+remaining entries and install the matching [result
+record](../interfaces/workspace.md#recovered-results) last. Require
+`collection: "verified"`, the accepted publisher ID, original email and
+exact original description in `result.json`. Require the original email in
+human collection output and confirm one admission and launch overall.
 Collect a pending run without waiting and require exit 3 before creating
-output paths. Require `410 run_expired` for direct collection once retention
-ends and preserve existing local files.
+output paths. Require `410 run_expired` for inspection and collection after
+retention ends. Preserve existing local files.
 
 ### Execution and recovery
 
@@ -913,10 +932,11 @@ Require blob reads for that file only, with just its parent directories
 created. Require exit 0, `collection: "partial"`, the complete service manifest
 and the selected local `file_path` in JSON. Repeat and reuse matching bytes.
 A missing entry, a directory or an unsafe path fails with exit 2 before blob
-reads. Combining `--file` and `--output` also exits 2. Run full collection and
-require the complete verified output tree without downloading the matching
-file again. Repeat the selective request after full verification and preserve
-the verified collection when the selected file still matches.
+reads. Combining `--file` and `--output` in workspace mode also exits 2.
+Run full collection and require the complete verified output tree without
+downloading the matching file again. Repeat the selective request after full
+verification and preserve the verified collection when the selected file
+still matches.
 
 #### IO-05
 
