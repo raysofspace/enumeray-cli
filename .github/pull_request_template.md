@@ -5,9 +5,13 @@
 
 ## Evidence
 
-- Automated tests, selected profiles, commands and results
-- Tested revisions, companion PR and exact public pin where applicable
-- Authorization, failure and recovery coverage
+- Per acceptance assertion, record the feature ID, milestone, command or
+  evidence link, observed result, and any unverified case
+- Record the approved baseline and exact tested revisions. For implementation
+  PRs include the spec-freeze result. For paired work link both PRs and the
+  tests on both PR heads and the final pinned pair
+- Record fixture readiness and authorization, failure and recovery outcomes.
+  Count receipts, assignments and actual launches independently for replay
 - Documentation, landing claims and catalogue status affected
 
 ## Scope

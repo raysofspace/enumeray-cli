@@ -4,8 +4,14 @@ cd "$(dirname "$0")/.."
 
 usage() {
   echo "Usage: scripts/verify.sh [plan --area] {full|rust|spec|examples|validate}" >&2
+  echo "       scripts/verify.sh spec-freeze --base APPROVED_REF" >&2
   exit 2
 }
+
+if [[ $# -gt 0 && $1 == spec-freeze ]]; then
+  [[ $# == 3 && $2 == --base && -n $3 ]] || usage
+  exec python3 scripts/check-spec.py --spec-freeze-base "$3"
+fi
 
 plan=false
 if [[ ${1:-} == plan ]]; then
@@ -24,7 +30,10 @@ for check in "${checks[@]}"; do
   echo "Checking $check"
   if $plan; then continue; fi
   case "$check" in
-    spec) python3 scripts/check-spec.py ;;
+    spec)
+      python3 scripts/check-spec.py
+      python3 scripts/test-spec-freeze.py
+      ;;
     examples) python3 scripts/check-examples.py ;;
     rust)
       cargo fmt --all -- --check

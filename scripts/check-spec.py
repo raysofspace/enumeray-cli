@@ -79,6 +79,11 @@ def pinned_url(target, fragment, cli_pin):
     return f"https://github.com{PUBLIC_REPO}/{kind}/{cli_pin}{path}{anchor}"
 
 
+def replace_link(match, link):
+    start, end = match.span("link")
+    return match[0][:start - match.start()] + link + match[0][end - match.start():]
+
+
 def check_links(root, *, cli_pin=None, public_links=None, update=False):
     spec_files = set((root / "spec").rglob("*.md"))
     files = set(root.glob("*.md")) | spec_files
@@ -112,8 +117,7 @@ def check_links(root, *, cli_pin=None, public_links=None, update=False):
                 pinned = pinned_url(target, url.fragment, cli_pin)
                 require(update or pinned == link,
                         f"{source.relative_to(root)} should link to the CLI pin: {pinned}")
-                start, end = match.span("link")
-                return match[0][:start - match.start()] + pinned + match[0][end - match.start():]
+                return replace_link(match, pinned)
             return match[0]
 
         original = source.read_text()
@@ -137,6 +141,77 @@ def check_links(root, *, cli_pin=None, public_links=None, update=False):
         print(f"Updated pinned CLI links in {len(changes)} files")
     print(f"Checked links and reachability for {len(required)} specification pages")
     return links
+
+
+def git_output(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args])
+
+
+def git_revision(repo, ref):
+    return git_output(repo, "rev-parse", "--verify", "--end-of-options", ref).decode().strip()
+
+
+def repin_spec_links(source, approved_pin, candidate_pin):
+    prefix = re.compile(
+        rf"^(https://github\.com{PUBLIC_REPO}/(?:blob|tree)/){approved_pin}(?=[/#]|$)"
+    )
+
+    def rewrite(match):
+        link = match["link"]
+        if link is None:
+            return match[0]
+        return replace_link(match, prefix.sub(rf"\g<1>{candidate_pin}", link))
+
+    return MARKDOWN.sub(rewrite, source)
+
+
+def check_service_spec_freeze(repo, approved, candidate, approved_pin, candidate_pin):
+    changes = git_output(
+        repo, "diff", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none",
+        "-z", approved, candidate, "--", "spec/",
+    )
+    entries = iter(changes.split(b"\0")[:-1])
+    for change, path in zip(entries, entries, strict=True):
+        old_mode, new_mode, old_blob, new_blob, status = change[1:].split()
+        error = f"Service specification changed beyond generated pin links: {path.decode(errors='replace')}"
+        require(
+            status == b"M" and old_mode == new_mode and old_mode in {b"100644", b"100755"}
+            and path.endswith(b".md"),
+            error,
+        )
+        source = git_output(repo, "cat-file", "blob", old_blob.decode()).decode()
+        expected = repin_spec_links(source, approved_pin, candidate_pin).encode()
+        require(git_output(repo, "cat-file", "blob", new_blob.decode()) == expected, error)
+
+
+def check_spec_freeze(approved_ref, public, companion=None):
+    approved = git_revision(companion or public, f"{approved_ref}^{{commit}}")
+    approved_pin = git_revision(companion, f"{approved}:cli") if companion else approved
+    candidate_pin = git_revision(public, "HEAD")
+    require(
+        not git_output(public, "status", "--porcelain", "--untracked-files=all", "--", "spec/"),
+        "Use a clean public specification checkout for spec-freeze",
+    )
+    require(
+        git_revision(public, f"{approved_pin}:spec")
+        == git_revision(public, f"{candidate_pin}:spec"),
+        f"Public specification differs from approved revision {approved_pin}",
+    )
+    print(f"Public spec at {candidate_pin} matches approved revision {approved_pin}")
+
+    if companion:
+        candidate = git_revision(companion, "HEAD")
+        require(
+            git_revision(companion, f"{candidate}:cli")
+            == git_revision(companion, ":cli") == candidate_pin,
+            "Commit the service candidate with the checked-out CLI pin before running spec-freeze",
+        )
+        require(
+            not git_output(companion, "status", "--porcelain", "--untracked-files=all", "--", "spec/"),
+            "Use a clean service specification checkout for spec-freeze",
+        )
+        check_service_spec_freeze(companion, approved, candidate, approved_pin, candidate_pin)
+        print(f"Service spec at {candidate} matches approved revision {approved} after pin updates")
 
 
 def check_features():
@@ -473,21 +548,25 @@ if __name__ == "__main__":
     parser.add_argument("--links-root", type=Path, help="Also check a companion specification tree")
     parser.add_argument("--update-companion-links", action="store_true",
                         help="Rewrite companion links to its staged CLI pin")
+    parser.add_argument("--spec-freeze-base", help="Compare the committed specs with an approved base")
     args = parser.parse_args()
     if args.update_companion_links and args.links_root is None:
         parser.error("--update-companion-links requires --links-root")
-    public_links = check_links(ROOT)
-    if args.links_root:
-        companion = args.links_root.resolve()
+    if args.update_companion_links and args.spec_freeze_base is not None:
+        parser.error("Regenerate links separately before checking spec-freeze")
+
+    companion = args.links_root.resolve() if args.links_root else None
+    if companion:
         require(companion / "cli" == ROOT, "Use the companion's pinned CLI checkout")
-        cli_pin = subprocess.check_output(
-            ["git", "-C", str(companion), "rev-parse", "--verify", ":cli"], text=True
-        ).strip()
-        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if args.spec_freeze_base is not None:
+        check_spec_freeze(args.spec_freeze_base, ROOT, companion)
+
+    public_links = check_links(ROOT)
+    if companion:
+        cli_pin = git_revision(companion, ":cli")
+        head = git_revision(ROOT, "HEAD")
         require(cli_pin == head, f"Expected staged CLI pin {cli_pin}, got {head}")
-        status = subprocess.check_output(
-            ["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT, text=True
-        )
+        status = git_output(ROOT, "status", "--porcelain", "--untracked-files=all")
         require(not status, "Check links with a clean copy of the staged CLI pin")
         check_links(companion, cli_pin=cli_pin, public_links=public_links,
                     update=args.update_companion_links)
