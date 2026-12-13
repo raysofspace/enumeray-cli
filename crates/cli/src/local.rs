@@ -243,6 +243,22 @@ impl Dir {
         Ok(dir)
     }
 
+    pub fn open_optional(path: &Path) -> Result<Option<Self>> {
+        if !path.is_absolute() {
+            return Err(Error::invalid("Expected an absolute local path"));
+        }
+        let mut current = Self::open(Path::new("/"), false)?;
+        for component in path.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) if current.stat(name)?.is_none() => return Ok(None),
+                Component::Normal(name) => current = current.child(name)?,
+                _ => return Err(Error::invalid("Expected a normalized local path")),
+            }
+        }
+        Ok(Some(current))
+    }
+
     pub fn child(&self, name: impl AsRef<OsStr>) -> Result<Self> {
         let name = name.as_ref();
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -273,8 +289,8 @@ impl Dir {
         self.child(name)
     }
 
-    pub fn stat(&self, name: &str) -> Result<Option<fs::Stat>> {
-        match fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW) {
+    pub fn stat(&self, name: impl AsRef<OsStr>) -> Result<Option<fs::Stat>> {
+        match fs::statat(&self.file, name.as_ref(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(Some(stat)),
             Err(rustix::io::Errno::NOENT) => Ok(None),
             error => map_fs(error).map(Some),
@@ -499,27 +515,49 @@ pub fn required_number(value: &Value, key: &str) -> Result<u64> {
         .ok_or_else(|| Error::invalid("Missing required integer"))
 }
 
-pub fn empty_parameters(value: &Value) -> bool {
-    value.as_object().is_some_and(Map::is_empty)
+pub fn input_contract(inputs: &Value) -> bool {
+    let Some(files) = inputs["files"].as_object() else {
+        return false;
+    };
+    inputs.as_object().is_some_and(|item| item.len() == 2)
+        && crate::parameters::valid_declaration(&inputs["parameters"])
+        && files.len() <= 1
+        && files.iter().all(|(name, slot)| {
+            portable(name).is_ok()
+                && !name.contains('/')
+                && folded(name) != "parameters.json"
+                && slot.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(key, value)| match key.as_str() {
+                        "kind" => value == "file",
+                        "required" => value.is_boolean(),
+                        "label" => value.as_str().is_some_and(|text| {
+                            !text.trim().is_empty() && text.chars().count() <= 120
+                        }),
+                        "accept" => file_extensions(value),
+                        _ => false,
+                    })
+                })
+        })
 }
 
-pub fn simple_contract(inputs: &Value) -> bool {
-    let declaration = &inputs["parameters"];
-    inputs.as_object().is_some_and(|item| item.len() == 2)
-        && empty_parameters(&inputs["files"])
-        && declaration["type"] == "object"
-        && declaration["additionalProperties"] == false
-        && empty_parameters(&declaration["properties"])
-        && (declaration.get("required").is_none()
-            || declaration["required"]
-                .as_array()
-                .is_some_and(Vec::is_empty))
-        && declaration.as_object().is_some_and(|item| {
-            item.keys().all(|name| {
-                matches!(
-                    name.as_str(),
-                    "type" | "additionalProperties" | "properties" | "required"
-                )
+pub fn file_extensions(value: &Value) -> bool {
+    let Some(extensions) = value.as_array().filter(|items| !items.is_empty()) else {
+        return false;
+    };
+    let mut distinct = std::collections::BTreeSet::new();
+    extensions.iter().all(|extension| {
+        extension
+            .as_str()
+            .and_then(|extension| extension.strip_prefix('.'))
+            .is_some_and(|extension| {
+                extension
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                    && extension
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+                    && distinct.insert(extension)
             })
-        })
+    })
 }

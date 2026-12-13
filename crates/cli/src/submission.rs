@@ -1,6 +1,5 @@
-use crate::local::{
-    self, Dir, decode, empty_parameters, required_id, required_number, required_string,
-};
+use crate::input;
+use crate::local::{self, Dir, canonical, required_id, required_number, required_string};
 use crate::net::Session;
 use crate::{Error, Output, Result};
 use reqwest::Method;
@@ -9,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -22,43 +21,65 @@ pub fn is_selector(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
+#[derive(Default)]
 pub struct Wait {
     pub enabled: bool,
     pub timeout: Option<Duration>,
     pub require_success: bool,
 }
 
-pub fn submit(
-    session: &Session,
-    workspace: &Dir,
-    explicit_share: Option<&str>,
-    invite_file: Option<&Path>,
-    wait: Wait,
-    output: &Output,
-) -> Result<u8> {
+#[derive(Default)]
+pub struct Options {
+    pub share: Option<String>,
+    pub invite_file: Option<PathBuf>,
+    pub input_root: Option<PathBuf>,
+    pub expected_version: Option<String>,
+    pub sets: Vec<String>,
+    pub validate_only: bool,
+    pub wait: Wait,
+}
+
+pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Output) -> Result<u8> {
     let previous = open_metadata(workspace)?;
     let binding = if let Some(metadata) = &previous {
         verify_workspace(metadata, session)?
     } else {
         None
     };
-    let share = explicit_share
+    let share = options
+        .share
+        .as_deref()
         .or_else(|| {
             binding
                 .as_ref()
                 .and_then(|binding| binding["share"].as_str())
         })
         .ok_or_else(|| Error::invalid("Specify a share or submit from an existing workspace"))?;
-    if let Some(path) = invite_file {
+    if let Some(path) = &options.invite_file {
         crate::access::accept(session, workspace, path, Some(share))?;
     } else {
         session.verify()?;
     }
-    let description = session
-        .request(Method::GET, &format!("/shares/{share}"))
-        .json(&[200])?;
-    let (version, publisher) = preflight(&description, share)?;
-    validate_inputs(workspace)?;
+    let description = crate::access::describe(session, share)?;
+    let version = preflight(&description, &options)?;
+    let publisher = required_string(&description["publisher"], "email")?;
+    let plan = input::inspect(
+        workspace,
+        options.input_root.as_deref(),
+        &session.state_dir,
+        &description,
+        &options.sets,
+    )?;
+    if options.validate_only {
+        output.emit(
+            "result",
+            json!({
+                "share": share, "version_id": version, "online": description["online"],
+                "parameters": plan.parameters, "parameter_sources": plan.sources,
+            }),
+        )?;
+        return Ok(0);
+    }
     let meta = workspace.ensure(".enumeray")?;
     let runs = workspace.ensure("runs")?;
     let local_id = format!("r{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -68,40 +89,62 @@ pub fn submit(
     let mut record = json!({
         "schema_version": 1, "service": session.transport.origin, "user_id": session.user_id,
         "local_id": local_id, "alias": null, "created_at": local::now()?, "share": share, "version_id": version,
-        "phase": "prepared", "idempotency_key": idempotency_key,
-        "parameters": {}, "inputs": [], "receipt": null, "observation": null, "collection": "absent",
-        "request": {"share": share, "version_id": version, "parameters": {}, "entries": []}
+        "phase": "frozen", "idempotency_key": idempotency_key,
+        "parameters": plan.parameters, "inputs": [], "receipt": null, "observation": null,
+        "collection": "absent", "request": null
     });
     {
         let _lock = meta.lock("workspace.lock")?;
-        if meta.stat("workspace.json")?.is_some() {
-            verify_workspace(&meta, session)?;
-        } else {
-            meta.write_json(
-                "workspace.json",
-                &json!({"schema_version": 1,
-                "service": session.transport.origin, "user_id": session.user_id, "share": share}),
-            )?;
-        }
+        let previous = verify_workspace(&meta, session)?;
         if plan_collision(&runs, &name, &local_id)? {
             return Err(Error::local("Could not allocate a unique run directory"));
         }
         let build = meta.mkdir(&staged_name)?;
-        build
-            .mkdir("inputs")?
-            .write_new("parameters.json", b"{}", Mode::RUSR | Mode::WUSR)?;
-        build.write_json("run.json", &record)?;
-        meta.rename(&staged_name, &runs, &name)?;
+        let result: Result<()> = (|| {
+            record["inputs"] = plan.freeze(&build.mkdir("inputs")?)?;
+            let entries = record["inputs"]
+                .as_array()
+                .expect("frozen inventory is an array");
+            if let Some(file) = entries.first() {
+                let key = local::unique();
+                let reservation = json!({
+                    "target": {"kind": "input", "share": share, "version_id": version},
+                    "size": file["size"], "sha256": file["sha256"],
+                });
+                build.write_json(
+                    "upload.json",
+                    &json!({"key": key, "reservation": reservation}),
+                )?;
+            } else {
+                prepare_request(&mut record, vec![]);
+            }
+            build.write_json("run.json", &record)?;
+            meta.rename(&staged_name, &runs, &name)?;
+            if previous.is_none() {
+                meta.write_json("workspace.json", &workspace_binding(session, share))?;
+            }
+            Ok(())
+        })();
+        if result.is_err() && meta.stat(&staged_name)?.is_some() {
+            let _ = std::fs::remove_dir_all(&build.path);
+        }
+        result?;
     }
     let run = runs.child(&name)?;
     let _run_lock = run.lock("record.lock")?;
     output
         .submission_notice(&local_id, publisher)
         .map_err(|error| error.with_details(event_data(&run, &record, true)))?;
-    let admission = submit_prepared(session, &run, &mut record, &idempotency_key);
+    let admission = (|| {
+        if record["phase"] == "frozen" {
+            upload_file(session, &run, &mut record)?;
+        }
+        submit_prepared(session, &run, &mut record, &idempotency_key)
+    })();
     if let Err(error) = admission {
         return Err(error.with_details(event_data(&run, &record, true)));
     }
+    let wait = options.wait;
     if !wait.enabled {
         output.emit(
             "result",
@@ -120,26 +163,168 @@ pub fn submit(
     )
 }
 
-fn preflight<'a>(description: &'a Value, share: &str) -> Result<(&'a str, &'a str)> {
-    let version = required_id(description, "version_id")?;
-    if description["share"] != share || !description["online"].is_boolean() {
-        return Err(Error::invalid(
-            "The share description does not match the requested share",
-        ));
+pub fn init(session: &Session, path: &Path, share: &str, output: &Output) -> Result<u8> {
+    let description = crate::access::describe(session, share)?;
+    let contract = &description["inputs"];
+    if !local::input_contract(contract) {
+        return Err(Error::invalid("Unsupported input declaration"));
     }
-    if description["online"] == false {
-        let mut offline = Error::new(1, "share_offline", "The share is offline");
+    let schema = &contract["parameters"];
+    let properties = schema["properties"]
+        .as_object()
+        .expect("checked declaration");
+    let defaults = properties
+        .iter()
+        .filter_map(|(name, spec)| {
+            spec.get("default")
+                .map(|value| (name.clone(), value.clone()))
+        })
+        .collect();
+    let mut templates = vec![("parameters.json", canonical(&Value::Object(defaults))?)];
+    let files = contract["files"].as_object().expect("checked declaration");
+    templates.extend(
+        files
+            .iter()
+            .filter(|(_, slot)| slot["required"] != false)
+            .map(|(name, _)| (name.as_str(), Vec::new())),
+    );
+    if let Some(workspace) = Dir::open_optional(path)? {
+        check_init(&workspace, session, share, &templates)?;
+    }
+
+    let workspace = Dir::open(path, true)?;
+    let meta = workspace.ensure(".enumeray")?;
+    let _lock = meta.lock("workspace.lock")?;
+    let (bound, existing) = check_init(&workspace, session, share, &templates)?;
+    let inputs = workspace.ensure("inputs")?;
+    let mut created = Vec::new();
+    let mut preserved = Vec::new();
+    let mut missing = Vec::new();
+    if bound {
+        preserved.push(".enumeray/workspace.json".to_owned());
+    } else {
+        meta.write_json("workspace.json", &workspace_binding(session, share))?;
+        created.push(".enumeray/workspace.json".to_owned());
+    }
+    for (name, contents) in templates {
+        let path = format!("inputs/{name}");
+        if existing.contains(name) {
+            preserved.push(path.clone());
+        } else {
+            inputs.write_new(name, &contents, Mode::RUSR | Mode::WUSR)?;
+            created.push(path.clone());
+        }
+        if name != "parameters.json" && inputs.file(name)?.metadata()?.len() == 0 {
+            missing.push(path);
+        }
+    }
+    if let Some(required) = schema["required"].as_array() {
+        let editable = inputs.json("parameters.json").ok();
+        for name in required {
+            let name = name.as_str().expect("checked declaration");
+            if editable
+                .as_ref()
+                .and_then(|value| value.get(name))
+                .is_none()
+            {
+                missing.push(name.to_owned());
+            }
+        }
+    }
+    output.initialized(
+        json!({"share": share, "path": workspace.path, "created": created, "preserved": preserved, "missing": missing}),
+        required_string(&description, "description")?,
+    )?;
+    Ok(0)
+}
+
+fn check_init<'a>(
+    workspace: &Dir,
+    session: &Session,
+    share: &str,
+    templates: &[(&'a str, Vec<u8>)],
+) -> Result<(bool, BTreeSet<&'a str>)> {
+    let mut bound = false;
+    if let Some(meta) = open_metadata(workspace)?
+        && let Some(binding) = verify_workspace(&meta, session)?
+    {
+        if binding["share"] != share {
+            return Err(Error::local(
+                "The workspace default refers to a different share",
+            ));
+        }
+        bound = true;
+    }
+    let mut existing = BTreeSet::new();
+    if workspace.stat("inputs")?.is_some() {
+        let inputs = workspace.child("inputs")?;
+        for (name, _) in templates {
+            if inputs.stat(*name)?.is_some() {
+                inputs
+                    .file(name)
+                    .map_err(|_| input::bad_path("Unsafe existing template", name))?;
+                existing.insert(*name);
+            }
+        }
+    }
+    Ok((bound, existing))
+}
+
+fn preflight<'a>(description: &'a Value, options: &Options) -> Result<&'a str> {
+    let version = required_id(description, "version_id")?;
+    if let Some(expected) = &options.expected_version
+        && expected != version
+    {
+        return Err(
+            Error::new(1, "version_changed", "The active version has changed")
+                .with_details(json!({"expected_version_id": expected, "version_id": version})),
+        );
+    }
+    if !options.validate_only && description["online"] == false {
+        let mut offline = Error::new(
+            1,
+            "share_offline",
+            "The share is offline and closed to new runs",
+        );
         offline.retryable = true;
         return Err(offline);
     }
-    if !local::simple_contract(&description["inputs"]) {
-        return Err(Error::invalid(
-            "The share requires unsupported input or parameter declarations",
-        ));
+    Ok(version)
+}
+
+fn prepare_request(record: &mut Value, entries: Vec<Value>) {
+    record["request"] = json!({
+        "share": record["share"], "version_id": record["version_id"],
+        "parameters": record["parameters"], "entries": entries,
+    });
+    record["phase"] = json!("prepared");
+}
+
+fn upload_file(session: &Session, run: &Dir, record: &mut Value) -> Result<()> {
+    let transfer = run.json("upload.json")?;
+    let key = required_id(&transfer, "key")?;
+    let reservation = &transfer["reservation"];
+    let mut entry = record["inputs"][0].clone();
+    let name = required_string(&entry, "path")?;
+    let inputs = run.child("inputs")?;
+    let frozen = inputs.file(name)?;
+    if frozen.metadata()?.len() != required_number(&entry, "size")? {
+        return Err(Error::corruption());
     }
-    required_id(&description["publisher"], "user_id")?;
-    let publisher = required_string(&description["publisher"], "email")?;
-    Ok((version, publisher))
+    let blob = crate::sharing::publish_file(
+        |method, path| Ok(session.request(method, path)),
+        key,
+        reservation,
+        frozen,
+    )?;
+    entry["blob_id"] = json!(blob);
+    prepare_request(record, vec![entry]);
+    run.write_json("run.json", record)
+}
+
+fn workspace_binding(session: &Session, share: &str) -> Value {
+    json!({"schema_version": 1, "service": session.transport.origin, "user_id": session.user_id,
+        "share": share})
 }
 
 fn submit_prepared(session: &Session, run: &Dir, record: &mut Value, key: &str) -> Result<()> {
@@ -226,23 +411,6 @@ fn verify_workspace(metadata: &Dir, session: &Session) -> Result<Option<Value>> 
     Ok(Some(binding))
 }
 
-fn validate_inputs(workspace: &Dir) -> Result<()> {
-    if workspace.stat("inputs")?.is_none() {
-        return Ok(());
-    }
-    let inputs = workspace.child("inputs")?;
-    for name in inputs.names()? {
-        if name != "parameters.json"
-            || !empty_parameters(&decode(&inputs.read(&name, local::JSON_LIMIT)?)?)
-        {
-            return Err(Error::invalid(
-                "This share requires the empty input contract",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn resolve_local_id(record: &Value) -> Result<&str> {
     let id = required_string(record, "local_id")?;
     if !id.starts_with('r')
@@ -309,18 +477,63 @@ fn verify_saved(run: &Dir, record: &Value, session: &Session) -> Result<()> {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.ends_with(&format!("_{id}")))
-        || !empty_parameters(&record["parameters"])
-        || record["inputs"] != json!([])
-        || *request
-            != json!({"share": record["share"], "version_id": record["version_id"], "parameters": {}, "entries": []})
+        || !record["parameters"].is_object()
+        || !request.as_object().is_some_and(|fields| fields.len() == 4)
+        || request["share"] != record["share"]
+        || request["version_id"] != record["version_id"]
+        || request["parameters"] != record["parameters"]
         || receipt["share"] != record["share"]
         || receipt["version_id"] != record["version_id"]
         || receipt["state"] != "queued"
-        || run.child("inputs")?.read("parameters.json", 2)? != b"{}"
     {
         return Err(Error::local(
             "The saved run does not match its submission, workspace or account",
         ));
+    }
+    let inputs = run.child("inputs")?;
+    if inputs.read("parameters.json", crate::parameters::MAX_BYTES)?
+        != canonical(&record["parameters"])?
+    {
+        return Err(Error::corruption());
+    }
+    let entries = request["entries"]
+        .as_array()
+        .filter(|entries| entries.len() <= 1)
+        .ok_or_else(|| Error::local("Unsupported saved input inventory"))?;
+    let mut metadata = Vec::new();
+    let mut names = vec!["parameters.json".to_owned()];
+    for entry in entries {
+        let path = required_string(entry, "path")?;
+        local::portable(path)?;
+        if path.contains('/') || local::folded(path) == "parameters.json" || entry["kind"] != "file"
+        {
+            return Err(Error::local("Unsafe saved input path"));
+        }
+        let blob = required_id(entry, "blob_id")?;
+        let size = required_number(entry, "size")?;
+        let digest = required_string(entry, "sha256")?;
+        if size > input::MAX_FILE
+            || digest.len() != 64
+            || !local::lower_hex(digest)
+            || !entry.as_object().is_some_and(|fields| fields.len() == 5)
+            || !matches_file(
+                &inputs,
+                &Entry {
+                    path,
+                    blob,
+                    digest,
+                    size,
+                },
+            )?
+        {
+            return Err(Error::corruption());
+        }
+        metadata.push(json!({"kind": "file", "path": path, "size": size, "sha256": digest}));
+        names.push(path.to_owned());
+    }
+    names.sort();
+    if record["inputs"] != json!(metadata) || inputs.names()? != names {
+        return Err(Error::corruption());
     }
     Ok(())
 }
@@ -620,7 +833,7 @@ mod tests {
     fn offline_description_yields_retryable_error_before_contract_input_checks() {
         let share = "sh_00000000000000000000000000000000";
         let description = json!({"share": share, "online": false, "version_id": "550e8400-e29b-41d4-a716-446655440000"});
-        let error = preflight(&description, share).unwrap_err();
+        let error = preflight(&description, &Options::default()).unwrap_err();
         assert_eq!(error.code, "share_offline");
         assert_eq!(error.status, 1);
         assert!(error.retryable());
