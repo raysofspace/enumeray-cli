@@ -398,9 +398,19 @@ impl Dir {
         self.sync()
     }
 
-    pub fn write_new_atomically(&self, name: &str, bytes: &[u8], mode: Mode) -> Result<()> {
+    pub fn write_private_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
         let staging = format!(".record-{}", Uuid::new_v4());
-        let result = self.write_new(&staging, bytes, mode).and_then(|()| {
+        let mode = Mode::RUSR | Mode::WUSR;
+        let mut file = self.create_file(&staging, mode)?;
+        let result = (|| {
+            // Correct for a restrictive inherited umask before putting bytes on disk.
+            map_fs(fs::fchmod(&file, mode))?;
+            let stat = map_fs(fs::fstat(&file))?;
+            if !regular(&stat) || stat.st_mode & 0o7777 != 0o600 {
+                return Err(Error::local("Could not secure the new private file (0600)"));
+            }
+            file.write_all(bytes)?;
+            file.sync_all()?;
             map_fs(fs::renameat_with(
                 &self.file,
                 &staging,
@@ -409,7 +419,7 @@ impl Dir {
                 fs::RenameFlags::NOREPLACE,
             ))?;
             self.sync()
-        });
+        })();
         if result.is_err() {
             let _ = self.remove_file(&staging);
         }

@@ -3,7 +3,7 @@ use crate::net::{self, Session};
 use crate::{Error, Output, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::Method;
-use rustix::fs::{self, Mode};
+use rustix::fs;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +14,7 @@ use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const INVITATION_LIMIT: usize = 4096;
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
 
 pub fn mailbox(value: &str) -> Result<String> {
     let invalid = || Error::invalid("Expected one ASCII email address");
@@ -193,21 +194,76 @@ fn private_directory(directory: &Dir) -> Result<()> {
     Ok(())
 }
 
-fn read_private_file(directory: &Dir, name: &str) -> Result<Vec<u8>> {
+fn safe_invitation_root(directory: &Dir) -> Result<()> {
+    let insecure = || {
+        Error::local(
+            "The invitation root or one of its parent directories is writable by other users or has an untrusted owner",
+        )
+    };
+    let owner = rustix::process::geteuid().as_raw();
+    let selected = directory.identity()?;
+    if selected.st_uid != owner || selected.st_mode & 0o022 != 0 {
+        return Err(insecure());
+    }
+    let mut current = Dir::open(Path::new("/"), false)?;
+    for component in directory.path.components().skip(1) {
+        let ancestor = current.identity()?;
+        let trusted_owner = ancestor.st_uid == owner || ancestor.st_uid == 0;
+        let protected_entries = ancestor.st_mode & 0o022 == 0 || ancestor.st_mode & 0o1000 != 0;
+        if !trusted_owner || !protected_entries {
+            return Err(insecure());
+        }
+        current = current.child(component.as_os_str())?;
+    }
+    let visible = current.identity()?;
+    if visible.st_ino != selected.st_ino || visible.st_dev != selected.st_dev {
+        return Err(Error::local(
+            "The invitation root changed while it was open",
+        ));
+    }
+    Ok(())
+}
+
+fn check_invitation_directory(root: &Dir, meta: &Dir, invitations: &Dir) -> Result<()> {
+    safe_invitation_root(root)?;
+    if !meta.is_bound_to(root, ".enumeray")? || !invitations.is_bound_to(meta, "invitations")? {
+        return Err(Error::local(
+            "The invitation directory changed while it was open",
+        ));
+    }
+    private_directory(meta)?;
+    private_directory(invitations)
+}
+
+#[derive(Clone, Copy)]
+enum InvitationFile {
+    RecipientCopy,
+    OwnerFile,
+}
+
+fn read_private_file(directory: &Dir, name: &str, kind: InvitationFile) -> Result<Vec<u8>> {
     let file = directory
         .file(name)
         .map_err(|_| Error::local("Expected a private regular invitation file with one link"))?;
     let private = |stat: &fs::Stat| {
         local::regular(stat)
-            && stat.st_mode & 0o077 == 0
             && stat.st_uid == rustix::process::geteuid().as_raw()
+            && match kind {
+                InvitationFile::RecipientCopy => stat.st_mode & 0o077 == 0,
+                InvitationFile::OwnerFile => stat.st_mode & 0o7777 == 0o600,
+            }
     };
     let before =
         fs::fstat(&file).map_err(|_| Error::local("Could not check the invitation file"))?;
     if !private(&before) {
-        return Err(Error::local(
-            "The invitation file must be accessible only to its owner",
-        ));
+        return Err(Error::local(match kind {
+            InvitationFile::RecipientCopy => {
+                "The invitation copy must be accessible only to its owner"
+            }
+            InvitationFile::OwnerFile => {
+                "The invitation file must be owned by this user with mode 0600"
+            }
+        }));
     }
     let mut bytes = Vec::new();
     (&file)
@@ -224,7 +280,7 @@ fn read_private_file(directory: &Dir, name: &str) -> Result<Vec<u8>> {
 }
 
 pub fn invite(session: &Session, directory: &Dir, share: &str, email: &str) -> Result<Value> {
-    session.verify()?;
+    safe_invitation_root(directory)?;
     let target = directory
         .path
         .to_str()
@@ -233,7 +289,9 @@ pub fn invite(session: &Session, directory: &Dir, share: &str, email: &str) -> R
     private_directory(&meta)?;
     let invitations = meta.ensure("invitations")?;
     private_directory(&invitations)?;
+    session.verify()?;
     let operation = Operation::begin(session, "invite", share, email, target)?;
+    check_invitation_directory(directory, &meta, &invitations)?;
     let reply = operation.post(
         session,
         &format!("/shares/{share}/invitations"),
@@ -250,34 +308,19 @@ pub fn invite(session: &Session, directory: &Dir, share: &str, email: &str) -> R
             "The response differs from the requested invitation",
         ));
     }
-    if !meta.is_bound_to(directory, ".enumeray")?
-        || !invitations.is_bound_to(&meta, "invitations")?
-    {
-        return Err(Error::local(
-            "The invitation directory changed before writing",
-        ));
-    }
-    private_directory(&meta)?;
-    private_directory(&invitations)?;
+    check_invitation_directory(directory, &meta, &invitations)?;
     let name = format!("{}.json", operation.key);
     let bytes = local::canonical(&reply)?;
-    if invitations.stat(&name)?.is_some() {
-        if read_private_file(&invitations, &name)? != bytes {
-            return Err(Error::local(
-                "The invitation path already contains different bytes",
-            ));
-        }
-        invitations.sync()?;
-    } else {
-        invitations.write_new_atomically(&name, &bytes, Mode::RUSR | Mode::WUSR)?;
+    if invitations.stat(&name)?.is_none() {
+        invitations.write_private_file(&name, &bytes)?;
     }
-    if !meta.is_bound_to(directory, ".enumeray")?
-        || !invitations.is_bound_to(&meta, "invitations")?
-    {
+    if read_private_file(&invitations, &name, InvitationFile::OwnerFile)? != bytes {
         return Err(Error::local(
-            "The invitation directory changed before reporting",
+            "The invitation path already contains different bytes",
         ));
     }
+    invitations.sync()?;
+    check_invitation_directory(directory, &meta, &invitations)?;
     operation.finish()?;
     Ok(
         json!({"share": share, "path": invitations.path.join(name), "expires_at": invitation.expires_at}),
@@ -301,7 +344,7 @@ pub fn accept(
         false,
     )
     .map_err(|_| Error::local("Could not open the invitation's parent without following links"))?;
-    let bytes = read_private_file(&parent, name)?;
+    let bytes = read_private_file(&parent, name, InvitationFile::RecipientCopy)?;
     let decoded = local::decode(&bytes)
         .map_err(|_| Error::local("The invitation file has an invalid format"))?;
     let invitation = Invitation::parse(decoded)?;
@@ -322,16 +365,16 @@ pub fn accept(
             "The verified account differs from the active session",
         ));
     }
-    if mailbox(verified_email)? != invitation.email {
-        return Err(Error::local(
-            "The invitation is addressed to another verified account",
-        ));
-    }
     let share = invitation.share.as_str();
     if timestamp(&invitation.expires_at)? <= OffsetDateTime::now_utc() {
-        // A successful redemption is durable even after the invitation itself expires.
+        // Authorization follows the verified account ID, including after an address change.
         describe(session, share)?;
     } else {
+        if mailbox(verified_email)? != invitation.email {
+            return Err(Error::local(
+                "The invitation is addressed to another verified account",
+            ));
+        }
         let fingerprint = local::hash(invitation.token.as_bytes());
         let operation = Operation::begin(session, "redeem", share, &fingerprint, "")?;
         let reply = operation.post(
@@ -411,7 +454,7 @@ impl Operation {
             required_id(&directory.json(&name)?, "key")?.to_owned()
         } else {
             let key = local::unique();
-            directory.write_json(&name, &json!({"key": key}))?;
+            directory.write_private_file(&name, &local::canonical(&json!({"key": key}))?)?;
             key
         };
         Ok(Self {
@@ -423,17 +466,18 @@ impl Operation {
     }
 
     fn post(&self, session: &Session, path: &str, body: &Value, status: u16) -> Result<Value> {
-        for attempt in 0.. {
+        for attempt in 0..3 {
             let result = session
                 .request(Method::POST, path)
                 .key(&self.key)
                 .value(body)?
                 .json(&[status]);
             match result {
-                Err(error) if error.retryable() && attempt < 2 => {
-                    thread::sleep(Duration::from_millis(100))
-                }
                 Err(error) => {
+                    if let Some(wait) = retry_delay(&error, attempt) {
+                        thread::sleep(wait);
+                        continue;
+                    }
                     // A transport, decoding or sign-in failure leaves acceptance uncertain.
                     if error.request_id.is_some()
                         && !error.retryable()
@@ -453,6 +497,20 @@ impl Operation {
         self.directory.remove_file(&self.name)?;
         self.directory.sync()
     }
+}
+
+fn retry_delay(error: &Error, attempt: u32) -> Option<Duration> {
+    if !error.retryable() || attempt >= 2 {
+        return None;
+    }
+    let base_ms = 100 << attempt;
+    let jitter_ms = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) % base_ms;
+    let wait = error
+        .retry_after
+        .unwrap_or_default()
+        .saturating_add(Duration::from_millis(base_ms + jitter_ms));
+    // Leave the original operation key available rather than retrying before the server allows.
+    (wait <= MAX_RETRY_WAIT).then_some(wait)
 }
 
 pub fn render(mut out: impl Write, command: &str, data: &Value) -> Result<()> {
@@ -592,36 +650,98 @@ mod tests {
     use std::fs as std_fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    #[test]
-    fn protected_invitation_install_refuses_overwrite_and_unsafe_copies() {
+    fn test_directory() -> Dir {
         let parent = std_fs::canonicalize(std::env::temp_dir()).unwrap();
         let parent = Dir::open(&parent, false).unwrap();
-        let name = format!("enumeray-invitation-test-{}", local::unique());
-        let dir = parent.mkdir(&name).unwrap();
-        let mode = Mode::RUSR | Mode::WUSR;
+        parent
+            .mkdir(&format!("enumeray-invitation-test-{}", local::unique()))
+            .unwrap()
+    }
+
+    #[test]
+    fn protected_invitation_install_refuses_overwrite_and_unsafe_copies() {
+        let dir = test_directory();
         let original = b"private fixture";
         let path = dir.path.join("invitation.json");
-        dir.write_new_atomically("invitation.json", original, mode)
-            .unwrap();
+        dir.write_private_file("invitation.json", original).unwrap();
         assert_eq!(
             dir.stat("invitation.json").unwrap().unwrap().st_mode & 0o777,
             0o600
         );
         assert!(
-            dir.write_new_atomically("invitation.json", b"replacement", mode)
+            dir.write_private_file("invitation.json", b"replacement")
                 .is_err()
         );
         assert_eq!(
-            read_private_file(&dir, "invitation.json").unwrap(),
+            read_private_file(&dir, "invitation.json", InvitationFile::OwnerFile).unwrap(),
             original
         );
         symlink(&path, dir.path.join("linked.json")).unwrap();
-        assert!(read_private_file(&dir, "linked.json").is_err());
+        assert!(read_private_file(&dir, "linked.json", InvitationFile::RecipientCopy).is_err());
         std_fs::hard_link(&path, dir.path.join("second-name.json")).unwrap();
-        assert!(read_private_file(&dir, "invitation.json").is_err());
+        assert!(read_private_file(&dir, "invitation.json", InvitationFile::RecipientCopy).is_err());
         dir.remove_file("second-name.json").unwrap();
+        std_fs::set_permissions(&path, std_fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            read_private_file(&dir, "invitation.json", InvitationFile::RecipientCopy).unwrap(),
+            original
+        );
+        assert!(read_private_file(&dir, "invitation.json", InvitationFile::OwnerFile).is_err());
         std_fs::set_permissions(&path, std_fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(read_private_file(&dir, "invitation.json").is_err());
+        assert!(read_private_file(&dir, "invitation.json", InvitationFile::RecipientCopy).is_err());
         std_fs::remove_dir_all(dir.path).unwrap();
+    }
+
+    #[test]
+    fn private_file_keeps_owner_read_and_write_under_restrictive_umask() {
+        const CHILD_DIR: &str = "ENUMERAY_TEST_INVITATION_UMASK_DIR";
+        if let Some(path) = std::env::var_os(CHILD_DIR) {
+            let dir = Dir::open(Path::new(&path), false).unwrap();
+            dir.write_private_file("invitation.json", b"private fixture")
+                .unwrap();
+            return;
+        }
+        let dir = test_directory();
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 0277; exec \"$@\"", "invitation-mode-test"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "access::tests::private_file_keeps_owner_read_and_write_under_restrictive_umask",
+            ])
+            .env(CHILD_DIR, &dir.path)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "fixture subprocess failed");
+        assert_eq!(
+            read_private_file(&dir, "invitation.json", InvitationFile::OwnerFile).unwrap(),
+            b"private fixture"
+        );
+        std_fs::remove_dir_all(dir.path).unwrap();
+    }
+
+    #[test]
+    fn invitation_root_requires_protected_ancestors_but_allows_sticky_temp_parent() {
+        let parent = test_directory();
+        let root = parent.mkdir("private-root").unwrap();
+        std_fs::set_permissions(&parent.path, std_fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(safe_invitation_root(&root).is_err());
+        std_fs::set_permissions(&parent.path, std_fs::Permissions::from_mode(0o1777)).unwrap();
+        safe_invitation_root(&root).unwrap();
+        assert!(safe_invitation_root(&parent).is_err());
+        std_fs::remove_dir_all(parent.path).unwrap();
+    }
+
+    #[test]
+    fn access_retry_after_sets_a_minimum_delay_with_bounded_retries() {
+        let mut error = Error::service(429, &json!({"code": "rate_limited", "retryable": true}));
+        error.retry_after = Some(Duration::from_secs(2));
+        for (attempt, expected_ms) in [(0, 2100..2200), (1, 2200..2400)] {
+            let delay = retry_delay(&error, attempt).unwrap();
+            assert!(expected_ms.contains(&delay.as_millis()));
+        }
+        assert!(retry_delay(&error, 2).is_none());
+        error.retry_after = Some(Duration::from_secs(3600));
+        assert!(retry_delay(&error, 0).is_none());
     }
 }

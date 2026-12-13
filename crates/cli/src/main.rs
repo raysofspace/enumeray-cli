@@ -45,6 +45,7 @@ pub struct Error {
     code: String,
     message: &'static str,
     retryable: bool,
+    retry_after: Option<Duration>,
     request_id: Option<String>,
     details: Box<Value>,
 }
@@ -56,6 +57,7 @@ impl Error {
             code: code.to_owned(),
             message,
             retryable: false,
+            retry_after: None,
             request_id: None,
             details: Box::new(Value::Null),
         }
@@ -127,6 +129,8 @@ impl Error {
             "invalid_range",
             "upload_expired",
             "capacity",
+            "rate_limited",
+            "unavailable",
             "execution_pending",
             "transfer_pending",
             "scope_required",

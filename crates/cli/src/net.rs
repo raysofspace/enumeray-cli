@@ -3,7 +3,11 @@ use crate::local::{Dir, JSON_LIMIT, canonical, decode};
 use crate::worker_session::Validity;
 use crate::{Error, Result};
 use reqwest::blocking::{Client as HttpClient, Response};
-use reqwest::{Method, Url, redirect::Policy};
+use reqwest::{
+    Method, Url,
+    header::{HeaderMap, RETRY_AFTER},
+    redirect::Policy,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::Read;
@@ -307,13 +311,25 @@ impl Request {
         if statuses.contains(&status) {
             return Ok(response);
         }
+        let retry_after = retry_after(response.headers());
         let body = read_json(response).unwrap_or(Value::Null);
-        Err(Error::service(status, &body["error"]))
+        let mut error = Error::service(status, &body["error"]);
+        error.retry_after = retry_after;
+        Err(error)
     }
 
     pub fn json(self, statuses: &[u16]) -> Result<Value> {
         read_json(self.send(statuses)?)
     }
+}
+
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(|value| Duration::from_secs(value.parse().unwrap_or(u64::MAX)))
 }
 
 pub fn read_json(response: Response) -> Result<Value> {
@@ -345,4 +361,25 @@ pub fn with_cursor(path: &str, cursor: &str) -> Result<String> {
         url.path(),
         url.query().unwrap_or_default()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::HeaderValue;
+
+    #[test]
+    fn retry_after_reads_integer_seconds_and_saturates_large_intervals() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(retry_after(&headers), None);
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("2"));
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(2)));
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("18446744073709551616"),
+        );
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(u64::MAX)));
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("+3"));
+        assert_eq!(retry_after(&headers), None);
+    }
 }
