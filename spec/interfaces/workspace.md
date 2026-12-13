@@ -67,7 +67,10 @@ A user alias matches `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Preserve spelling and co
 
 The snapshot's file inventory excludes `parameters.json`. Its bytes are the canonical effective `parameters` object. Dropping blob IDs from the request entries must reproduce the snapshot inventory exactly. Share, version and parameters must agree throughout. Receipt and observation must agree on run ID and acceptance time. Reject inconsistent state before sending anything. Keep service times in their original RFC 3339 representation.
 
-`collection` progresses from `absent` through `partial` to `verified`. Only mark verified after installing and hashing the entire finalized inventory. An empty inventory can be verified. A verified collection can contain an incomplete result. A later integrity failure marks the collection partial until repaired. Keep the final inventory in `observation.result` and the run's accepted publisher identity in `observation.publisher`. Never infer verified status from a pre-existing directory.
+`collection` progresses from `absent` through `partial` to `verified`. Only mark verified after installing and hashing the entire finalized inventory. An empty inventory can be verified. A verified collection can contain an incomplete result. A later integrity failure marks the collection partial until repaired.
+Keep the final inventory in `observation.result`, the accepted publisher
+identity in `observation.publisher` and the pinned publication text in
+`observation.description`. Never infer verified status from a pre-existing directory.
 
 After successful single-file collection, record `partial` unless the bundle
 was already verified and the selected local file still matches. If the
@@ -77,7 +80,9 @@ promoting `collection` to `verified`.
 
 Write each update to a restricted sibling temporary file, flush and sync it, atomically rename and sync its parent. Rebuild the index from visible records. Incomplete staging directories can be quarantined before any network transfer. Missing transfer cache can be reconstructed by inspecting known reservations or rehashing local files. Losing `run.json` after possible acceptance is an identity failure. Report the damaged path, preserve evidence and recover the record from backup before retrying the submission.
 
-Export the verified tree as `DIR/outputs/` and a point-in-time copy of `DIR/run.json`. Never export credentials, journals or editable inputs. The record includes submitted parameters, file names and the accepted publisher identity. Protect the export as user data.
+Export the verified tree as `DIR/outputs/` and a point-in-time copy of `DIR/run.json`. Never export credentials, journals or editable inputs. The record includes submitted parameters, file names, the accepted
+publisher identity and the pinned publication description. Protect the export
+as user data.
 
 ### Merge run observations
 
@@ -94,9 +99,10 @@ when the record has a saved observation.
 * For a higher revision, store the complete observation. It may skip
   revisions and may resolve `unknown` to `running`. It must preserve fixed
   identity, the publisher and output limit recorded at acceptance, the
-  configured execution budget and any recorded deadline or budget request
-  time, any confirmed terminal state, known start and finish times, closed
-  logs, a finalized result, closed recovery and a recorded expiry.
+  pinned description, the configured execution budget and any recorded
+  deadline or budget request time, any confirmed terminal state, known start
+  and finish times, closed logs, a finalized result, closed recovery and a
+  recorded expiry.
 
 On a revision conflict, including an attempt to regress a fixed fact,
 preserve the saved observation and collected files. Report the local error
@@ -109,7 +115,8 @@ Collection by service run ID makes a results directory with `outputs/` and
 `result.json`. [The result record schema](schemas/recovered-result.schema.json)
 binds the recovered files to the service, signed-in submitter and
 point-in-time terminal observation, including `observation.publisher`
-from acceptance. Publish the record after verifying every retained entry.
+from acceptance and `observation.description` from the pinned version.
+Publish the record after verifying every retained entry.
 A recovered result is independent of the original workspace and its frozen
 inputs.
 

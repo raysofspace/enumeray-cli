@@ -456,13 +456,15 @@ check with an inventory one byte over it. Require exit 2 and
 **[Recover a result from another machine](../interfaces/cli.md#collect-by-service-run-id)**
 
 Submit to two shares as one recipient using separate workspaces. Include a
-pending run and a finalized run. For the finalized run's share, have the
-publisher update their verified email under the same account and rename it.
-Check that a current description shows the updated email. Revoke the grant
-and stop the worker. Collect the finalized run from its original workspace
-with an export and require the accepted publisher ID and email in both
-`run.json` records. Sign in as the original submitter from a new home and
-empty directory. Require `runs`
+pending run and a finalized run. Give the finalized run's version a
+multiline description. After the run finalizes, have the publisher activate
+a new version with different description text, change their verified email
+under the same account and rename the share. Check that `describe` shows
+the new description and email. Revoke the grant and stop the worker.
+Collect the finalized run from its original workspace with an export.
+Require the accepted publisher ID and email and the original description,
+including line breaks, in both `run.json` records. Sign in as the original
+submitter from a new home and empty directory. Require `runs`
 to show the original share names, timestamps, state and result availability
 across workspaces. Verify the list reads metadata only. Check that the CLI
 reports the service ID needed by recovery even though the original workspace
@@ -478,9 +480,9 @@ Select the finalized run from the listing. Collect by service UUID into a
 fresh destination. Interrupt a download after a verified checkpoint and
 resume the same command. Verify byte equality and the matching [result
 record](../interfaces/workspace.md#recovered-results). Require the accepted
-publisher ID and original email in `result.json` and the original email in
-human collection output. Confirm one admission and launch overall. Try a
-conflicting destination and preserve its contents.
+publisher ID, original email and exact original description in `result.json`.
+Require the original email in human collection output. Confirm one admission
+and launch overall. Try a conflicting destination and preserve its contents.
 Collect a pending run without waiting and require exit 3 before creating
 output paths. Require `410 run_expired` for direct collection once retention
 ends and preserve existing local files.
@@ -648,8 +650,10 @@ Race a verified publisher email update and acceptance in both commit
 orders. Require `Run.publisher` to hold the bound publisher's account ID
 and the verified email at the acceptance commit. Replay the accepted key
 after another account email update. Require the original receipt and the
-same recorded publisher in subsequent observations. Reject a submission
-containing a caller-supplied publisher before it creates a run.
+same recorded publisher in subsequent observations. Require the description
+from the accepted version after a later activation and acceptance replay.
+Reject a submission containing a caller-supplied publisher or description
+before it creates a run.
 
 #### RN-02
 
@@ -677,7 +681,11 @@ and its finalized result. Reject an expiry report from a stale lease.
 
 **[Distinguish outcome and delivery](../behaviour/runs.md#delivery)**
 
-Delay manifest delivery after termination. A watch exits, a nonwaiting collection returns 3 and a waiting one stays pending. Publish a verified failed partial result, then collect with exit 0. Preserve failed, complete=false and collection=verified independently.
+Delay manifest delivery after termination. A watch exits, a nonwaiting
+collection returns 3 and a waiting one stays pending. Publish a verified
+failed partial result, then collect with exit 0. Preserve failed,
+complete=false and collection=verified independently. Require the pinned
+description in the saved run record with the partial result.
 
 Submit the failing recovery fixture with `--wait --require-success`. Require exit
 1 after collecting the exact partial digest. In JSON, require one `error` with

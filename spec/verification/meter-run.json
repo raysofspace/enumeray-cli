@@ -51,6 +51,7 @@
       "user_id": "550e8400-e29b-41d4-a716-446655440010",
       "email": "owner@example.org"
     },
+    "description": "Save a UTF-8 CSV named readings.csv with the header meter_id,kwh. Each row after the header contains a meter ID and its consumption in kWh. On success, exceptions.csv uses the same header and lists readings strictly above max_kwh, which defaults to 100.\n\nExample inputs/readings.csv\nmeter_id,kwh\nM-01,82\nM-02,143\n\nRun this command from the initialized workspace\nenumeray submit --set max_kwh=120 --wait\n\nExpected exceptions.csv\nmeter_id,kwh\nM-02,143",
     "max_output_bytes": 1099511627776,
     "observation_revision": 4,
     "state": "succeeded",

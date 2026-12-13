@@ -239,9 +239,12 @@ enumeray collect --run-id RUN_ID --output meter-results
 
 Read `meter-results/outputs/exceptions.csv` and the saved `result.json`.
 The record includes the publisher's account ID and verified email as
-recorded when the service accepted the run. If the output is still pending, add `--wait` to the collection command. If
-the share is offline or Lee's grant has been revoked, the accepted run stays
-accessible to Lee through its retention period.
+recorded when the service accepted the run. It also includes the description
+from the version pinned at acceptance. If the author later publishes a
+version with a different default threshold, the saved description still
+explains the original version's default. If the output is pending, add
+`--wait`. If the share is offline or Lee's grant has been revoked, the
+accepted run stays accessible to Lee through its retention period.
 
 ## Upgrade without disturbing existing work
 

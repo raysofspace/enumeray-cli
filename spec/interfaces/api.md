@@ -167,6 +167,13 @@ share changes leave the recorded identity fixed. Use the existing
 accepted-run authorization for submitter reads, including after grant
 revocation, through the recorded retention deadline.
 
+### Description on an accepted run
+
+Return `Run.description` from the immutable published contract of the run's
+pinned version. Preserve the text and line breaks. Use an empty string when
+the author omitted the description. Serve it with the Run observation under
+the existing accepted-run authorization through the run's retention deadline.
+
 ## Outbound worker
 
 All calls originate at the host. A signed-in owner obtains a worker credential. The worker presents that credential and its live `X-Lease-Id` for assignments, transfers and reclamation checks. The lease acquisition body supplies its own ID. The service fences stale generations at commit, including long polls completing after lease expiry.

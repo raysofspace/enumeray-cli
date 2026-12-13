@@ -1342,11 +1342,11 @@ components:
             - {$ref: '#/components/schemas/Timestamp'}
             - {type: 'null'}
     Run:
-      description: A service-issued observation of an accepted run, including its recorded publisher.
+      description: A service-issued observation with the recorded publisher and pinned publication description.
       type: object
       additionalProperties: false
-      required: [run_id, share, version_id, publisher, max_output_bytes, observation_revision, state, cancellation,
-        accepted_at, started_at, finished_at, execution_budget, logs_closed, result, recovery, expires_at]
+      required: [run_id, share, version_id, publisher, description, max_output_bytes, observation_revision, state,
+        cancellation, accepted_at, started_at, finished_at, execution_budget, logs_closed, result, recovery, expires_at]
       properties:
         run_id: {$ref: '#/components/schemas/Id'}
         share: {$ref: '#/components/schemas/ShareRef'}
@@ -1354,6 +1354,9 @@ components:
         publisher:
           description: The publisher identity recorded at acceptance.
           $ref: '#/components/schemas/Publisher'
+        description:
+          description: Plain text from the run's pinned publication. An omitted publication description is empty.
+          $ref: './schemas/publication.schema.json#/properties/description'
         max_output_bytes:
           description: The output byte limit recorded at acceptance.
           $ref: '#/components/schemas/RunByteLimit'
@@ -1400,6 +1403,20 @@ components:
           publisher:
             user_id: 550e8400-e29b-41d4-a716-446655440010
             email: owner@example.org
+          description: |-
+            Save a UTF-8 CSV named readings.csv with the header meter_id,kwh. Each row after the header contains a meter ID and its consumption in kWh. On success, exceptions.csv uses the same header and lists readings strictly above max_kwh, which defaults to 100.
+
+            Example inputs/readings.csv
+            meter_id,kwh
+            M-01,82
+            M-02,143
+
+            Run this command from the initialized workspace
+            enumeray submit --set max_kwh=120 --wait
+
+            Expected exceptions.csv
+            meter_id,kwh
+            M-02,143
           max_output_bytes: 1099511627776
           observation_revision: 4
           state: succeeded

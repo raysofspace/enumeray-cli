@@ -311,6 +311,21 @@ def check_meter(validators, components):
     recovered_schema = validators["recovered-result.schema.json"]
     recovered = {key: record[key] for key in ("schema_version", "service", "user_id", "observation")}
     recovered_schema.validate(recovered)
+    require(observation["description"] == publication["description"],
+            "Meter run description differs from the pinned publication")
+    empty_description = dict(observation, description="")
+    schema.validate(dict(record, observation=empty_description))
+    recovered_schema.validate(dict(recovered, observation=empty_description))
+    without_description = dict(observation)
+    del without_description["description"]
+    for invalid in (without_description, dict(observation, description=None),
+                    dict(observation, description="d" * 4097)):
+        require(not schema.is_valid(dict(record, observation=invalid)),
+                "Run record accepted a missing or invalid publication description")
+        require(not recovered_schema.is_valid(dict(recovered, observation=invalid)),
+                "Recovered result accepted a missing or invalid publication description")
+    require(not schema.is_valid(dict(record, request=dict(record["request"], description="injected"))),
+            "Submission schema accepted caller-supplied publication description")
     without_publisher = {key: value for key, value in observation.items() if key != "publisher"}
     publisher = observation["publisher"]
     invalid_publisher_observations = (

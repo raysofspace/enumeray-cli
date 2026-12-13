@@ -277,6 +277,9 @@ Require one accepted run. Return the recorded cancellation and observed state. R
 
 For a workspace-local collection, require one accepted run. If execution is unfinished or the result is unfinalized, return 3 immediately unless `--wait` was supplied. Wait through unknown execution while observations remain available. Once terminal and finalized, a full collection verifies and installs every retained entry in `outputs/` and updates `run.json`, even after failure or cancellation. If recovery is closed and a finalized inventory exists, collect it while it is retained. For closed recovery with `result: null`, end any collection mode with exit 1 and the local error `recovery_closed` with `retryable: false`. Use the same rule in waiting submission. Reconcile retries against existing bytes. A file conflict exits 1 and preserves both the destination and resumable state.
 
+Store the pinned version's description in `run.json` as
+`observation.description`.
+
 `--output DIR` additionally creates a separate export containing `DIR/outputs/` and `DIR/run.json`. The same conflict policy applies. A failed export preserves canonical collection. Repeating the command can complete the export. [Transfer rules](../behaviour/transfers.md)
 
 #### Collect one file
@@ -299,7 +302,7 @@ creating output paths. Use the normal pending, wait and recovery closure
 rules. Report an inaccessible run or expired result using the service error. For repeated reads within this invocation,
 keep the highest valid observation using the [revision comparison](workspace.md#merge-run-observations).
 A saved recovery record remains a point-in-time record of the verified
-files.
+files and includes the pinned version's description in `observation.description`.
 
 Put the verified output tree and its [result record](workspace.md#recovered-results)
 in `--output DIR` or, by default, `./RUN_ID/`. The destination is a results
