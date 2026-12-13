@@ -306,7 +306,8 @@ paths:
       operationId: claimAssignment
       summary: Claim one pinned queued run
       tags: [Workers]
-      description: Requires a ready lease, including while draining. A keyed retry never claims another run.
+      description: Requires a ready lease, including while draining. Retry with the original lease and key.
+        The service rejects a fenced lease before replaying or claiming any work.
       security:
         - {Worker: []}
       parameters:
@@ -320,7 +321,8 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Assignment'}
         '204':
-          description: No claimable work across all pinned versions by the deadline.
+          description: No claimable work across all pinned versions when this poll settled.
+            An exact retry on the original authorized lease can return this recorded outcome.
             Generate a fresh key for the next poll.
         default: {$ref: '#/components/responses/Failure'}
   /worker/assignments/{run_id}:

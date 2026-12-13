@@ -268,9 +268,28 @@ Serialize contenders for the same key. Equal fingerprints observe one committed 
 | `inviteRecipient` and `redeemInvitation` | A valid replay must still represent the live invitation or grant. A consumed token can identify its original grant for as long as that grant is live. A consumed or revoked invitation cannot be reissued through replay. After the invitation replay window, rotate an outstanding invitation deliberately. Recover a still-live grant as its bound subject. |
 | `activateVersion` | Replay for 24 hours after commit. Recheck authorization and lease fencing, then return the stored response before testing the current version and sequence. A replay returns the original outcome and leaves the current publication and counter intact. After expiry inspect the current owner state and reconcile before any fresh activation. |
 | `revokeRecipient` | Replay for 24 hours after commit. After expiry inspect the current access list and reconcile before any fresh operation. |
-| `reserveUpload` and `claimAssignment` | Replay for 24 hours subject to current authorization and fencing. Recover from the saved upload ID or assigned-work listing before issuing another key. A cached claim can never authorize a second launch. |
+| `reserveUpload` | Replay for 24 hours subject to current authorization and fencing. Recover from the saved upload ID before issuing another key. |
+| `claimAssignment` | Replay for 24 hours under the original authorized lease. After a lease change, reconcile from the assigned-work listing before making a fresh claim. A cached claim can never authorize a second launch. See [empty claim replies](#empty-claim-replies). |
 
-Unless given a longer lifetime above, discard protected reply bodies after 24 hours and preserve non-reusable key tombstones. An expired reply returns `410 key_expired`. Intentional retries after ambiguous failures retain the exact key. PUT operations use their resource identity, revision or offset. Lease renewals extend the same generation. Cancellation, upload completion and lease release are intrinsically repeatable. Worker credential issuance can safely mint a replacement.
+Unless given a longer lifetime above, discard protected reply bodies after 24 hours. Preserve non-reusable key tombstones except for [empty claim records](#empty-claim-replies) eligible for reclamation. An expired reply returns `410 key_expired`. Intentional retries after ambiguous failures retain the exact key. PUT operations use their resource identity, revision or offset. Lease renewals extend the same generation. Cancellation, upload completion and lease release are intrinsically repeatable. Worker credential issuance can safely mint a replacement.
+
+### Empty claim replies
+
+Commit a claim's empty `204` outcome with its request fingerprint and
+original lease ID. An exact retry within the replay lifetime on the
+authorized lease returns that `204`, even if work is now queued. The
+reply describes the original poll. A fresh poll uses a fresh key.
+
+A retry carries the saved key and its original `X-Lease-Id`. Validate
+that lease for the calling worker before resolving the replay or
+selecting work. A request bearing a fenced lease returns
+`409 stale_lease` whether or not its reply is still recorded.
+
+Keep the empty claim record, reduced to a tombstone after reply expiry,
+while the original lease can still be used. Reclaim it automatically
+once the service records permanent lease closure, including on release
+or expiry. Retain the closed lease identity. A claim that commits an
+assignment follows the normal replay and tombstone rules.
 
 ## Error contract
 

@@ -454,6 +454,30 @@ queued run can be claimed while result delivery is pending.
 
 Run the [worker-state backup case](#recover-from-a-worker-state-backup) with an
 older readable journal and independently held execution evidence.
+Exercise [empty-claim reclamation](#reclaim-empty-claim-records) in the
+paired service.
+
+### Reclaim empty claim records
+
+1. Under a ready lease on an empty queue, commit an empty claim and drop
+   its `204` reply. Admit a run and retry the original key on that lease.
+   Require the same `204` and zero assignments. Claim with a fresh key
+   and require one assignment and a recoverable `200` reply.
+2. Run the reclamation sweep while the lease is live and require both
+   records to remain. Exercise explicit release and expiry without a
+   successor. After either closure, run maintenance twice. Require removal
+   of the empty claim record. Check that the assignment, its `200` claim
+   record, the accepted submission key and the closed lease identity
+   remain.
+3. Admit work under a ready successor lease and resend the saved empty
+   claim with its original lease and key. Require `409 stale_lease` and
+   no assignment. Require rejection of an attempt to reacquire the old
+   lease ID. Recover the earlier assignment under the successor.
+   A fresh successor poll can claim the new run.
+4. Control the final decision of an empty long poll against lease closure
+   in both orders. A committed `204` becomes reclaimable after closure.
+   When fencing wins first, require `409 stale_lease` and no new claim
+   record or assignment.
 
 #### WK-03
 
