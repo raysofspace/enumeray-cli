@@ -146,19 +146,21 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
     };
     let result = (|| {
         let queued = recover(&worker, &runs)?;
+        let initial_activation = reserved["active_version_id"].is_null();
+        let advertised = if initial_activation {
+            json!([])
+        } else {
+            json!([version])
+        };
         let serving = worker.renew(
-            &json!({"lease_id": worker.lease, "ready": true, "ready_versions": [version]}),
+            &json!({"lease_id": worker.lease, "ready": true, "ready_versions": advertised}),
         )?;
-        if serving["ready"] != true
-            || !serving["ready_versions"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|id| id == version))
-        {
+        if serving["ready"] != true || serving["ready_versions"] != advertised {
             return Err(Error::local(
                 "The service did not make the staged release claimable",
             ));
         }
-        let description = if reserved["active_version_id"].is_null() {
+        let description = if initial_activation {
             let activation = json!({"expected_version_id": null, "expected_activation_seq": reserved["activation_seq"],
                 "worker_id": worker_id, "lease_id": worker.lease, "name": release.name()?, "trial": null});
             let key = saved_key(&home, "activation.json", &activation)?;
