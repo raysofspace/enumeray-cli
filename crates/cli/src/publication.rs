@@ -14,6 +14,27 @@ pub struct Release {
 }
 
 impl Release {
+    pub fn open(releases: &Dir, digest: &str) -> Result<Self> {
+        if digest.len() != 64 || !local::lower_hex(digest) {
+            return Err(Error::local(
+                "The saved staged release has an invalid digest",
+            ));
+        }
+        let dir = releases.child(digest)?;
+        let prepared = load_release(&dir, None)?;
+        if prepared.digest != digest {
+            return Err(Error::local(
+                "The staged release no longer matches its saved digest",
+            ));
+        }
+        Ok(Self {
+            dir,
+            digest: prepared.digest,
+            manifest: prepared.manifest,
+            entrypoint: prepared.entrypoint,
+        })
+    }
+
     pub fn candidate(&self) -> Value {
         json!({"digest": self.digest, "smoke_test": false,
             "description": self.manifest["description"].as_str().unwrap_or(""),
@@ -116,6 +137,15 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
     })
 }
 
+pub fn label(value: &str) -> Result<()> {
+    if value.trim().is_empty() || value.chars().count() > 120 {
+        return Err(Error::invalid(
+            "Expected a nonblank publication label of 1–120 characters",
+        ));
+    }
+    Ok(())
+}
+
 fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
     let keys = [
         "schema_version",
@@ -136,7 +166,7 @@ fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
             "Unsupported publication fields or input declarations",
         ));
     }
-    validate_label(required_string(manifest, "name")?)?;
+    label(required_string(manifest, "name")?)?;
     if manifest.get("description").is_some_and(|value| {
         !value
             .as_str()
@@ -163,9 +193,9 @@ fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
         {
             return Err(Error::invalid("Unsafe or unsupported output declaration"));
         }
-        if let Some(label) = slot.get("label") {
-            validate_label(
-                label
+        if let Some(output_label) = slot.get("label") {
+            label(
+                output_label
                     .as_str()
                     .ok_or_else(|| Error::invalid("Invalid output label"))?,
             )?;
@@ -217,13 +247,6 @@ fn below(child: &str, parent: &str) -> bool {
     child
         .strip_prefix(parent)
         .is_some_and(|rest| rest.starts_with('/'))
-}
-
-fn validate_label(name: &str) -> Result<()> {
-    if name.trim().is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
-        return Err(Error::invalid("Invalid publication name or label"));
-    }
-    Ok(())
 }
 
 struct Inventory {

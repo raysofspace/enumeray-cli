@@ -340,16 +340,21 @@ impl Dir {
         decode(&self.read(name, JSON_LIMIT)?)
     }
 
-    pub fn lock(&self, name: &str) -> Result<File> {
+    pub fn open_lock(&self, name: &str) -> Result<File> {
         let flags =
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = map_fs(fs::openat(&self.file, name, flags, Mode::RUSR | Mode::WUSR))?;
         if !regular(&map_fs(fs::fstat(&file))?) {
             return Err(Error::invalid("Unsafe lock file"));
         }
+        Ok(file.into())
+    }
+
+    pub fn lock(&self, name: &str) -> Result<File> {
+        let file = self.open_lock(name)?;
         fs::flock(&file, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::local("Another process is using this local state"))?;
-        Ok(file.into())
+        Ok(file)
     }
 
     pub fn sync(&self) -> Result<()> {
@@ -391,6 +396,34 @@ impl Dir {
         file.write_all(bytes)?;
         file.sync_all()?;
         self.sync()
+    }
+
+    pub fn write_private_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        let staging = format!(".record-{}", Uuid::new_v4());
+        let mode = Mode::RUSR | Mode::WUSR;
+        let mut file = self.create_file(&staging, mode)?;
+        let result = (|| {
+            // Correct for a restrictive inherited umask before putting bytes on disk.
+            map_fs(fs::fchmod(&file, mode))?;
+            let stat = map_fs(fs::fstat(&file))?;
+            if !regular(&stat) || stat.st_mode & 0o7777 != 0o600 {
+                return Err(Error::local("Could not secure the new private file (0600)"));
+            }
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            map_fs(fs::renameat_with(
+                &self.file,
+                &staging,
+                &self.file,
+                name,
+                fs::RenameFlags::NOREPLACE,
+            ))?;
+            self.sync()
+        })();
+        if result.is_err() {
+            let _ = self.remove_file(&staging);
+        }
+        result
     }
 
     pub fn write_json(&self, name: &str, value: &Value) -> Result<()> {

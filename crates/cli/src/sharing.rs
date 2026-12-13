@@ -1,3 +1,4 @@
+use crate::access;
 use crate::local::{
     self, Dir, canonical, empty_parameters, hash, required_id, required_number, required_string,
 };
@@ -20,27 +21,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-use uuid::Uuid;
 
 pub const SUPERVISOR: &str = "enumeray-local-supervisor";
 const PART_SIZE: usize = 16 * 1024 * 1024;
 const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
 
-pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
+pub fn serve(
+    session: &Session,
+    project: &Dir,
+    name: Option<&str>,
+    invite: Option<&str>,
+    output: &Output,
+) -> Result<u8> {
     let project_meta = project.ensure(".enumeray")?;
+    // Reject a foreign project before taking its lock or allowing session refresh.
+    project_binding(session, &project_meta)?;
     let _project_lock = project_meta.lock("project.lock")?;
-    let workers = Dir::open(&session.state_dir, true)?.ensure("workers")?;
-    let (binding, home) = prepare_binding(session, &project_meta, &workers)?;
+    let (binding, home) = prepare_binding(session, &project_meta)?;
     let _worker_lock = home.lock("worker.lock")?;
     let releases = home.ensure("releases")?;
     let runs = home.ensure("runs")?;
-    let release = publication::stage(project, &releases)?;
     let share = required_string(&binding, "share")?;
     let worker_id = required_id(&binding, "worker_id")?;
-    session.verify()?;
-    if project_meta.stat("project.json")?.is_none() {
-        project_meta.write_json("project.json", &binding)?;
-    }
     let share_path = format!("/shares/{share}");
     let reserved = session.request(Method::PUT, &share_path).json(&[200])?;
     if reserved["share"] != share
@@ -50,27 +52,30 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
             "The service reservation differs from the saved worker binding",
         ));
     }
-    let candidate = release.candidate();
-    let registration_key = saved_key(&home, "registration.json", &candidate)?;
-    let published = session
-        .request(Method::POST, &format!("{share_path}/versions"))
-        .key(&registration_key)
-        .value(&candidate)?
-        .json(&[201])?;
-    let version = required_id(&published, "version_id")?;
-    if published["share"] != share
-        || published["digest"] != release.digest
-        || !published["trial_id"].is_null()
-    {
-        return Err(Error::local(
-            "The registered candidate differs from the staged release",
-        ));
-    }
-    if !reserved["active_version_id"].is_null() && reserved["active_version_id"] != version {
-        return Err(Error::invalid(
-            "Replacing a previously published version is unavailable in this development build",
-        ));
-    }
+    let sequence = required_number(&reserved, "activation_seq")?;
+    let active = match reserved.get("active_version_id") {
+        Some(Value::Null) => None,
+        Some(Value::String(version)) if local::uuid(version) => Some(version.as_str()),
+        _ => {
+            return Err(Error::local(
+                "The service returned an invalid active version",
+            ));
+        }
+    };
+    let (release, version) = if let Some(version) = active {
+        let release = resume_release(session, &home, &releases, share, version).map_err(|error| {
+            Error::new(1, "release_unavailable", "The active staged release could not be verified. Restore the exact release before restarting.")
+                .with_details(json!({"share": share, "version_id": version, "cause": error.code}))
+        })?;
+        (release, version.to_owned())
+    } else {
+        let release = publication::stage(project, &releases)?;
+        let published = register_release(session, &home, share, &release.candidate())?;
+        let version = required_id(&published, "version_id")?.to_owned();
+        save_release(&home, &version, &release.digest)?;
+        (release, version)
+    };
+    let version = version.as_str();
     let interrupted = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&interrupted))?;
@@ -82,8 +87,7 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
     let maintenance = worker.maintain(Arc::clone(&authority));
     let result = (|| {
         let queued = recover(&worker, &runs)?;
-        let initial_activation = reserved["active_version_id"].is_null();
-        let advertised = if initial_activation {
+        let advertised = if active.is_none() {
             json!([])
         } else {
             json!([version])
@@ -96,20 +100,43 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
                 "The service did not make the staged release claimable",
             ));
         }
-        let description = if initial_activation {
-            let activation = json!({"expected_version_id": null, "expected_activation_seq": reserved["activation_seq"],
-                "worker_id": worker_id, "lease_id": worker.lease, "name": release.name()?, "trial": null});
-            let key = saved_key(&home, "activation.json", &activation)?;
-            session
-                .request(
-                    Method::POST,
-                    &format!("{share_path}/versions/{version}/activate"),
-                )
-                .key(&key)
-                .value(&activation)?
-                .json(&[200])?
+        let current = if active.is_some() {
+            Some(access::describe(session, share)?)
         } else {
-            session.request(Method::GET, &share_path).json(&[200])?
+            None
+        };
+        let desired_name = match name {
+            Some(name) => name,
+            None => release.name()?,
+        };
+        let mut activation_confirmed = true;
+        let description = match current {
+            Some(current) if name.is_none() || current["name"] == desired_name => current,
+            previous => {
+                let activation = json!({"expected_version_id": active, "expected_activation_seq": sequence,
+                    "worker_id": worker_id, "lease_id": worker.lease, "name": desired_name, "trial": null});
+                let key = saved_key(&home, "activation.json", &activation)?;
+                let result = session
+                    .request(
+                        Method::POST,
+                        &format!("{share_path}/versions/{version}/activate"),
+                    )
+                    .key(&key)
+                    .value(&activation)?
+                    .json(&[200]);
+                match (result, previous) {
+                    (Ok(description), _) => description,
+                    (Err(error), Some(_)) if worker.validity().is_ok() => {
+                        let current = access::describe(session, share)?;
+                        if current["name"] != activation["name"] {
+                            activation_confirmed = false;
+                            report_candidate_error(output, error, share)?;
+                        }
+                        current
+                    }
+                    (Err(error), _) => return Err(error),
+                }
+            }
         };
         if description["version_id"] != version
             || description["share"] != share
@@ -119,13 +146,21 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
                 "The expected release did not become available",
             ));
         }
-        let name = safe_label(&description)?;
+        let name = required_string(&description, "name")?;
+        publication::label(name)?;
         output.emit(
             "ready",
             json!({"share": share, "version_id": version, "name": name, "online": true,
             "max_queued": serving["max_queued"], "max_input_bytes": serving["max_input_bytes"],
             "max_output_bytes": serving["max_output_bytes"]}),
         )?;
+        if activation_confirmed && let Some(email) = invite {
+            let handoff = access::invite(session, project, share, email)
+                .and_then(|invited| output.emit("invited", invited));
+            if let Err(error) = handoff {
+                access::report_invitation_failure(output, error, share);
+            }
+        }
         let context = ExecutionContext {
             worker: &worker,
             runs: &runs,
@@ -164,34 +199,146 @@ pub fn serve(session: &Session, project: &Dir, output: &Output) -> Result<u8> {
     Ok(130)
 }
 
-fn prepare_binding(session: &Session, project: &Dir, workers: &Dir) -> Result<(Value, Dir)> {
-    if project.stat("project.json")?.is_some() {
-        let binding = project.json("project.json")?;
-        if binding["schema_version"] != 1
-            || binding["service"] != session.transport.origin
-            || binding["owner_id"] != session.user_id
-            || !binding["share"].as_str().is_some_and(local::share_ref)
-            || !binding.as_object().is_some_and(|object| object.len() == 5)
-        {
-            return Err(Error::local(
-                "The project is bound to another deployment or account",
-            ));
-        }
+fn project_binding(session: &Session, project: &Dir) -> Result<Option<Value>> {
+    if project.stat("project.json")?.is_none() {
+        return Ok(None);
+    }
+    let binding = project.json("project.json")?;
+    if binding["schema_version"] != 1
+        || !binding["share"].as_str().is_some_and(local::share_ref)
+        || !binding.as_object().is_some_and(|object| object.len() == 5)
+    {
+        return Err(Error::local("The saved project binding is invalid"));
+    }
+    if binding["service"] != session.transport.origin || binding["owner_id"] != session.user_id {
+        return Err(Error::binding_mismatch(
+            "The project is bound to another deployment or account",
+            &binding,
+            "owner_id",
+        ));
+    }
+    Ok(Some(binding))
+}
+
+fn prepare_binding(session: &Session, project: &Dir) -> Result<(Value, Dir)> {
+    if let Some(binding) = project_binding(session, project)? {
+        let workers = Dir::open(&session.state_dir, false)?.child("workers")?;
         let path = workers.child(required_id(&binding, "worker_id")?)?;
         if path.json("binding.json")? != binding {
             return Err(Error::local(
                 "The saved project binding does not match this host's worker state",
             ));
         }
+        session.verify()?;
         return Ok((binding, path));
     }
+    session.verify()?;
+    let workers = Dir::open(&session.state_dir, true)?.ensure("workers")?;
     let worker_id = local::unique();
-    let share = format!("sh_{}", Uuid::new_v4().simple());
+    let mut random = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let share = format!("sh_{}", local::encode_hex(&random));
     let binding = json!({"schema_version": 1, "service": session.transport.origin, "owner_id": session.user_id,
         "worker_id": worker_id, "share": share});
     let path = workers.mkdir(&worker_id)?;
     path.write_json("binding.json", &binding)?;
+    project.write_json("project.json", &binding)?;
     Ok((binding, path))
+}
+
+fn save_release(home: &Dir, version: &str, digest: &str) -> Result<()> {
+    home.write_json(
+        "active.json",
+        &json!({"version_id": version, "digest": digest}),
+    )
+}
+
+fn resume_release(
+    session: &Session,
+    home: &Dir,
+    releases: &Dir,
+    share: &str,
+    version: &str,
+) -> Result<Release> {
+    let (release, key) = staged_registration(home, releases, version)?;
+    let published = confirm_registration(session, share, &release.candidate(), &key)?;
+    if published["version_id"] != version {
+        return Err(Error::local(
+            "The recorded release is not the active version",
+        ));
+    }
+    if home.stat("active.json")?.is_none() {
+        // M1 saved the exact registration and key without a separate version record.
+        save_release(home, version, &release.digest)?;
+    }
+    Ok(release)
+}
+
+fn staged_registration(home: &Dir, releases: &Dir, version: &str) -> Result<(Release, String)> {
+    let registration = home.json("registration.json")?;
+    let candidate = &registration["request"];
+    let digest = required_string(candidate, "digest")?;
+    let key = required_id(&registration, "idempotency_key")?;
+    if home.stat("active.json")?.is_some() {
+        let recorded = home.json("active.json")?;
+        if recorded["version_id"] != version || recorded["digest"] != digest {
+            return Err(Error::local(
+                "The active version differs from the saved registration",
+            ));
+        }
+    }
+    let release = Release::open(releases, digest)?;
+    if release.candidate() != *candidate {
+        return Err(Error::local(
+            "The staged bytes differ from the saved registration",
+        ));
+    }
+    Ok((release, key.to_owned()))
+}
+
+fn register_release(
+    session: &Session,
+    home: &Dir,
+    share: &str,
+    candidate: &Value,
+) -> Result<Value> {
+    let key = saved_key(home, "registration.json", candidate)?;
+    confirm_registration(session, share, candidate, &key)
+}
+
+fn confirm_registration(
+    session: &Session,
+    share: &str,
+    candidate: &Value,
+    key: &str,
+) -> Result<Value> {
+    let published = session
+        .request(Method::POST, &format!("/shares/{share}/versions"))
+        .key(key)
+        .value(candidate)?
+        .json(&[201])?;
+    required_id(&published, "version_id")?;
+    if published["share"] != share
+        || published["digest"] != candidate["digest"]
+        || !published["trial_id"].is_null()
+    {
+        return Err(Error::local(
+            "The registered candidate differs from the staged release",
+        ));
+    }
+    Ok(published)
+}
+
+fn report_candidate_error(output: &Output, error: Error, share: &str) -> Result<()> {
+    if output.json {
+        output.emit(
+            "candidate_error",
+            error.with_details(json!({"share": share})).data(),
+        )
+    } else {
+        eprintln!("Share {share} is active under its saved name. {error}");
+        Ok(())
+    }
 }
 
 fn saved_key(home: &Dir, name: &str, body: &Value) -> Result<String> {
@@ -204,14 +351,6 @@ fn saved_key(home: &Dir, name: &str, body: &Value) -> Result<String> {
     let key = local::unique();
     home.write_json(name, &json!({"idempotency_key": key, "request": body}))?;
     Ok(key)
-}
-
-fn safe_label(value: &Value) -> Result<&str> {
-    let name = required_string(value, "name")?;
-    if name.trim().is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
-        return Err(Error::invalid("Invalid share name from service"));
-    }
-    Ok(name)
 }
 
 fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
@@ -810,6 +949,55 @@ fn publish_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_release_requires_the_original_registration() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let home = parent.mkdir(&local::unique()).unwrap();
+        let project = home.mkdir("project").unwrap();
+        let releases = home.mkdir("releases").unwrap();
+        let mut manifest = local::decode(include_bytes!(
+            "../../../spec/examples/hello-world/author/publication.json"
+        ))
+        .unwrap();
+        manifest["name"] = json!("First\tSecond");
+        manifest["outputs"]["hello.txt"]["label"] = json!("One\nTwo");
+        project.write_json("publication.json", &manifest).unwrap();
+        let executable = Mode::RUSR | Mode::WUSR | Mode::XUSR;
+        project
+            .write_new("run", b"#!/bin/sh\nprintf first", executable)
+            .unwrap();
+        let original = publication::stage(&project, &releases).unwrap();
+        project.remove_file("run").unwrap();
+        project
+            .write_new("run", b"#!/bin/sh\nprintf alternate", executable)
+            .unwrap();
+        let alternate = publication::stage(&project, &releases).unwrap();
+        alternate.revalidate().unwrap();
+        assert_ne!(original.digest, alternate.digest);
+        assert_eq!(original.name().unwrap(), "First\tSecond");
+
+        let candidate = original.candidate();
+        let key = saved_key(&home, "registration.json", &candidate).unwrap();
+        let version = local::unique();
+        save_release(&home, &version, &alternate.digest).unwrap();
+        assert!(staged_registration(&home, &releases, &version).is_err());
+        assert_eq!(
+            home.json("registration.json").unwrap()["idempotency_key"],
+            key
+        );
+
+        save_release(&home, &version, &original.digest).unwrap();
+        let (resumed, resumed_key) = staged_registration(&home, &releases, &version).unwrap();
+        assert_eq!(resumed.digest, original.digest);
+        assert_eq!(resumed_key, key);
+        home.remove_file("active.json").unwrap();
+        let (legacy, legacy_key) = staged_registration(&home, &releases, &version).unwrap();
+        assert_eq!(legacy.digest, original.digest);
+        assert_eq!(legacy_key, key);
+        std::fs::remove_dir_all(home.path).unwrap();
+    }
 
     #[test]
     fn upload_source_keeps_frozen_bytes_when_author_output_is_replaced() {
