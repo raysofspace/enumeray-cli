@@ -31,13 +31,51 @@ retained runs and omits expired runs on every page.
 
 ## Automatic recovery closure
 
-Open a recovery window when a run becomes `unknown`, or when execution
-becomes terminal while its result or log closure is pending. Record
-`Run.recovery.deadline` from that commit time. A run with a confirmed live
-or queued execution has no open recovery window. When evidence resolves
-the run to running or queued, or normal delivery completes, clear the
-open window. `Run.recovery` is null until a window opens and whenever it
-has cleared normally.
+Expose a window in `Run.recovery` and `RunSummary.recovery` with its reason,
+UTC deadline and nullable closure time. A normally cleared window returns
+to null. Use the same configured duration for both cases below.
+
+### Unclaimed runs during worker outages
+
+Open a window with `reason: "worker_unavailable"` for each unassigned queued
+run when its pinned worker loses its live ready lease or the service commits
+a loss of readiness. A live ready lease still authorizes claims during a
+drain or while the worker waits for a free job slot. Base the deadline on
+the recorded lease expiry or the commit time of the explicit loss of claim
+authority. Use the configured recovery duration when recording that loss.
+Persist the deadline and use it after restart or delayed maintenance.
+Renewals or acquisitions that leave the worker unready preserve the window.
+
+If the worker becomes ready to claim before the deadline, clear the window
+and keep the original acceptance order. A later loss of readiness opens a
+new window. An explicit pre-assignment cancellation before the deadline
+clears the open window and finalizes normally.
+
+At or after the deadline, apply closure if the run is still queued and
+unassigned and its worker did not regain readiness before the deadline.
+Serialize the decision with lease readiness, claim and cancellation. Apply
+any due closure before allowing a claim or counting waiting runs for fresh
+admission, even when the worker returns after the deadline or maintenance
+has not yet run. Apply the same decision on a fresh authorized run read or
+listing snapshot. During an open window the run stays queued and keeps its
+version pin.
+
+For a due unclaimed run, use pre-assignment cancellation. In one commit,
+record `state: "cancelled"`, `cancellation: "confirmed"`, null `started_at`,
+the service finish time, closed empty logs and the finalized empty
+incomplete result. Stamp `recovery.closed_at` and record expiry and the
+audit event in that commit. Free the waiting place. A later worker cannot
+claim it. Keep the closure reason with the run through retention. Exact
+submission replays still return the original acceptance receipt.
+
+### Execution or delivery recovery
+
+Open a window with `reason: "execution_or_delivery"` when an assigned run
+becomes `unknown` or execution becomes terminal while its result or log
+closure is pending. Record `Run.recovery.deadline` from that commit time.
+A confirmed running or queued assignment has no open recovery window.
+When evidence resolves the run to running or queued, or normal delivery
+completes, clear the open window.
 
 While the window is open, extend the deadline from the service commit
 time of qualifying progress. This includes new authoritative evidence of

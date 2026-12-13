@@ -220,6 +220,16 @@ last evidenced execution state. Lee can retrieve any finalized files
 and committed logs through the recorded download deadline.
 [Run retention](../behaviour/retention.md)
 
+## Wait for a worker to return
+
+Lee's run was accepted just before the worker went offline. Nobody claimed
+it. `enumeray runs` shows it queued with a deadline for the worker to return.
+With a two-day recovery window, the same run can start when the author
+returns after overnight maintenance. If the worker stays unavailable
+through the deadline, `runs` reports that the run was cancelled before
+launch and shows how long its record will be retained.
+[Unclaimed run recovery](../behaviour/retention.md#unclaimed-runs-during-worker-outages)
+
 ## Recover results on another machine
 
 Lee loses the original workspace and signs in to the same service on a new

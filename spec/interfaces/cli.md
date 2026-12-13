@@ -231,7 +231,10 @@ Use [the run listing API](api.md#submit-list-inspect-cancel-and-follow) and
 read every page in newest-first order. Show each run's service ID, share name
 at submission, share reference, acceptance time, execution state and result
 availability. Show the recovery state and UTC recovery deadline when open,
-and the UTC download deadline when set. An empty list exits 0.
+and the UTC download deadline when set. For `worker_unavailable`, report
+that the run is waiting for the worker while recovery is open, or that it
+was cancelled before launch because the worker stayed unavailable after
+closure. An empty list exits 0.
 The command works from any directory and reads neither result files nor local
 workspace records.
 
@@ -248,6 +251,7 @@ For a run with an execution budget, show its deadline when recorded and
 report when the budget requested cancellation. Show the UTC recovery
 deadline while recovery is open. If recovery is closed,
 show that disposition and the recorded download deadline with the execution state.
+Use the same worker outage messages as [`runs`](#runs).
 
 `--watch` requires one accepted run. Emit its initial merged observation,
 then emit only revisions higher than the last emitted until terminal
@@ -278,7 +282,10 @@ Require one accepted run. Return the recorded cancellation and observed state. R
 For a workspace-local collection, require one accepted run. If execution is unfinished or the result is unfinalized, return 3 immediately unless `--wait` was supplied. Wait through unknown execution while observations remain available. Once terminal and finalized, a full collection verifies and installs every retained entry in `outputs/` and updates `run.json`, even after failure or cancellation. If recovery is closed and a finalized inventory exists, collect it while it is retained. For closed recovery with `result: null`, end any collection mode with exit 1 and the local error `recovery_closed` with `retryable: false`. Use the same rule in waiting submission. Reconcile retries against existing bytes. A file conflict exits 1 and preserves both the destination and resumable state.
 
 Store the pinned version's description in `run.json` as
-`observation.description`.
+`observation.description`. For an empty result from a closed
+`worker_unavailable` window, report the cancellation before launch in
+human collection output, including collection by run ID and waiting
+submission. Apply the normal exit status for an empty incomplete result.
 
 `--output DIR` additionally creates a separate export containing `DIR/outputs/` and `DIR/run.json`. The same conflict policy applies. A failed export preserves canonical collection. Repeating the command can complete the export. [Transfer rules](../behaviour/transfers.md)
 

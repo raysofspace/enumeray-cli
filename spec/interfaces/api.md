@@ -125,7 +125,8 @@ Redemption is atomic and single-use. After a lost reply the same account present
 Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Apply the current [input byte limit](../behaviour/transfers.md#input-byte-limit) and [waiting-run limit](../behaviour/runs.md#waiting-run-limit) in the same transaction before attaching files. Pin the version, worker, share display name, publisher identity, effective output byte limit, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
 For a valid fresh submission at the waiting-run limit return `409 queue_full` with
 `retryable: true`. The description's `online` field reports the lease's
-availability. The service checks waiting capacity at admission.
+availability. The service applies due [unclaimed run closures](../behaviour/retention.md#unclaimed-runs-during-worker-outages)
+before checking waiting capacity at admission.
 
 `GET /runs` requires `runs:read`. Bind the list to the authenticated account's
 immutable submitter ID in this service. Include only that account's retained
@@ -139,6 +140,7 @@ Each `RunSummary` includes the share reference and its display name at
 acceptance, the pinned version, the run ID, acceptance time, state,
 `result_ready`, recovery and the recorded retention deadline. `result_ready` is true exactly when
 the snapshot has a finalized result, including an empty or incomplete one.
+Apply due unclaimed run closures when taking a fresh listing snapshot.
 Use `GET /runs/{run_id}` for the current observation and manifest before
 collection. Listing is read-only and carries no input records or output
 manifests. The submitter rule still applies on every run and blob read.
@@ -196,7 +198,7 @@ All calls originate at the host. A signed-in owner obtains a worker credential. 
 1. Hold the exclusive host lock. Load the saved worker binding. Issue or renew its credential as the authenticated owner. Losing this response permits another issuance for the same worker. Token renewal changes neither the assignment nor the lease. A different worker ID fails `409 worker_bound`. Loss of the owner's authority fences the worker.
 2. Persist a fresh random UUID as `lease_id`. Acquire with `ready: false`. At most one unexpired generation exists per worker. Renew the same generation every 20 seconds. A successful renewal sets expiry 60 seconds after server commit. Serialize renewals and readiness changes. A different live generation conflicts. A closed or expired ID can never be reused.
 3. Before becoming ready, page through all assigned work and reconcile it with the local journal and [execution evidence](execution.md). Include scheduler jobs and work pinned to older versions. Read or repair existing assignments while recovering. Hold new claims and admission. Recover release digests and quarantine uncertain launches. If the lease is lost during normal service, reacquire from the beginning. During a drain, follow the shutdown protocol.
-4. Set `ready: true` under the same lease only when reconciliation is complete. A live ready lease permits claims of accepted work pinned to the worker. Fresh admissions and activations also require `draining: false`. Renew independently of long polls, execution and byte transfers. Releasing or losing the lease closes admission and fences future service writes. It never implicitly cancels jobs or reassigns them.
+4. Set `ready: true` under the same lease only when reconciliation is complete. A live ready lease permits claims of accepted work pinned to the worker. Fresh admissions and activations also require `draining: false`. Renew independently of long polls, execution and byte transfers. Releasing or losing the lease closes admission and fences future service writes. Loss of a live ready lease opens [recovery for unclaimed queued runs](../behaviour/retention.md#unclaimed-runs-during-worker-outages). The lease transition itself leaves existing assignments bound to their original execution.
 5. On shutdown [drain or detach](../behaviour/workers.md#draining-on-shutdown), then close the lease and preserve evidence. If release cannot reach the service, expiry supplies the bound. A restarted process uses a new generation after the prior one closes. A stale call returns `409 stale_lease`. Never rely on a client's clock or an old success response as launch permission.
 
 ### Inspect staged release reclamation
@@ -279,7 +281,7 @@ work pinned to an earlier version.
 
 ### Assignment and observation
 
-Claim serializes with pre-assignment cancellation. Select one eligible run in ascending `accepted_at, run_id` order and create one immutable `assignment_id`. Return that identity, the current `run`, immutable effective `submission`, release `digest`, execution `revision` and `next_offset`. Reinspect the assignment before acting on a recovered or repeated claim. A recovery-closed assignment cannot authorize a launch. The worker must check its binding, pinned digest and inputs, persist launch intent and reconcile any previous intent before deciding to launch. A lost claim or launcher reply grants no authority to launch twice.
+Claim serializes with pre-assignment cancellation and [unclaimed run closure](../behaviour/retention.md#unclaimed-runs-during-worker-outages). Apply due closure before selecting work. Select one eligible run in ascending `accepted_at, run_id` order and create one immutable `assignment_id`. Return that identity, the current `run`, immutable effective `submission`, release `digest`, execution `revision` and `next_offset`. Reinspect the assignment before acting on a recovered or repeated claim. A recovery-closed assignment cannot authorize a launch. The worker must check its binding, pinned digest and inputs, persist launch intent and reconcile any previous intent before deciding to launch. A lost claim or launcher reply grants no authority to launch twice.
 
 Start the assignment's worker revision at zero. An execution report uses the next consecutive worker revision. Accept an identical repeat as a read of current state. Reject a gap, changed history, conflicting terminal report or backward transition without trusted recovery evidence. State `queued` can also describe an assigned scheduler job awaiting start. `unknown` can resolve to confirmed queued, running or terminal evidence. Leave `started_at` null when a start cannot be established. For state-only external completion, use the first authoritative terminal observation as `finished_at` when no trustworthy end time is available. Service-generated uncertainty after a lease loss does not consume a worker revision. Fresh evidence resolving that uncertainty must advance the revision, even if the state matches the last worker report.
 

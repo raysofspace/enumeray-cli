@@ -1315,8 +1315,12 @@ components:
     RunRecovery:
       type: object
       additionalProperties: false
-      required: [deadline, closed_at]
+      required: [reason, deadline, closed_at]
       properties:
+        reason:
+          type: string
+          enum: [worker_unavailable, execution_or_delivery]
+          description: A worker outage before claim, or unresolved execution or delivery on an assignment.
         deadline:
           description: Recorded UTC deadline for the recovery window.
           $ref: '#/components/schemas/Timestamp'

@@ -735,7 +735,8 @@ admissions resume only below the new limit. Restart with
 `--max-queued unlimited` and observe null and ordinary admission. Reject
 invalid CLI values before mutation, verify an exact repeated acquisition
 after a lost reply and reject a stale generation's attempt to change the
-limit.
+limit. Exercise [worker outages before claim](#unclaimed-runs-during-worker-outages)
+with a full queue and verify that automatic cancellation releases the place.
 
 #### LG-01
 
@@ -904,10 +905,11 @@ configured retention duration and verify it takes effect for new deadlines.
 ### Automatic recovery closure
 
 1. Configure a two-hour recovery interval and a five-day retention interval
-   on a disposable service with a controlled clock. Confirm that a run
-   queued without an assignment and a run with confirmed `running`
-   have no recovery deadline. Expire the latter's worker lease at a known
-   commit time and require `unknown` with a deadline two hours later.
+   on a disposable service with a controlled clock. With a live ready lease,
+   confirm that an unassigned queued run and a run with confirmed `running`
+   have no recovery deadline. Expire the worker lease at a known time and
+   require `unknown` and `reason: "execution_or_delivery"` on the assigned
+   run, with a deadline two hours after recording the uncertainty.
 2. Exercise an exact replay, a lease renewal and status polls during that
    window. Check that they preserve the deadline. Commit new delivery
    progress before the deadline and require the new deadline two hours after
@@ -934,6 +936,38 @@ configured retention duration and verify it takes effect for new deadlines.
    delivery. Verify exact result bytes remain independently collectable.
    Changing the policy again preserves the recorded expiry. At expiry
    require `410 run_expired` and reclamation through normal cleanup.
+
+### Unclaimed runs during worker outages
+
+1. Configure two days for recovery and five days for retention. Leave a
+   run queued and unassigned with a live ready lease and all worker slots
+   occupied. Require no recovery deadline. Repeat under a live ready drain,
+   then release that lease and record the outage.
+2. With a separate run, let a ready lease expire at a known time and delay
+   maintenance. Require the queued observation to keep its version and show
+   `reason: "worker_unavailable"` with a deadline two days from the lease's
+   expiry. Acquire and renew an unready successor lease, restart the service
+   with a different recovery duration and require the first deadline to stay
+   fixed. Make the worker ready just before the deadline. Keep the run
+   unclaimed until after the old deadline and require the same queue order,
+   no recovery window and a later successful claim with the original pin.
+3. Race a due closure with readiness restoration and a claim using a
+   controlled clock. If readiness commits before the deadline, require
+   eligibility at the original queue position even when the first claim is
+   later. Repeat with readiness restored at the deadline. In either lock
+   order, including with maintenance paused during the claim, require one
+   automatic cancellation and audit entry, no assignment or launch, null
+   start time, a closed empty log and a finalized empty incomplete result.
+   Set expiry to five days from the closure commit. Require both timestamps
+   in the new observation revision. Check the original submission key still returns the queued
+   receipt. A late claim cannot select the cancelled run.
+4. Require the original submitter's fresh `runs` listing and local
+   `status` to explain that the worker stayed unavailable and the run never
+   started. Read the same reason via the API. Collect the verified empty
+   result by either collection mode and check that waiting submission
+   with `--require-success` exits 1 with `success_required`. Repeat an
+   ordinary pre-assignment cancellation before the outage deadline and
+   require the open window to clear.
 
 #### AP-01
 

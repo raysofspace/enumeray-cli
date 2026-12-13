@@ -43,13 +43,13 @@ new limit. With the limit unset, the usual admission rules apply.
 | From | Permitted next state | Evidence |
 | --- | --- | --- |
 | New receipt | `queued` | Acceptance committed. |
-| Unassigned `queued` | Assigned `queued` or `cancelled` | Claim or cancellation wins the same row lock. |
+| Unassigned `queued` | Assigned `queued` or `cancelled` | Claim, recipient cancellation and due outage closure serialize under the same run lock. |
 | Assigned `queued` | `running`, `unknown` or terminal | Observed start, uncertain launch or authoritative completion, including a fast job. |
 | `running` | `unknown` or terminal | Reliable observation lost or supervisor/accounting proves termination. |
 | `unknown` | Assigned `queued`, `running` or terminal | Positive evidence for the original assignment. Never automatically enqueue a new launch. |
 | `succeeded`, `failed`, `cancelled` | Same terminal state only | Exact replay is safe. A conflicting report fails. |
 
-Assignment and launch are distinct. A queued external job may already have a scheduler ID. Loss of lease makes the nonterminal state of assigned work unknown until fresh evidence arrives. An unassigned run stays queued and pinned. A transport failure at the recipient marks the local observation stale without modifying the server.
+Assignment and launch are distinct. A queued external job may already have a scheduler ID. Loss of lease makes the nonterminal state of assigned work unknown until fresh evidence arrives. Unassigned runs keep their pins through the [worker outage window](retention.md#unclaimed-runs-during-worker-outages). A transport failure at the recipient marks the local observation stale without modifying the server.
 
 Record `accepted_at` on admission, `started_at` when launch time is known, `finished_at` only on confirmed termination. Preserve an unknown start as null, including pre-start cancellation. Keep actual service, supervisor or scheduler times when established. For state-only hooks leave an unproven start null and persist the first authoritative terminal observation time as `finished_at` when the true finish is unavailable. Reuse that timestamp on retry. Clock differences do not authorize a state transition. The service orders worker reports by assignment revision. Replays preserve that revision and confirmed terminal outcomes.
 
@@ -102,7 +102,7 @@ outside the wire range fails atomically with a service integrity error.
 
 ## Cancellation
 
-* Before assignment, cancel atomically prevents any claim, records `confirmed` and `cancelled`, closes empty logs and finalizes `{"complete":false,"entries":[]}`. No worker contact is required.
+* Before assignment, recipient cancellation or [due outage closure](retention.md#unclaimed-runs-during-worker-outages) atomically prevents any claim, records `confirmed` and `cancelled`, closes empty logs and finalizes `{"complete":false,"entries":[]}`. Use the service commit time for the finish. No worker contact is required.
 * After assignment a supported request commits `requested` before attempting delivery. The worker reads it even after reconnect. If the worker proves launch has yet to occur, it suppresses launch and confirms cancellation. Otherwise use the [supervisor or external hook](../interfaces/execution.md). A delivery acknowledgement leaves the request pending.
 * An assigned external job without cancellation support exposes `unsupported` and rejects the action. Repeating a pending request is safe. Deliver only to the same verified live target. Unknown cannot be treated as stopped.
 * Confirmed cancellation yields `confirmed`. Success or failure winning a pending request yields `superseded`. Absent a request the disposition is `none` unless unsupported or an external cancellation is observed. Repeating a terminal cancellation returns the actual outcome. Waiting can therefore report success.
