@@ -142,6 +142,17 @@ def contracts():
         Validator.check_schema(schema)
         for example in schema.get("examples", []):
             validator(f"{API.as_uri()}#/components/schemas/{name}").validate(example)
+    lease_request = validator(f"{API.as_uri()}#/components/schemas/LeaseRequest")
+    acquisition = components["LeaseRequest"]["examples"][0]
+    for cap in (None, 0, 52428800, 2**40):
+        lease_request.validate(dict(acquisition, max_input_bytes=cap))
+    for cap in (-1, 0.5, True, "50MiB", 2**40 + 1):
+        require(not lease_request.is_valid(dict(acquisition, max_input_bytes=cap)),
+                f"Lease request schema accepted invalid input byte limit {cap!r}")
+    for incompatible in ({"ready": True}, {"draining": True}):
+        renewal = dict(acquisition, max_input_bytes=52428800, **incompatible)
+        require(not lease_request.is_valid(renewal),
+                "Lease request schema accepted an input byte limit outside acquisition")
     print(f"Checked {len(operations)} operations, {len(components)} API schemas and local references")
     return {path.name: validator(path.as_uri()) for path in schemas}, components
 

@@ -9,7 +9,7 @@ enumeray [-C DIR] [--json] COMMAND
 enumeray [-h | --help | --version]
 
 share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT]
-      [--max-queued LIMIT] [--drain-on-stop]
+      [--max-queued LIMIT] [--max-input-bytes LIMIT] [--drain-on-stop]
 shares
 describe SHARE
 init SHARE [PATH]
@@ -71,6 +71,15 @@ ordinary restart uses the last committed limit. Report the effective limit
 with the share's ready announcement. See the [admission rules](../behaviour/runs.md#waiting-run-limit)
 and [lease configuration](api.md#configure-the-waiting-run-limit).
 
+`--max-input-bytes LIMIT` caps total input file bytes per run for the bound
+share. Use ASCII decimal digits for an integer from 0 through
+1,099,511,627,776, or the literal `default` to restore the 1 TiB service
+ceiling. Invalid values exit 2 before local or service changes. Restart
+with the flag to set or clear the saved cap. An ordinary restart uses
+the last committed setting. Report the effective cap with the share's
+ready announcement. See [input byte limits](../behaviour/transfers.md#input-byte-limit)
+and [lease configuration](api.md#configure-the-input-byte-limit).
+
 When an output cap causes omissions, show the [output limit warning](../behaviour/transfers.md#apply-aggregate-output-limits) on the author's diagnostic stream. Use stderr in human and JSON modes. See the [author guidance](../examples/README.md#output-limits-for-shared-programs).
 
 With `--drain-on-stop`, the first Ctrl+C while serving an active version
@@ -95,7 +104,7 @@ directory. An empty list exits 0.
 
 ### describe
 
-Read the current authorized description including reference, version, name, availability, cancellation capability, parameters, defaults, required slots and declared outputs. Show the publisher's verified email in human output. The JSON description includes the publisher's account ID and verified email. Show the version's [recipient guidance](publication.md#recipient-guidance) from `description`. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
+Read the current authorized description including reference, version, name, availability, cancellation capability, parameters, defaults, required slots, declared outputs and the effective input byte limit. Show the publisher's verified email and the total input file byte limit per run in human output. The JSON description includes the publisher's account ID and verified email. Show the version's [recipient guidance](publication.md#recipient-guidance) from `description`. Works offline with respect to the worker while the service is reachable. Requires prior redemption or ownership. Never expose source, hooks, host paths or secret settings.
 
 ### init
 
@@ -125,7 +134,9 @@ A fresh submission uses explicit `SHARE` or the saved workspace default. If both
    implicit root means empty inputs. An explicit missing directory is invalid.
    Parse optional `parameters.json` as a JSON object.
 4. Apply repeated `--set KEY=JSON` in argument order, splitting only at the first equals sign. Each value is one JSON scalar. Last assignment to a declared key wins. Example `--set 'label="trial A"'`. Apply missing defaults, reject unknowns and validate the [effective inputs](inputs-outputs.md).
-5. Reserve a fresh ID and optional `--name` alias, freeze the effective bytes and save transfer state. In human mode, report the local reference and the verified publisher email from the description used for this submission on stderr. Explain that inputs pass through the service to that publisher's worker. Flush the notice before the first upload request, or before submission when there are no files. Upload only the snapshot. Persist the exact request and retry key before asking for acceptance.
+   Preflight the complete file inventory against the description's
+   `max_input_bytes` using [the input limit rules](../behaviour/transfers.md#input-byte-limit).
+5. Reserve a fresh ID and optional `--name` alias, freeze the effective bytes and save transfer state. In human mode, report the local reference and the verified publisher email from the description used for this submission on stderr. Explain that inputs pass through the service to that publisher's worker. Flush the notice before the first upload request, or before submission when there are no files. Recheck counted bytes in the frozen inventory before any upload. Upload only the snapshot. Persist the exact request and retry key before asking for acceptance.
 6. Save the receipt and print the local ID, alias, run path, server ID and selected version. Default completion is acceptance. `--wait` continues as `collect RUN --wait` and returns its result, including partial files.
 
 Bind the fresh request to the selected version. At admission the service
@@ -137,7 +148,12 @@ prepared request and snapshot for `submit --resume RUN`. For `queue_full`,
 report that the waiting queue is full and exit 1 immediately, including with
 `--wait`. In JSON emit one `error` with `queue_full`, `retryable: true`, the
 service request ID and the local reference. Use the same behavior if a
-resumed submission is refused. See [run admission](../behaviour/runs.md#admission).
+resumed submission is refused. If the service refuses the run for exceeding
+the current input byte limit, report its `limit_exceeded` error and the saved
+local reference, and exit 1. Preserve the prepared request, frozen inputs
+and upload references. An explicit resume can retry the same request after
+the limit is raised. Use a fresh submission for edited inputs. See
+[run admission](../behaviour/runs.md#admission).
 
 After an interruption during preparation, use `status` to locate the durable bundle. If no freeze committed, start a new submission. `submit --resume RUN` reopens the existing record. Resume accepts `--wait` with optional `--require-success` and `--wait-timeout`, and global options. Validate the frozen bytes, resume transfers and retry the exact saved request if necessary. A receipt already on disk skips submission. If the receipt is missing and acceptance may have committed, replay the saved request and key before any availability check. A finalized local collection can be verified again. Each fresh run uses a new identity. [Recovery](../behaviour/recovery.md)
 
@@ -152,8 +168,9 @@ conflicting flags with exit 2 before reading inputs or changing state.
 Read `parameters.json` and compute the [effective parameters](inputs-outputs.md#effective-values)
 in memory as for a fresh submission. Check the selected input root and
 inventory using the same [safe traversal and slot rules](../behaviour/transfers.md#freeze-before-sending).
-Apply the [per-file and inventory limits](../behaviour/transfers.md#limit-checks)
-to metadata from safely opened entries. The author program checks the data
+Apply the [per-file and inventory limits](../behaviour/transfers.md#limit-checks),
+including the description's `max_input_bytes`, to metadata from safely
+opened entries. The author program checks the data
 contents when it runs.
 
 Exit 0 when the checks pass. Report the share, checked version and availability
@@ -303,7 +320,7 @@ Every record has `command` (command words separated by spaces), `event` and `dat
 
 | Command or event | Required data |
 | --- | --- |
-| `share` live | `ready` with `share, version_id, name, online, max_queued` when first available and again when a different version becomes active. A null `max_queued` uses the ordinary admission rules. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
+| `share` live | `ready` with `share, version_id, name, online, max_queued, max_input_bytes` when first available and again when a different version becomes active. A null `max_queued` uses the ordinary admission rules. `invited` with `share, path, expires_at` when requested. `availability` with `share, online` on change, including `online: false` on confirmed drain. After a successful drain, final `result` with `share, drained: true`. |
 | `shares` | `shares` array of `ShareSummary` values in display order. |
 | `describe` | The authorized share description from the service. |
 | `init` | `share, path, created, preserved, missing`. Last three are arrays of relative paths or parameter keys. |

@@ -447,7 +447,9 @@ before input traversal. Combining validation mode with `--wait` or
 
 After a successful check, remove a required input and reopen the same version
 for submission. A fresh submit rechecks the input and fails before uploading
-or accepting a run.
+or accepting a run. With a described input byte limit, repeat the read-only
+check with an inventory one byte over it. Require exit 2 and
+`limit_exceeded` with no workspace changes or upload reservations.
 
 #### CL-08
 
@@ -740,6 +742,34 @@ entry count or total byte limit to run admission and to result finalization.
 Require `413 limit_exceeded` with no accepted run or finalized result for
 the rejected request and zero new blob attachments. Verify that previously
 accepted records and their attachments remain intact.
+
+Configure a small input byte limit on an authorized fixture share and
+verify the effective byte value in `describe` and the author's ready
+event. Give it two individually valid files with identical bytes at
+distinct paths. Accept at the exact combined total. Lower the cap by
+one byte and require the same files to be refused before upload. For an
+authenticated API submission using independently verified files, require
+`413 limit_exceeded` and no accepted run or attachments.
+
+Restore the cap and pause a new prepared CLI submission after verified
+uploads. Restart the worker with a cap below its total and make the same
+version ready. Release the
+held submission and require the service error, the saved local reference
+and unchanged frozen inputs and request key. Replay a run accepted before
+the reduction and require its original receipt. Restore the cap, then
+resume the refused request and require one accepted run using the original
+verified uploads.
+
+Interrupt submission after an upload reservation and before posting the
+acceptance request. Lower the cap and resume the frozen run. Require local
+refusal before sending another part or reservation and preserve its frozen
+identity.
+
+Repeat an acquisition after a lost reply. Verify the cap survives an
+ordinary restart and reject changes requested under a stale generation.
+With a zero-byte cap, allow an inventory of empty files and reject
+a file containing one byte. Restart with `--max-input-bytes default`
+and require the 1 TiB effective limit.
 
 #### IO-04
 

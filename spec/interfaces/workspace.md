@@ -22,9 +22,10 @@ The private [state base](configuration.md) holds `workers/<worker_id>/` with an 
 
 Private worker state also records the saved `max_parallel` count for the bound share. Write the count atomically under the worker lock. See [parallel job limit](../behaviour/workers.md#parallel-job-limit) for recovery and defaults.
 
-The service saves the share's waiting-run limit. Persist the exact lease
-acquisition request in the existing lease journal, including any
-`max_queued` setting and lease ID, before sending it. See [lease configuration](api.md#configure-the-waiting-run-limit).
+The service saves the share's waiting-run and input byte limits. Persist
+the exact lease acquisition request in the existing lease journal before
+sending it. Include the lease ID and any `max_queued` or `max_input_bytes`
+setting. See [lease configuration](api.md#configure-the-input-byte-limit).
 
 ## Recipient workspace
 

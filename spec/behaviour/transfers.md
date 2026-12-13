@@ -45,6 +45,33 @@ previous accepted state and identifies the exceeded limit without disclosing
 other users' usage. See the [transfer protocol](../interfaces/api.md#transfer-protocol)
 for the caps and failure response.
 
+### Input byte limit
+
+The share's effective total input file limit is `Description.max_input_bytes`.
+It defaults to 1 TiB. The author can set a lower cap with
+[`share --max-input-bytes`](../interfaces/cli.md#share). Count file bytes at each
+input path. Directories and the separately bounded parameter object supply no
+file bytes. A zero-byte cap admits inventories containing only zero-byte
+files and directories, subject to the normal declarations and entry limit.
+
+For fresh `submit` and `submit --validate-only`, preflight the complete safely
+enumerated inventory using the described cap. Bound copying and recheck
+the frozen byte total for submission before reserving uploads. Exceeding
+the cap locally exits 2 with non-retryable `limit_exceeded`, the total bytes
+found and the allowed bytes. A local rejection creates no new upload
+reservation or accepted run.
+
+On resume, resolve any uncertain acceptance before checking the cap. If
+additional uploading is necessary, read a fresh authorized description
+and apply the cap to the frozen inventory before sending more bytes.
+Preserve the local reference, frozen files and original key on refusal.
+
+For fresh acceptance, the service sums lengths from the verified input
+inventory and compares the total with the current share cap under the
+admission lock. An oversized request receives `413 limit_exceeded` with
+`retryable: false`, the submitted total and the allowed bytes. Commit no
+attachments or run. Prepared input reservations keep their normal lifetimes.
+
 ## Worker staging and publication
 
 Verify the entire assigned input tree and recreate effective `parameters.json` before making the workspace visible. Create directories in parent-first order. Stage downloads and journals outside the data roots. No hidden control files may appear in program inputs or exports.

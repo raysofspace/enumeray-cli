@@ -113,6 +113,19 @@ runs or its submitter cancels it, the service can admit another run.
 An ordinary restart keeps the limit. To remove it, restart with
 `--max-queued unlimited`.
 
+## Cap input size for a share
+
+The author of a CSV checker sets a 50 MiB total input file limit per run.
+
+```sh
+enumeray share . --max-input-bytes 52428800
+```
+
+A recipient sees the limit in `describe`. If the selected files exceed it,
+`submit` reports the total and limit before uploading. The service checks
+its current limit when accepting each run. An ordinary restart keeps the
+cap. Restart with `--max-input-bytes default` to use the service ceiling.
+
 ## Finish queued work before maintenance
 
 The author opts in when starting the worker.

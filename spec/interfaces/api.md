@@ -120,8 +120,8 @@ Redemption is atomic and single-use. After a lost reply the same account present
 | `POST /runs/{run_id}/cancel` | Empty → `200 Run` | Atomically request cancellation or return its current disposition. |
 | `GET /runs/{run_id}/logs` | `cursor`, `limit`, `stream`, `wait` → `200 LogPage` | Ordered history or bounded long poll. |
 
-Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Apply the [share's waiting-run limit](../behaviour/runs.md#waiting-run-limit) in the same transaction. Pin the version, worker, share display name, publisher identity, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
-For a valid fresh submission at the limit return `409 queue_full` with
+Validate required parameters, materialize missing defaults and enforce [the closed declarations and inventory](inputs-outputs.md). Bind every file to the caller, share, version, byte count and hash. Within the acceptance transaction recheck the owner or active grant, exact active version, ready unexpired worker lease with `draining: false` and verified object availability. Apply the current [input byte limit](../behaviour/transfers.md#input-byte-limit) and [waiting-run limit](../behaviour/runs.md#waiting-run-limit) in the same transaction before attaching files. Pin the version, worker, share display name, publisher identity, parameters and blob references before acknowledging. The initial receipt has `state: "queued"` even if execution has since completed.
+For a valid fresh submission at the waiting-run limit return `409 queue_full` with
 `retryable: true`. The description's `online` field reports the lease's
 availability. The service checks waiting capacity at admission.
 
@@ -224,6 +224,24 @@ generation returns `409 invalid_transition` with `retryable: false`.
 Renew and change readiness with `max_queued` omitted after acquisition
 is confirmed. Closing a lease preserves the share's saved limit.
 A closed or expired generation returns `409 stale_lease`.
+
+### Configure the input byte limit
+
+The bound worker sets `max_input_bytes` on lease acquisition with
+`ready: false` and the drain flag omitted. Use an integer in bytes from
+zero through 1 TiB. Explicit null restores the 1 TiB default. Omission
+uses the saved setting, initially null. Save the setting on the share,
+independently of the active version. Use the same acquisition, fencing
+and matching replay rules as for the [waiting-run limit](#configure-the-waiting-run-limit).
+For replay compare the requested override with the saved setting, including
+null. Both settings can be supplied in the same acquisition and commit
+together with the new lease. Normal renewals omit both settings.
+
+Return the effective numeric limit in `Lease.max_input_bytes` and in
+every authorized `Description.max_input_bytes`. Read the cap with the
+current share facts used by the description, including when the share
+is offline. Accepted runs keep their original inputs and receipt
+when the cap changes.
 
 ### Close admission for a drain
 
