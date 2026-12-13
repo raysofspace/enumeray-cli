@@ -8,6 +8,27 @@ servers:
   - url: /api/v2
 paths:
   /me:
+    put:
+      operationId: provisionAccount
+      summary: Create or synchronize the verified caller's account
+      description: Use the configured issuer's verified user access token. Bootstrap or synchronize the account
+        by issuer and subject. Repeated requests preserve its UUID. A disabled account cannot sign in.
+      tags: [Identity]
+      x-user-scopes: []
+      security:
+        - {User: []}
+      responses:
+        '201':
+          description: The caller's verified account was created.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Account'}
+        '200':
+          description: The existing account, current verified email and effective scopes.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Account'}
+        default: {$ref: '#/components/responses/Failure'}
     get:
       operationId: getAccount
       summary: Resolve the signed-in account
@@ -704,8 +725,8 @@ components:
     User:
       type: http
       scheme: bearer
-      description: OIDC access token with the operation’s x-user-scopes. The issuer, audience and device client
-        are configured per deployment.
+      description: Signed JWT user access token with the operation’s x-user-scopes and issuer-verified email.
+        The issuer, exact service audience and public device client are configured per deployment.
     Worker:
       type: http
       scheme: bearer

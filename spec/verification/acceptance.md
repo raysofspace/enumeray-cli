@@ -153,7 +153,27 @@ with the same expected count.
 
 **[Authenticate a user](../interfaces/configuration.md)**
 
-Sign in two subjects on one issuer. Refresh the first token during a transfer. Identity and retry key survive. Logout clears local access. A token with the wrong audience and an invitation pointing to another origin cause zero mutations.
+Start with two eligible issuer subjects and no service accounts. An unknown
+account's `GET /me` cannot create it. Lose the first `PUT /me` reply and
+repeat, including a concurrent first sign-in for the same subject. Require
+one account UUID, one creation and a read-only `GET /me` returning that
+account. The second subject creates a distinct account and redeems an invitation
+after sign-in. Exercise the normal account endpoint in M1 with the disposable
+issuer and the full device flow in M2.
+
+Refresh an access token during a transfer. Interrupt after saving the rotated
+pair but before account synchronization. Resume with that pair, confirm the
+original account and preserve the request key. Check that the issuer detects
+reuse of a replaced refresh token. Logout clears local access. Reject an
+unverified email, an ID token, a worker token, a wrong audience or an invitation
+pointing to another origin without an account or resource mutation.
+
+Change the first subject's verified email and synchronize it with a newer
+access token. Require the same UUID, ownership, grants and accepted runs.
+Try an old token carrying the previous email and a fresh token for another
+subject claiming the same normalized email. Neither can change the account or
+obtain its access. Disable the first account and retry sign-in with an otherwise
+valid new token. Require denial and preserve the disabled binding.
 
 #### SH-01
 
@@ -379,7 +399,13 @@ Use the [first run from raw readings](#first-run-from-raw-readings) to verify th
 
 **[Select a workspace and resolve aliases](../interfaces/workspace.md#identity)**
 
-Use -C, freeze two runs within one millisecond and race two equal aliases with different case. Exactly one claimant wins the alias. List in directory order, remove the disposable index and rebuild it. Omitted single-run targets with zero or several runs return 2.
+Use `-C ./case` from the parent and compare with the absolute `-C` path.
+Require other relative arguments to resolve from `case` in both cases.
+Reject relative `ENUMERAY_CONFIG` and `ENUMERAY_SHARE_PYTHON` overrides when
+the respective setting is used. Freeze two runs within one millisecond and
+race two equal aliases with different case. Exactly one claimant wins the
+alias. List in directory order, remove the disposable index and rebuild it.
+Omitted single-run targets with zero or several runs return 2.
 
 #### CL-03
 
@@ -894,6 +920,18 @@ Split arbitrary bytes across streams and pages. Drop the append reply and discon
 Exercise cursor recovery without a workspace in the
 [service ID case](#logs-and-cancellation-from-another-machine).
 
+Direct one stream to a terminal and the other to a pipe. Include terminal
+controls, invalid UTF-8 and a multibyte character split across two records.
+Require visible escapes only on the terminal, byte-identical pipe output
+and exact base64 in JSON. Verify the same terminal escaping for a published
+description while preserving its line breaks. With a small test spool
+budget, fetch many small records across pages. Check one complete finite
+JSON record when they fit and exactly one `log_output_too_large` error
+when they do not. Inject a page failure and an interruption before stdout
+and verify there is no partial result or named spool file left. Fetch the
+same oversized history through `logs --follow --json` and compare the
+record bytes and final event.
+
 ### Files and protocol
 
 #### IO-01
@@ -917,10 +955,15 @@ Exercise the transfer boundary matrix. Drop reservation, part and completion rep
 Give the CLI valid declared inputs whose combined entry count or byte total
 exceeds the per-run cap. Require refusal before any upload reservation. Use
 synthetic metadata for upper byte limits and keep each file within its
-individual cap in the aggregate cases. Lower the disposable site's storage
-quota and try to reserve an individually valid file that cannot fit. Require
-`413 limit_exceeded` before an upload reservation or storage allocation is
-created.
+individual cap in the aggregate cases. Lower the disposable site's hard
+storage budget and try to reserve an individually valid file larger than
+that budget. Require `413 limit_exceeded` before a reservation or storage
+allocation is created. Race two legal reservations for the last available
+bytes. One commits and one returns retryable `503 unavailable` with
+`Retry-After`. Verify that verification and attachment do not double-charge
+or free the original reservation. Release space through automatic expiry
+and confirmed cleanup, then retry the refused operation with its original
+key and require one reservation.
 
 Using the authenticated API directly, send an inventory exceeding the
 entry count or total byte limit to run admission and to result finalization.
@@ -1139,6 +1182,27 @@ configured retention duration and verify it takes effect for new deadlines.
 
 Validate all operation examples and responses against OpenAPI. For every operation exercise the allowed principal, an unauthorized principal and malformed input. Test unknown fields, wrong scopes, expired cursors, invalid ranges, retry hints and error redaction. Reject unsupported API majors without mutation.
 
+Use low disposable rate and bulk concurrency limits. Race requests from
+the same account across service instances and prove the configured budgets
+apply to the whole deployment. Check `429` for rate pressure and `503` for
+bulk concurrency pressure, both with `Retry-After`. Renew a live worker
+lease during the test without waiting for a bulk transfer slot. Finish an
+in-flight transfer and verify an exact retry can proceed without operator
+action.
+
+### Restore a service backup
+
+For [IO-06](#io-06), create an isolated backup with an accepted queued pin
+and an upload whose completion reply was lost. After the backup, revoke an
+invitation, accept work with a saved key and expire a retained run. Restore
+against the later recovery checkpoint while the service is fenced. Require
+the restored pin, one verified upload under its original identity, denial
+for the revoked invitation, and the original acceptance receipt on replay.
+Verify expiry and its tombstone survive, old leases cannot write and no
+replay creates a second run or launch. Make part of the authority history
+unavailable in a separate attempt. Require the restore verifier to report
+the evidence gap and leave the deployment fenced.
+
 ## Exit criteria
 
 Record core and external execution qualification separately for the exact
@@ -1154,8 +1218,9 @@ Run the [seven direct examples](../examples/README.md) through the paired
 product. Cover every catalogue case for private sharing, direct execution,
 transfers, recovery and the shared HTTP contract. Apply the
 [storage boundary cases](../behaviour/transfers.md#boundary-cases) and all
-relevant failure and authorization cases. External-only cases
-[EX-04](#ex-04) and [EX-05](#ex-05) belong to external qualification.
+relevant failure and authorization cases. Include the
+[service backup restore drill](#restore-a-service-backup) for IO-06.
+External-only cases [EX-04](#ex-04) and [EX-05](#ex-05) belong to external qualification.
 A failing or blocked core case holds core qualification open.
 
 ### External execution qualification

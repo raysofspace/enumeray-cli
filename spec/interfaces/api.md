@@ -11,7 +11,15 @@ The [OpenAPI 3.1 contract](openapi.yaml) defines every request, response, parame
 
 ## Principals and scopes
 
-[Sign-in](configuration.md#session-protocol) uses the configured OIDC issuer. Device authorization, refresh and issuer revocation happen there. The service validates signature, issuer, service audience, time bounds, subject and active account on every user call. `GET /me` returns the account UUID, verified email and effective application scopes. All other user operations require the scopes named in `x-user-scopes` and the resource checks below. Each alternative in OpenAPI `security` is a separate authentication mechanism.
+[Sign-in](configuration.md#session-protocol) uses the configured OIDC issuer.
+Device authorization, refresh and issuer revocation happen there. The service
+validates the [issuer profile](configuration.md#issuer-requirements), including
+token type, signature, issuer, service audience, time bounds, client ID,
+subject and verified email. Reads and resource mutations require the
+matching enabled account and its current verified address. Apply the
+bootstrap and synchronization rules below to `PUT /me`. Require the scopes
+named in `x-user-scopes` and the resource checks below.
+Each alternative in OpenAPI `security` is a separate authentication mechanism.
 
 | Principal | Scope | Authorized operations and resource boundary |
 | --- | --- | --- |
@@ -22,6 +30,31 @@ The [OpenAPI 3.1 contract](openapi.yaml) defines every request, response, parame
 | Bound worker | `Worker` scheme | Lease, claim and reconcile work for exactly one share. Read assigned inputs and upload logs and outputs under that assignment. Check staged-release reclamation for the bound share. |
 
 The worker uses a short-lived `enumeray-worker` audience credential, never the owner's bearer. A worker ID alone grants nothing. Worker tokens cannot access user or management operations. User tokens cannot call `/worker/*`. Shared file endpoints authorize the relevant user scope **or** a worker token and the active `X-Lease-Id`. Recheck resource ownership on each part, continuation and download. A share owner has no general HTTP access to recipients' run records. The author's machine necessarily sees the work it executes.
+
+### Self-service account
+
+| Method and path | Request and successful response | Required effect |
+| --- | --- | --- |
+| `PUT /me` | Empty → `201 Account` or `200 Account` | Create the eligible issuer subject's account or synchronize its verified address. Return the same account UUID on repeat. |
+| `GET /me` | Empty → `200 Account` | Read the enabled account UUID, current verified email and effective scopes. |
+
+Only `PUT /me` can bootstrap a missing account using a valid user access
+token. The service assigns the account UUID once under the unique
+`(issuer, subject)` binding. It obtains the normalized address from the
+verified access token using the [mailbox rules](#invitations). All eligible
+subjects can create their own account. Share access still requires ownership
+or a grant.
+
+Under the account lock, save the verified address and its token issuance
+time (`iat`). Advance that timestamp on a newer valid observation, including
+an unchanged address. Reject a different address from an older or equally
+recent token. An older token with the current address may return the account
+without changing it. An address already bound to another enabled account
+fails without changing either account. Respond with `403 forbidden` and a
+sign-in or verified-address recovery message, without disclosing any other
+account. An explicitly disabled account fails every user call, including
+`PUT /me`. Repeated or concurrent sign-ins produce one UUID. Synchronizing
+email keeps the same ownership, grants and retained-run authorization.
 
 ## Publish and grant access
 
@@ -422,6 +455,17 @@ cancellation and terminal evidence rules govern the final disposition.
 | `GET /blobs/{blob_id}` | Optional `Range` → `200` or `206` octets | Deliver immutable input bytes to the assigned worker or finalized result bytes to the submitter. |
 
 1. Select an `input` target with `share, version_id` under an authorized submitter or an `output` target with `run_id, assignment_id` under the assigned worker. Scope each reservation to that principal and target. Verify access again before attachment. A matching checksum does not grant access to another caller's object.
+
+   A fresh reservation for a file exceeding its applicable hard cap returns
+   `413 limit_exceeded` with the effective bound and no reservation. If a legal reservation
+   temporarily cannot fit in the account or deployment storage budget,
+   return retryable `503 unavailable` with `Retry-After` and create no
+   reservation. Apply the same retryable response to temporary bulk
+   concurrency pressure. For request-rate throttling return `429 rate_limited`
+   with `Retry-After`. Keep the saved work and retry the original operation
+   under the [retry policy](../behaviour/recovery.md#retry-policy). Diagnostics
+   identify the applicable policy and next action without revealing other
+   accounts' usage.
 2. Use fixed 16 MiB parts, numbered 1–10,000. The final part contains exactly the remaining bytes. Empty files have zero parts and still require completion. Enforce at most 167,772,160,000 bytes per file, 10,000 entries including directories and 1 TiB per direction per run. Parts can arrive out of order. Verify each length and SHA-256 before acknowledging. Repeating identical bytes is safe. Conflicts return `409 part_conflict`. Check the per-file bound and quota at reservation and the full inventory limits at run admission or result finalization. A bound exceeded at these stages returns `413 limit_exceeded`. The worker applies [aggregate output selection](../behaviour/transfers.md#apply-aggregate-output-limits) before proposing a manifest. Result finalization atomically checks the complete submitted inventory against the run's recorded output byte limit before making any attachments. See the [limit checks](../behaviour/transfers.md#limit-checks).
 3. On completion reject missing parts, freeze the set and verify the full object size and SHA-256. A mismatch fails `422 digest_mismatch`, invalidates the corrupt payload and permits a fresh transfer against the same immutable reservation. Polling a failed verification returns that error. Repeat completion safely after any lost reply. Open transfers expire after 24 hours of inactivity. Only committed part writes extend that window. Verified unattached blobs expire seven days after verification. An attached object follows its run's retention.
 4. For an ambiguous submission, replay `POST /runs` first. A committed request wins even after the initial upload expiry. On `410 blob_expired` with no acceptance, reserve a new upload using a fresh transfer key and `restore_blob_id` for the retained reservation. Require the exact owner, target, size and digest. Reject an attached or mismatched reservation. Restore the original blob ID, verify the frozen bytes again and retry the unchanged run request. An expired upload ID alone does not establish run failure.

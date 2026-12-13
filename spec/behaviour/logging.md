@@ -8,4 +8,28 @@ A finite reader drains through the bounded snapshot. A follower drains that hist
 
 Execution status is independent of text in a log. `status --watch` reports changes in the Run observation. A printed “done” message cannot signal success. End the watch on confirmed termination or recovery closure. End following when the service reports that the available log history is closed and drained. A run cancelled before assignment has an immediately closed empty log.
 
-Treat program output as untrusted bytes. In JSON use base64 and keep stream identity. Never interpret escape sequences as diagnostic commands or parse log text into execution decisions. Any explicitly logged program data is visible to the submitter. Keep site diagnostics and the worker's own credential handling out of the captured descriptors.
+Treat program output as untrusted bytes. Never parse log text into execution
+decisions. Explicitly logged program data is visible to the submitter. Keep
+site diagnostics and worker credentials out of the captured descriptors.
+
+## Rendering and bounded JSON
+
+Choose rendering separately for each destination descriptor. Write exact
+log bytes to redirected output. On terminal destinations, render controls
+visibly in logs and untrusted human-readable text, including published
+descriptions and service messages. Preserve line feeds and tabs. Escape
+the other C0 and C1 characters, DEL and Unicode bidirectional controls.
+Display each invalid UTF-8 byte as `\xNN`. Process UTF-8 across record
+boundaries within the same stream. JSON represents log records as base64
+with their original stream identity.
+
+For finite `logs --json`, serialize pages incrementally into a user-private
+temporary file on local storage. Open it exclusively and unlink it before
+writing. Buffer at most one page in memory. Emit the complete result and
+its LF only after the snapshot is fully serialized. Cap the spool at
+1 GiB of serialized bytes, including framing. If the result would exceed
+that budget, emit one `log_output_too_large` error, `retryable: false`,
+and exit 1. Suggest `logs --follow --json` with the same run and stream
+selection, which streams JSON Lines and ends after retained history closes.
+Disk or transport failure before output uses the ordinary single-error
+contract. Close temporary storage on completion, failure or interruption.
