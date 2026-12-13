@@ -4,8 +4,10 @@ use crate::{Error, Result};
 use rustix::fs::{FileType, Mode, Stat};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -433,16 +435,11 @@ impl Runtime {
         let name = format!("python{requested}");
         let runtime = if let Some(target) = target {
             let path = python_path(&name)?;
-            let sha256 = python_digest(&path)?;
             let private = target.mkdir(".enumeray")?;
-            let version = python_version(&path, requested, &private)?;
-            if python_digest(&path)? != sha256 {
-                return Err(Error::local(
-                    "The Python interpreter changed during verification",
-                ));
-            }
+            let image = PythonImage::open(&path, &private)?;
+            let version = python_version(&image, &path, requested, &private)?;
             let identity =
-                json!({"kind": "python", "name": name, "version": version, "sha256": sha256});
+                json!({"kind": "python", "name": name, "version": version, "sha256": image.sha256});
             let absolute = path
                 .to_str()
                 .ok_or_else(|| Error::invalid("The Python path is not UTF-8"))?;
@@ -480,26 +477,42 @@ impl Runtime {
 
     fn verify(&self) -> Result<()> {
         if let Self::Python { path, identity } = self
-            && python_digest(path)? != identity["sha256"]
+            && read_python(path, io::sink())?.1 != identity["sha256"]
         {
-            return Err(Error::local(
-                "The pinned Python interpreter changed. Restore the recorded runtime.",
-            ));
+            return Err(runtime_changed());
         }
         Ok(())
     }
 
-    pub fn command(&self, script: &Path) -> Result<Command> {
-        self.verify()?;
-        Ok(match self {
-            Self::Executable => Command::new(script),
-            Self::Python { path, .. } => {
-                let mut command = Command::new(path);
+    pub fn command(&self, script: &Path, private: &Dir) -> Result<Program> {
+        match self {
+            Self::Executable => Ok(Program {
+                command: Command::new(script),
+                _image: None,
+            }),
+            Self::Python { path, identity } => {
+                let image = PythonImage::open(path, private)?;
+                if image.sha256 != identity["sha256"] {
+                    return Err(runtime_changed());
+                }
+                let mut command = image.command(path);
                 command.arg("-B").arg(script);
-                command
+                Ok(Program {
+                    command,
+                    _image: Some(image),
+                })
             }
-        })
+        }
     }
+}
+
+pub struct Program {
+    pub command: Command,
+    _image: Option<PythonImage>,
+}
+
+fn runtime_changed() -> Error {
+    Error::local("The pinned Python interpreter changed. Restore the recorded runtime.")
 }
 
 fn python_path(name: &str) -> Result<PathBuf> {
@@ -534,14 +547,14 @@ fn python_path(name: &str) -> Result<PathBuf> {
         .map_err(|_| Error::invalid("The requested Python interpreter does not exist"))
 }
 
-fn python_digest(path: &Path) -> Result<String> {
+fn read_python(path: &Path, target: impl Write) -> Result<(File, String)> {
     use rustix::fs::{FileType, OFlags};
     if !path.is_absolute() || path.canonicalize().ok().as_deref() != Some(path) {
         return Err(Error::local(
             "The pinned Python interpreter path is unavailable or changed",
         ));
     }
-    let source = rustix::fs::open(
+    let mut source = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
@@ -559,22 +572,96 @@ fn python_digest(path: &Path) -> Result<String> {
     }
     let accepted = u64::try_from(before.st_size)
         .map_err(|_| Error::invalid("Invalid Python interpreter size"))?;
-    let (size, sha256) = copy_hashed(source.take(accepted.saturating_add(1)), io::sink())?;
-    let after = rustix::fs::lstat(path).map_err(|_| {
-        Error::local("The pinned Python interpreter disappeared during verification")
-    })?;
-    if size != accepted || !same_file(&before, &after) {
-        return Err(Error::local(
-            "The pinned Python interpreter changed during verification",
-        ));
+    let (size, sha256) = copy_hashed((&mut source).take(accepted.saturating_add(1)), target)?;
+    let handle = rustix::fs::fstat(&source).map_err(|_| runtime_changed())?;
+    let current = rustix::fs::lstat(path).map_err(|_| runtime_changed())?;
+    if size != accepted || !same_file(&before, &handle) || !same_file(&before, &current) {
+        return Err(runtime_changed());
     }
-    Ok(sha256)
+    Ok((source, sha256))
 }
 
-fn python_version(path: &Path, requested: &str, private: &Dir) -> Result<String> {
+struct PythonImage {
+    executable: PathBuf,
+    sha256: String,
+    #[cfg(target_os = "linux")]
+    _source: File,
+    #[cfg(not(target_os = "linux"))]
+    snapshot: Dir,
+}
+
+impl PythonImage {
+    #[cfg(target_os = "linux")]
+    fn open(path: &Path, _private: &Dir) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let (source, sha256) = read_python(path, io::sink())?;
+        // Keep the verified inode open through execve. CLOEXEC closes it in
+        // the program, but the kernel resolves the procfd before closing it.
+        let executable = PathBuf::from(format!("/proc/self/fd/{}", source.as_raw_fd()));
+        Ok(Self {
+            executable,
+            sha256,
+            _source: source,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open(path: &Path, private: &Dir) -> Result<Self> {
+        // macOS does not execute a read descriptor through /dev/fd. Copy
+        // the verified handle into this worker's exclusive private state.
+        let snapshot = private.mkdir(&format!(".python-{}", local::unique()))?;
+        let result = (|| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error::invalid("The Python file name is not UTF-8"))?;
+            let mut target = snapshot.create_file(name, Mode::RUSR | Mode::XUSR)?;
+            let (_, sha256) = read_python(path, &mut target)?;
+            target.sync_all()?;
+            snapshot.sync()?;
+            if copy_hashed(snapshot.file(name)?, io::sink())?.1 != sha256 {
+                return Err(Error::corruption());
+            }
+            Ok((snapshot.path.join(name), sha256))
+        })();
+        match result {
+            Ok((executable, sha256)) => Ok(Self {
+                executable,
+                sha256,
+                snapshot,
+            }),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&snapshot.path);
+                Err(error)
+            }
+        }
+    }
+
+    fn command(&self, original: &Path) -> Command {
+        let mut command = Command::new(&self.executable);
+        // Keep CPython's executable discovery and standard library context.
+        command.arg0(original);
+        command
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for PythonImage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.snapshot.path);
+    }
+}
+
+fn python_version(
+    image: &PythonImage,
+    original: &Path,
+    requested: &str,
+    private: &Dir,
+) -> Result<String> {
     const PROBE: &str = "import json,sys; print(json.dumps(list(sys.version_info)))";
     let mut capture = private.private_scratch()?;
-    let mut child = Command::new(path)
+    let mut child = image
+        .command(original)
         .args(["-I", "-B", "-c", PROBE])
         .env_clear()
         .stdin(Stdio::null())
@@ -711,30 +798,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn python_probe_and_runtime_pin_reject_replacement_and_allow_restoration() {
-        let root = std::env::temp_dir().canonicalize().unwrap();
-        let root = Dir::open(&root, false)
+    fn python_probe_and_launch_stay_bound_after_atomic_replacement() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let root = Dir::open(&temp, false)
             .unwrap()
             .mkdir(&local::unique())
             .unwrap();
+        let installed =
+            python_path("python3.12").expect("tests require the documented Python 3.12");
         let path = root.path.join("python3.12");
-        let executable = Mode::RUSR | Mode::XUSR;
-        let original =
-            b"#!/bin/sh\n[ \"$1\" = -I ] && [ \"$3\" = -c ] && printf '[3,12,8,\"final\",0]\\n'\n";
-        assert!(python_digest(&path).is_err());
-        root.write_new("python3.12", original, executable).unwrap();
-        assert_eq!(python_version(&path, "3.12", &root).unwrap(), "3.12.8");
-        assert!(python_version(&path, "3.11", &root).is_err());
-        let identity = json!({"kind": "python", "version": "3.12.8", "name": "python3.12", "sha256": python_digest(&path).unwrap()});
-        let runtime = Runtime::Python { path, identity };
-        assert!(runtime.command(Path::new("/staged/run.py")).is_ok());
-        root.remove_file("python3.12").unwrap();
-        root.write_new("python3.12", b"#!/bin/sh\nexit 0\n", executable)
-            .unwrap();
-        assert!(runtime.command(Path::new("/staged/run.py")).is_err());
-        root.remove_file("python3.12").unwrap();
-        root.write_new("python3.12", original, executable).unwrap();
-        assert!(runtime.command(Path::new("/staged/run.py")).is_ok());
+        assert!(read_python(&path, io::sink()).is_err());
+        std::fs::copy(installed, &path).unwrap();
+        let image = PythonImage::open(&path, &root).unwrap();
+        assert!(python_version(&image, &path, "3.11", &root).is_err());
+        let version = python_version(&image, &path, "3.12", &root).unwrap();
+        let runtime = Runtime::Python {
+            path: path.clone(),
+            identity: json!({
+                "kind": "python", "version": version, "name": "python3.12", "sha256": image.sha256,
+            }),
+        };
+        let script = root.path.join("run.py");
+        root.write_new(
+            "run.py",
+            b"import csv,sys; print(sys.executable)\n",
+            Mode::RUSR,
+        )
+        .unwrap();
+        let mut launch = runtime.command(&script, &root).unwrap();
+
+        // Both the version probe and the model invocation have selected the
+        // verified image, but have not yet spawned. Atomically replace its path.
+        std::fs::copy(&path, root.path.join("original")).unwrap();
+        root.write_new(
+            "replacement",
+            b"#!/bin/sh\nexit 5\n",
+            Mode::RUSR | Mode::XUSR,
+        )
+        .unwrap();
+        root.rename("replacement", &root, "python3.12").unwrap();
+        assert!(runtime.command(&script, &root).is_err());
+        assert_eq!(
+            python_version(&image, &path, "3.12", &root).unwrap(),
+            version
+        );
+        let output = launch.command.env_clear().output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, format!("{}\n", path.display()).as_bytes());
+
+        root.rename("original", &root, "python3.12").unwrap();
+        assert!(runtime.command(&script, &root).is_ok());
+        drop((image, launch));
         std::fs::remove_dir_all(&root.path).unwrap();
     }
 }

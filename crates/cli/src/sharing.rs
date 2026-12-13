@@ -1,20 +1,21 @@
 use crate::access;
 use crate::local::{self, Dir, canonical, hash, required_id, required_number, required_string};
 use crate::net::{self, Session};
-use crate::publication::{self, Release};
+use crate::publication::{self, Program, Release};
 use crate::submission::copy_hashed;
 use crate::worker_session::{Validity, Worker};
 use crate::{Error, Output, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Method;
 use rustix::fs::Mode;
+use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{self, Child, Command, Stdio};
+use std::process::{self, Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -840,17 +841,53 @@ fn prepare_execution(
     result
 }
 
-fn local_program(release: &Release, tree: &Dir, id: &str) -> Result<Command> {
+struct LocalProgram<'a> {
+    program: Program,
+    job: &'a Dir,
+    tree: &'a Dir,
+    inputs: Dir,
+    outputs: Dir,
+    work: Dir,
+}
+
+impl LocalProgram<'_> {
+    fn spawn(&mut self) -> Result<Child> {
+        if !self.tree.is_bound_to(self.job, "execution")?
+            || !self.inputs.is_bound_to(self.tree, "inputs")?
+            || !self.outputs.is_bound_to(self.tree, "outputs")?
+            || !self.work.is_bound_to(self.tree, "work")?
+        {
+            return Err(Error::local(
+                "The verified execution directories changed before launch",
+            ));
+        }
+        self.program
+            .command
+            .spawn()
+            .map_err(|_| Error::local("Could not launch the staged program"))
+    }
+}
+
+fn local_program<'a>(
+    release: &Release,
+    job: &'a Dir,
+    tree: &'a Dir,
+    id: &str,
+) -> Result<LocalProgram<'a>> {
+    let inputs = tree.child("inputs")?;
+    let outputs = tree.child("outputs")?;
+    let work = tree.child("work")?;
     let logs = tree.child("logs")?;
     let stdout = logs.append_file("stdout")?;
     let stderr = logs.append_file("stderr")?;
-    let mut launch = release
+    let mut program = release
         .runtime
-        .command(&release.dir.path.join(&release.entrypoint))?;
-    launch
-        .arg(tree.path.join("inputs"))
-        .arg(tree.path.join("outputs"))
-        .current_dir(tree.path.join("work"))
+        .command(&release.dir.path.join(&release.entrypoint), job)?;
+    program
+        .command
+        .arg(&inputs.path)
+        .arg(&outputs.path)
+        .current_dir(&work.path)
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(stdout)
@@ -861,7 +898,14 @@ fn local_program(release: &Release, tree: &Dir, id: &str) -> Result<Command> {
         .env("TOOL_MODEL_DIR", &release.dir.path)
         .env("HOME", &tree.path)
         .env("PATH", "/usr/bin:/bin");
-    Ok(launch)
+    Ok(LocalProgram {
+        program,
+        job,
+        tree,
+        inputs,
+        outputs,
+        work,
+    })
 }
 
 struct TrialClock {
@@ -970,7 +1014,7 @@ fn smoke_trial(
         inputs.sync()
     })?;
     let tree = job.child("execution")?;
-    let mut launch = local_program(release, &tree, id)?;
+    let mut launch = local_program(release, &job, &tree, id)?;
     worker.validity()?.check()?;
     if interrupted.load(Ordering::Acquire) {
         return Err(Error::new(
@@ -1009,14 +1053,8 @@ fn smoke_trial(
     };
     let result = (|| {
         check()?;
-        let mut child = launch
-            .spawn()
-            .map_err(|_| Error::local("Could not launch the staged smoke trial"))?;
-        let execution = wait_for_trial(&mut child, &check);
-        if execution.is_err() && child.try_wait().map_err(|_| unknown_trial())?.is_none() {
-            terminate_trial(&mut child)?;
-        }
-        execution?;
+        let mut child = launch.spawn()?;
+        wait_for_trial(&mut child, &check)?;
         let logs = tree.child("logs")?;
         logs.file("stdout")?.sync_all()?;
         logs.file("stderr")?.sync_all()?;
@@ -1028,33 +1066,54 @@ fn smoke_trial(
             &check,
         )?;
         release.revalidate()?;
-        check()
+        persist_trial_pass(&job, &mut record, || {
+            // Sample after the comparison evidence is durable. A crash
+            // before this point leaves a provisional result, never a pass.
+            let finished_at = OffsetDateTime::now_utc();
+            clock.check_at(Instant::now(), finished_at)?;
+            check()?;
+            Ok(finished_at)
+        })
     })();
-    let state = match &result {
-        Ok(()) => "passed",
-        Err(error) if error.code == "smoke_test_timeout" => "timed_out",
-        Err(error) if error.code == "interrupted" => "interrupted",
-        Err(error) if error.code == "trial_unknown" => "unknown",
-        Err(_) => "failed",
-    };
-    record["state"] = json!(state);
-    record["finished_at"] = json!(local::now()?);
-    job.write_json("trial.json", &record)?;
-    if result.is_ok()
-        && let Err(error) = clock.check()
-    {
-        record["state"] = json!("timed_out");
+    if let Err(error) = &result {
+        let state = match error.code.as_str() {
+            "smoke_test_timeout" => "timed_out",
+            "interrupted" => "interrupted",
+            "trial_unknown" => "unknown",
+            _ => "failed",
+        };
+        record["state"] = json!(state);
+        record["finished_at"] = json!(local::now()?);
         job.write_json("trial.json", &record)?;
-        return Err(error);
     }
     result?;
     Ok(attestation)
 }
 
+fn persist_trial_pass(
+    job: &Dir,
+    record: &mut Value,
+    completion: impl FnOnce() -> Result<OffsetDateTime>,
+) -> Result<()> {
+    record["state"] = json!("compared");
+    job.write_json("trial.json", record)?;
+    let finished_at = completion()?
+        .format(&Rfc3339)
+        .map_err(|_| Error::local("Invalid smoke completion time"))?;
+    record["finished_at"] = json!(finished_at);
+    record["state"] = json!("passed");
+    job.write_json("trial.json", record)
+}
+
 fn wait_for_trial(child: &mut Child, check: &impl Fn() -> Result<()>) -> Result<()> {
+    let group = Pid::from_raw(i32::try_from(child.id()).map_err(|_| unknown_trial())?)
+        .ok_or_else(unknown_trial)?;
     loop {
-        check()?;
-        if let Some(status) = child.try_wait().map_err(|_| unknown_trial())? {
+        let leader = trial_leader(child)?;
+        if let Some(status) = leader
+            && trial_group_settled(group)?
+        {
+            check()?;
             return if status.success() {
                 Ok(())
             } else {
@@ -1065,6 +1124,15 @@ fn wait_for_trial(child: &mut Child, check: &impl Fn() -> Result<()>) -> Result<
                 ))
             };
         }
+        if let Err(error) = check() {
+            if leader.is_some() {
+                // A reaped leader no longer pins the numeric PGID. A
+                // positive signal-zero probe is not permission to signal.
+                return Err(unknown_trial());
+            }
+            terminate_trial(child, group)?;
+            return Err(error);
+        }
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1073,31 +1141,51 @@ fn unknown_trial() -> Error {
     Error::new(
         1,
         "trial_unknown",
-        "Could not establish the staged smoke process outcome",
+        "Could not establish that the staged smoke process group settled",
     )
 }
 
-fn terminate_trial(child: &mut Child) -> Result<()> {
-    use rustix::process::{Pid, Signal, kill_process_group};
-    let group = Pid::from_raw(i32::try_from(child.id()).map_err(|_| unknown_trial())?)
-        .ok_or_else(unknown_trial)?;
-    match kill_process_group(group, Signal::TERM) {
-        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-        Err(_) => return Err(unknown_trial()),
+fn trial_leader(child: &mut Child) -> Result<Option<ExitStatus>> {
+    child.try_wait().map_err(|_| unknown_trial())
+}
+
+fn trial_group_settled(group: Pid) -> Result<bool> {
+    match test_kill_process_group(group) {
+        Ok(()) | Err(rustix::io::Errno::PERM) => Ok(false),
+        Err(rustix::io::Errno::SRCH) => Ok(true),
+        Err(_) => Err(unknown_trial()),
     }
+}
+
+fn terminate_trial(child: &mut Child, group: Pid) -> Result<()> {
+    let signal = |kind| match kill_process_group(group, kind) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(_) => Err(unknown_trial()),
+    };
+    signal(Signal::TERM)?;
     let grace = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < grace {
-        if child.try_wait().map_err(|_| unknown_trial())?.is_some() {
+    loop {
+        let leader = trial_leader(child)?;
+        if leader.is_some() && trial_group_settled(group)? {
+            return Ok(());
+        }
+        if Instant::now() >= grace {
+            if leader.is_some() {
+                return Err(unknown_trial());
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    signal(Signal::KILL)?;
+    let confirmation = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < confirmation {
+        if trial_leader(child)?.is_some() && trial_group_settled(group)? {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(20));
     }
-    match kill_process_group(group, Signal::KILL) {
-        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-        Err(_) => return Err(unknown_trial()),
-    }
-    child.wait().map_err(|_| unknown_trial())?;
-    Ok(())
+    Err(unknown_trial())
 }
 
 fn compare_smoke_outputs(
@@ -1187,7 +1275,7 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     }
     let tree = job.child("execution")?;
     let logs = tree.child("logs")?;
-    let mut launch = local_program(&release, &tree, &id)?;
+    let mut launch = local_program(&release, &job, &tree, &id)?;
     journal["state"] = json!("spawning");
     journal["supervisor_pid"] = json!(process::id());
     job.write_json("launch.json", &journal)?;
@@ -1432,6 +1520,133 @@ pub fn publish_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoke_pass_requires_occurrence_after_comparison_is_durable() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let home = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let elapsed = Duration::from_secs(240);
+        for budget in [120, 300] {
+            let clock = TrialClock::new(Duration::from_secs(budget));
+            let finished_at = clock.started_at + elapsed;
+            let mut record = json!({"state": "intent"});
+            let result = persist_trial_pass(&home, &mut record, || {
+                let durable = home.json("trial.json")?;
+                assert_eq!(durable["state"], "compared");
+                assert!(durable.get("finished_at").is_none());
+                clock.check_at(clock.started + elapsed, finished_at)?;
+                Ok(finished_at)
+            });
+            let saved = home.json("trial.json").unwrap();
+            if budget == 120 {
+                assert_eq!(result.unwrap_err().code, "smoke_test_timeout");
+                assert_eq!(saved["state"], "compared");
+                assert!(saved.get("finished_at").is_none());
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(saved["state"], "passed");
+                assert_eq!(saved["finished_at"], finished_at.format(&Rfc3339).unwrap());
+            }
+        }
+        std::fs::remove_dir_all(&home.path).unwrap();
+    }
+
+    #[test]
+    fn smoke_trial_requires_descendants_to_leave_the_process_group() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let home = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let release = home.path.join("release");
+        let mut leader = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"
+                (i=0; while [ ! -f "$1" ] && [ "$i" -lt 200 ]; do
+                    sleep 0.02
+                    i=$((i + 1))
+                done) &
+                exit 0
+            "#,
+                "smoke-fixture",
+            ])
+            .arg(&release)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        assert!(leader.wait().unwrap().success());
+        let group = Pid::from_raw(i32::try_from(leader.id()).unwrap()).unwrap();
+        assert!(!trial_group_settled(group).unwrap());
+        let timeout = || {
+            Err(Error::new(
+                1,
+                "smoke_test_timeout",
+                "Controlled evaluation deadline",
+            ))
+        };
+        assert_eq!(
+            wait_for_trial(&mut leader, &timeout).unwrap_err().code,
+            "trial_unknown"
+        );
+        assert!(!trial_group_settled(group).unwrap());
+        std::fs::write(&release, []).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let check = || {
+            if Instant::now() < deadline {
+                Ok(())
+            } else {
+                timeout()
+            }
+        };
+        assert!(wait_for_trial(&mut leader, &check).is_ok());
+        assert!(trial_group_settled(group).unwrap());
+        std::fs::remove_dir_all(&home.path).unwrap();
+    }
+
+    #[test]
+    fn shared_launch_refuses_replaced_execution_directories() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let home = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let project = home.mkdir("project").unwrap();
+        let releases = home.mkdir("releases").unwrap();
+        let manifest = include_bytes!("../../../spec/examples/hello-world/author/publication.json");
+        project
+            .write_new("publication.json", manifest, PRIVATE)
+            .unwrap();
+        project
+            .write_new(
+                "run",
+                b"#!/bin/sh\nprintf unsafe > \"$2/hello.txt\"\n",
+                PRIVATE | Mode::XUSR,
+            )
+            .unwrap();
+        let release = publication::stage(&project, &releases).unwrap();
+        let job = home.mkdir("job").unwrap();
+        prepare_execution(&job, &json!({}), |_| Ok(())).unwrap();
+        let tree = job.child("execution").unwrap();
+        let outside = home.mkdir("outside").unwrap();
+        for name in ["inputs", "outputs", "work"] {
+            let mut program = local_program(&release, &job, &tree, &local::unique()).unwrap();
+            tree.rename(name, &tree, "original").unwrap();
+            std::os::unix::fs::symlink(&outside.path, tree.path.join(name)).unwrap();
+            assert!(local_program(&release, &job, &tree, &local::unique()).is_err());
+            assert!(program.spawn().is_err());
+            tree.remove_file(name).unwrap();
+            tree.rename("original", &tree, name).unwrap();
+        }
+        assert!(outside.names().unwrap().is_empty());
+        std::fs::remove_dir_all(&home.path).unwrap();
+    }
 
     #[test]
     fn smoke_budget_includes_the_byte_comparison() {
