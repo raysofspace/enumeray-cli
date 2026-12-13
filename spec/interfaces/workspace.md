@@ -115,8 +115,8 @@ when the record has a saved observation.
 * At the same revision, treat identical canonical JSON as a repeat. Treat
   differing content as a revision conflict.
 * For a higher revision, store the complete observation. It may skip
-  revisions and may resolve `unknown` to `running`. It must preserve fixed
-  identity, the publisher and output limit recorded at acceptance, the
+  revisions and can resolve `unknown` to `running` or report an
+  external job as `queued` again. It must preserve fixed identity, the publisher and output limit recorded at acceptance, the
   pinned description, the configured execution budget and any recorded
   deadline or budget request time, any confirmed terminal state, known start
   and finish times, closed logs, a finalized result, closed recovery and a

@@ -1558,7 +1558,8 @@ components:
           items: {$ref: '#/components/schemas/Assignment'}
         next_cursor: {type: [string, 'null'], minLength: 1, maxLength: 2048}
     ExecutionReport:
-      description: Use the next consecutive execution revision. Only a terminal report carries a finish time.
+      description: Use the next consecutive execution revision. An assigned external job can be queued again
+        after it has started. Only a terminal report carries a finish time.
       type: object
       additionalProperties: false
       required: [revision, state, started_at, finished_at]

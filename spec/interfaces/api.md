@@ -333,7 +333,23 @@ versions in the live ready lease's claimable set are eligible. Select the
 oldest eligible run in ascending `accepted_at, run_id` order and create one
 immutable `assignment_id`. Return that identity, the current `run`, immutable effective `submission`, release `digest`, execution `revision` and `next_offset`. Reinspect the assignment before acting on a recovered or repeated claim. A recovery-closed assignment cannot authorize a launch. The worker must check its binding, pinned digest and inputs, persist launch intent and reconcile any previous intent before deciding to launch. A lost claim or launcher reply grants no authority to launch twice.
 
-Start the assignment's worker revision at zero. An execution report uses the next consecutive worker revision. Accept an identical repeat as a read of current state. Reject a gap, changed history, conflicting terminal report or backward transition without trusted recovery evidence. State `queued` can also describe an assigned scheduler job awaiting start. `unknown` can resolve to confirmed queued, running or terminal evidence. Leave `started_at` null when a start cannot be established. For state-only external completion, use the first authoritative terminal observation as `finished_at` when no trustworthy end time is available. Service-generated uncertainty after a lease loss does not consume a worker revision. Fresh evidence resolving that uncertainty must advance the revision, even if the state matches the last worker report.
+Start the assignment's worker revision at zero. An execution report uses
+the next consecutive worker revision. Accept an identical repeat as a read
+of current state. Reject gaps, changed history and transitions outside the
+[execution state rules](../behaviour/runs.md#execution). A live worker's
+`queued` report after `running` attests that the
+[original external job is pending again](execution.md#requeued-external-jobs).
+Use the same report fields and assignment revision sequence. Preserve known
+start evidence, the saved execution deadline and any cancellation request.
+Keep `finished_at` null for a queued report.
+
+`unknown` can resolve to confirmed queued, running or terminal evidence.
+Leave `started_at` null when a start cannot be established. For state-only
+external completion, use the first authoritative terminal observation as
+`finished_at` when no trustworthy end time is available. Service-generated
+uncertainty after a lease loss preserves the worker revision. Evidence
+resolving it must advance the revision even when the observed state matches
+the last worker report.
 
 After the program and optional fetch complete, upload eligible outputs for this assignment. The service verifies the terminal observation, paths, ownership, file lengths, checksums and [completeness rules](inputs-outputs.md#inventory-and-finalization) before committing a result. Identical retries return the stored result. A conflicting replacement fails `409 result_final`. Publishing a result and closing logs may finish in either order. The worker can recover delivery until both are committed or recovery closes.
 

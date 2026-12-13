@@ -662,6 +662,32 @@ with a controlled author launcher. Expose a matching job through the
 original run's hooks after an inconclusive lookup. Require exactly one
 backend submission and recovery of that job.
 
+### Requeue the original external job
+
+1. Use controlled author hooks to verify the original job first running
+   and then pending again. Set one worker slot and accept a second run.
+   Require `queued` at a higher observation revision for the first run,
+   with its original assignment, start time and log offsets. Require a
+   null finish time. Delay an older `running` reply and require status to keep
+   the newer queued observation. Retry the requeue report on the same
+   lease and check the revision remains fixed. Have the original job run
+   again and eventually terminate. Count one launcher invocation and one
+   backend submission for that job. Require the second run to stay
+   unassigned until the first is confirmed terminal.
+2. Give the status hook a lookup that finds a different job or
+   inconclusive evidence. Require `unknown` and keep the original
+   assignment. Restore evidence that the original job is waiting again.
+   Verify recovery to `queued` under the same identity and clear the open
+   recovery window.
+3. Repeat with a state-only status hook and an execution budget. Keep
+   `started_at` null and the first running observation's recorded deadline
+   fixed across requeue and worker restart. Let the deadline pass while
+   the original job is queued again. Require the ordinary durable budget
+   cancellation request and delivery to that job through its cancel hook.
+   In another case leave a recipient cancellation pending through requeue.
+   Preserve the request and verify its eventual disposition from terminal
+   evidence. Keep the worker slot until confirmed termination in both cases.
+
 #### EX-05
 
 **[Qualify external execution in a real environment](../interfaces/execution.md#external-execution)**
