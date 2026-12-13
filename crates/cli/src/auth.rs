@@ -3,6 +3,7 @@ use crate::local::{self, decode, required_id, required_string};
 use crate::net::{self, Transport, bearer_valid, https_url, read_json};
 use crate::worker_session::Validity;
 use crate::{Error, Result};
+use jsonwebtoken::dangerous::insecure_decode;
 use jsonwebtoken::jwk::{JwkSet, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode as decode_token, decode_header};
 use reqwest::{Method, Url};
@@ -159,6 +160,15 @@ impl Active {
         Ok(())
     }
 
+    pub(crate) fn has_bearer(&self, token: &str) -> Result<bool> {
+        Ok(self
+            .credential
+            .lock()
+            .map_err(|_| auth_store::unavailable())?
+            .access_token
+            == token)
+    }
+
     pub(crate) fn bearer(
         &self,
         rejected: Option<&str>,
@@ -180,9 +190,11 @@ impl Active {
                 "The signed-in account changed. Sign in as the account required by this operation.",
             ));
         }
+        let mut verified_signature = false;
         if current.expired() || rejected == Some(&current.access_token) {
             let refreshed =
                 refresh(&self.deployment, &current, deadline).map_err(|_| Error::local(SIGN_IN))?;
+            verified_signature = refreshed.signature_verified;
             current.access_token = refreshed.access_token;
             current.refresh_token = Some(refreshed.refresh_token);
             current.expires_at = Some(refreshed.expires_at);
@@ -191,8 +203,13 @@ impl Active {
             current.save(Validity::budget(STORE_BUDGET), &AtomicBool::new(false))?;
         }
         if current.sync_pending {
+            if !verified_signature {
+                require_running(stopped)?;
+                verify_pending(&self.deployment, &current.access_token, deadline)
+                    .map_err(|_| Error::local(SIGN_IN))?;
+            }
             let account = synchronize(&self.deployment, &current.access_token, deadline, stopped)
-                .map_err(|_| Error::local(SIGN_IN))?;
+                .map_err(recovery_message)?;
             if required_id(&account, "user_id")? != current.user_id {
                 return Err(Error::local(
                     "The refreshed session returned a different account. Sign in again.",
@@ -315,12 +332,14 @@ fn keys(deployment: &Deployment, metadata: &Metadata, deadline: Validity) -> Res
 
 #[derive(Deserialize)]
 struct Claims {
+    iss: String,
     sub: String,
     aud: Value,
     client_id: String,
     email: String,
     email_verified: bool,
     iat: u64,
+    nbf: Option<u64>,
     exp: u64,
     jti: String,
     scope: String,
@@ -331,6 +350,7 @@ struct TokenPair {
     refresh_token: String,
     subject: String,
     expires_at: u64,
+    signature_verified: bool,
 }
 
 fn invalid_token() -> Error {
@@ -363,6 +383,49 @@ fn pair(deployment: &Deployment, keys: &JwkSet, reply: &Value) -> Result<TokenPa
     {
         return Err(invalid_token());
     }
+    if !token
+        .rsplit_once('.')
+        .is_some_and(|(_, signature)| !signature.is_empty())
+    {
+        return Err(invalid_token());
+    }
+    let signature_verified = verify_signature(deployment, keys, token)?;
+    // The pinned TLS issuer just supplied the pair. Check its profile before saving
+    // it pending when the issuer rolled its signing key during the exchange.
+    let claims = insecure_decode::<Claims>(token)
+        .map_err(|_| invalid_token())?
+        .claims;
+    let audience = deployment.transport.origin.as_str();
+    if (claims.aud.as_str() != Some(audience)
+        && !matches!(claims.aud.as_array().map(Vec::as_slice), Some([only]) if only.as_str() == Some(audience)))
+        || claims.iss != deployment.issuer
+        || claims.client_id != deployment.client_id
+        || !valid_subject(&claims.sub)
+        || !claims.email_verified
+        || crate::access::mailbox(&claims.email).is_err()
+        || claims.iat > now()
+        || claims.nbf.is_some_and(|not_before| not_before > now())
+        || claims.exp <= now()
+        || claims.jti.is_empty()
+        || !claims.scope.split_ascii_whitespace().any(|scope| {
+            matches!(
+                scope,
+                "shares:read" | "shares:manage" | "runs:read" | "runs:write"
+            )
+        })
+    {
+        return Err(invalid_token());
+    }
+    Ok(TokenPair {
+        access_token: token.to_owned(),
+        refresh_token: refresh_token.to_owned(),
+        subject: claims.sub,
+        expires_at: claims.exp,
+        signature_verified,
+    })
+}
+
+fn verify_signature(deployment: &Deployment, keys: &JwkSet, token: &str) -> Result<bool> {
     let header = decode_header(token).map_err(|_| invalid_token())?;
     if !matches!(header.typ.as_deref(), Some("at+jwt" | "application/at+jwt"))
         || !matches!(
@@ -385,7 +448,9 @@ fn pair(deployment: &Deployment, keys: &JwkSet, reply: &Value) -> Result<TokenPa
         .as_deref()
         .filter(|kid| !kid.is_empty() && kid.len() <= 256)
         .ok_or_else(invalid_token)?;
-    let key = keys.find(kid).ok_or_else(invalid_token)?;
+    let Some(key) = keys.find(kid) else {
+        return Ok(false);
+    };
     if key
         .common
         .public_key_use
@@ -410,34 +475,16 @@ fn pair(deployment: &Deployment, keys: &JwkSet, reply: &Value) -> Result<TokenPa
     validation.leeway = 0;
     validation.validate_nbf = true;
     let key = DecodingKey::from_jwk(key).map_err(|_| invalid_token())?;
-    let claims = decode_token::<Claims>(token, &key, &validation)
-        .map_err(|_| invalid_token())?
-        .claims;
-    let audience = deployment.transport.origin.as_str();
-    if (claims.aud.as_str() != Some(audience)
-        && !matches!(claims.aud.as_array().map(Vec::as_slice), Some([only]) if only.as_str() == Some(audience)))
-        || claims.client_id != deployment.client_id
-        || !valid_subject(&claims.sub)
-        || !claims.email_verified
-        || claims.email.is_empty()
-        || claims.email.chars().any(char::is_control)
-        || claims.iat > now()
-        || claims.jti.is_empty()
-        || !claims.scope.split_ascii_whitespace().any(|scope| {
-            matches!(
-                scope,
-                "shares:read" | "shares:manage" | "runs:read" | "runs:write"
-            )
-        })
-    {
+    decode_token::<Value>(token, &key, &validation).map_err(|_| invalid_token())?;
+    Ok(true)
+}
+
+fn verify_pending(deployment: &Deployment, token: &str, deadline: Validity) -> Result<()> {
+    let metadata = metadata(deployment, deadline)?;
+    if !verify_signature(deployment, &keys(deployment, &metadata, deadline)?, token)? {
         return Err(invalid_token());
     }
-    Ok(TokenPair {
-        access_token: token.to_owned(),
-        refresh_token: refresh_token.to_owned(),
-        subject: claims.sub,
-        expires_at: claims.exp,
-    })
+    Ok(())
 }
 
 fn now() -> u64 {
@@ -495,10 +542,18 @@ fn synchronize(
             .json(&[200, 201]);
         match result {
             Err(error) if error.retryable() && attempt < 2 => continue,
+            Err(error) if error.code == "forbidden" => return Err(recovery_message(error)),
             result => return result,
         }
     }
     unreachable!()
+}
+
+fn recovery_message(mut error: Error) -> Error {
+    if error.status != 130 {
+        error.message = SIGN_IN;
+    }
+    error
 }
 
 fn login(deployment: &Deployment) -> Result<Value> {
@@ -597,8 +652,10 @@ fn device_login(
             _ => return Err(Error::local("The issuer could not complete device sign-in")),
         }
     };
+    if !tokens.signature_verified {
+        return Err(invalid_token());
+    }
     let deadline = Validity::budget(SESSION_BUDGET);
-    let _guard = auth_store::lock(origin, deadline, stopped)?;
     let account = synchronize(deployment, &tokens.access_token, deadline, stopped)?;
     let credential = Credential {
         service: origin.clone(),
@@ -611,6 +668,7 @@ fn device_login(
         expires_at: Some(tokens.expires_at),
         sync_pending: false,
     };
+    let _guard = auth_store::lock(origin, deadline, stopped)?;
     credential.save(Validity::budget(STORE_BUDGET), &AtomicBool::new(false))?;
     Ok(signed_in_data(deployment, &account))
 }

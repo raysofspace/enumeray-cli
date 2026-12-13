@@ -313,7 +313,7 @@ fn issue(owner: &Session, share: &str, actor: &str, deadline: Validity) -> Resul
     if credential["worker_id"] != actor
         || credential["share"] != share
         || !net::bearer_valid(token)
-        || token == owner.access_token(deadline)?
+        || owner.has_bearer(token)?
     {
         return Err(Error::local(
             "The issued worker credential has an invalid binding",

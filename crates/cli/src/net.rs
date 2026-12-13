@@ -121,8 +121,8 @@ impl Session {
             .user_request(method, path, Arc::clone(&self.active))
     }
 
-    pub fn access_token(&self, deadline: Validity) -> Result<String> {
-        self.active.bearer(None, deadline, &AtomicBool::new(false))
+    pub fn has_bearer(&self, token: &str) -> Result<bool> {
+        self.active.has_bearer(token)
     }
 }
 
