@@ -33,8 +33,9 @@ pub fn serve(
     invite: Option<&str>,
     output: &Output,
 ) -> Result<u8> {
-    session.verify()?;
     let project_meta = project.ensure(".enumeray")?;
+    // Reject a foreign project before taking its lock or allowing session refresh.
+    project_binding(session, &project_meta)?;
     let _project_lock = project_meta.lock("project.lock")?;
     let (binding, home) = prepare_binding(session, &project_meta)?;
     let _worker_lock = home.lock("worker.lock")?;
@@ -198,23 +199,29 @@ pub fn serve(
     Ok(130)
 }
 
+fn project_binding(session: &Session, project: &Dir) -> Result<Option<Value>> {
+    if project.stat("project.json")?.is_none() {
+        return Ok(None);
+    }
+    let binding = project.json("project.json")?;
+    if binding["schema_version"] != 1
+        || !binding["share"].as_str().is_some_and(local::share_ref)
+        || !binding.as_object().is_some_and(|object| object.len() == 5)
+    {
+        return Err(Error::local("The saved project binding is invalid"));
+    }
+    if binding["service"] != session.transport.origin || binding["owner_id"] != session.user_id {
+        return Err(Error::binding_mismatch(
+            "The project is bound to another deployment or account",
+            &binding,
+            "owner_id",
+        ));
+    }
+    Ok(Some(binding))
+}
+
 fn prepare_binding(session: &Session, project: &Dir) -> Result<(Value, Dir)> {
-    if project.stat("project.json")?.is_some() {
-        let binding = project.json("project.json")?;
-        if binding["schema_version"] != 1
-            || !binding["share"].as_str().is_some_and(local::share_ref)
-            || !binding.as_object().is_some_and(|object| object.len() == 5)
-        {
-            return Err(Error::local("The saved project binding is invalid"));
-        }
-        if binding["service"] != session.transport.origin || binding["owner_id"] != session.user_id
-        {
-            return Err(Error::binding_mismatch(
-                "The project is bound to another deployment or account",
-                &binding,
-                "owner_id",
-            ));
-        }
+    if let Some(binding) = project_binding(session, project)? {
         let workers = Dir::open(&session.state_dir, false)?.child("workers")?;
         let path = workers.child(required_id(&binding, "worker_id")?)?;
         if path.json("binding.json")? != binding {
@@ -222,8 +229,10 @@ fn prepare_binding(session: &Session, project: &Dir) -> Result<(Value, Dir)> {
                 "The saved project binding does not match this host's worker state",
             ));
         }
+        session.verify()?;
         return Ok((binding, path));
     }
+    session.verify()?;
     let workers = Dir::open(&session.state_dir, true)?.ensure("workers")?;
     let worker_id = local::unique();
     let mut random = [0; 16];
