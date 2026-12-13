@@ -398,6 +398,24 @@ impl Dir {
         self.sync()
     }
 
+    pub fn write_new_atomically(&self, name: &str, bytes: &[u8], mode: Mode) -> Result<()> {
+        let staging = format!(".record-{}", Uuid::new_v4());
+        let result = self.write_new(&staging, bytes, mode).and_then(|()| {
+            map_fs(fs::renameat_with(
+                &self.file,
+                &staging,
+                &self.file,
+                name,
+                fs::RenameFlags::NOREPLACE,
+            ))?;
+            self.sync()
+        });
+        if result.is_err() {
+            let _ = self.remove_file(&staging);
+        }
+        result
+    }
+
     pub fn write_json(&self, name: &str, value: &Value) -> Result<()> {
         if self.stat(name)?.is_some_and(|stat| !regular(&stat)) {
             return Err(Error::invalid("Unsafe record destination"));

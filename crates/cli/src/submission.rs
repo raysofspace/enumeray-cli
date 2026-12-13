@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -30,15 +31,29 @@ pub struct Wait {
 pub fn submit(
     session: &Session,
     workspace: &Dir,
-    share: &str,
+    explicit_share: Option<&str>,
+    invite_file: Option<&Path>,
     wait: Wait,
     output: &Output,
 ) -> Result<u8> {
     let previous = open_metadata(workspace)?;
-    if let Some(metadata) = &previous {
-        verify_workspace(metadata, session)?;
+    let binding = if let Some(metadata) = &previous {
+        verify_workspace(metadata, session)?
+    } else {
+        None
+    };
+    let share = explicit_share
+        .or_else(|| {
+            binding
+                .as_ref()
+                .and_then(|binding| binding["share"].as_str())
+        })
+        .ok_or_else(|| Error::invalid("Specify a share or submit from an existing workspace"))?;
+    if let Some(path) = invite_file {
+        crate::access::accept(session, workspace, path, Some(share))?;
+    } else {
+        session.verify()?;
     }
-    session.verify()?;
     let description = session
         .request(Method::GET, &format!("/shares/{share}"))
         .json(&[200])?;
@@ -190,22 +205,25 @@ fn open_metadata(workspace: &Dir) -> Result<Option<Dir>> {
         .transpose()
 }
 
-fn verify_workspace(metadata: &Dir, session: &Session) -> Result<()> {
+fn verify_workspace(metadata: &Dir, session: &Session) -> Result<Option<Value>> {
     if metadata.stat("workspace.json")?.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let binding = metadata.json("workspace.json")?;
     if binding["schema_version"] != 1
-        || binding["service"] != session.transport.origin
-        || binding["user_id"] != session.user_id
         || !binding.as_object().is_some_and(|object| object.len() == 4)
         || !binding["share"].as_str().is_some_and(local::share_ref)
     {
-        return Err(Error::local(
+        return Err(Error::local("The saved workspace binding is invalid"));
+    }
+    if binding["service"] != session.transport.origin || binding["user_id"] != session.user_id {
+        return Err(Error::binding_mismatch(
             "This workspace is bound to another deployment or account",
+            &binding,
+            "user_id",
         ));
     }
-    Ok(())
+    Ok(Some(binding))
 }
 
 fn validate_inputs(workspace: &Dir) -> Result<()> {
