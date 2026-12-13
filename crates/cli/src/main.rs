@@ -1,6 +1,7 @@
 mod access;
 mod auth;
 mod auth_store;
+mod input;
 mod local;
 mod net;
 mod parameters;
@@ -24,11 +25,14 @@ Development build, API major 2.
 
   auth login|status|logout   Manage the active account
   share [PATH] [--name NAME] [--with EMAIL]
-                             Publish and serve a local executable
+                             Publish and serve a local program
   shares                     List accessible published shares
   describe SHARE             Show a published share's contract
-  submit [SHARE] [--invite-file PATH] [--wait]
+  init SHARE [PATH]          Prepare a recipient workspace
+  submit [SHARE] [--invite-file PATH] [--inputs DIR] [--set KEY=JSON] [--wait]
                              Submit to a published share
+  submit [SHARE] --validate-only [--inputs DIR] [--set KEY=JSON] [--expect-version ID]
+                             Check inputs and report effective parameters
   collect RUN [--wait]       Verify and save a workspace run's results
   access invite SHARE EMAIL  Create a private invitation file
   access list SHARE          List invitations and grants
@@ -217,6 +221,22 @@ impl fmt::Display for Error {
                     write!(out, ". Use account {account} on {service}.")?;
                 }
             }
+            "version_changed" => {
+                if let (Some(expected), Some(actual)) = (
+                    self.details["expected_version_id"].as_str(),
+                    self.details["version_id"].as_str(),
+                ) {
+                    write!(out, ". Expected {expected}, found {actual}.")?;
+                }
+            }
+            "invalid_input" | "limit_exceeded" | "smoke_test_mismatch" => {
+                if let Some(subject) = ["parameter", "input_path", "path"]
+                    .into_iter()
+                    .find_map(|field| self.details[field].as_str())
+                {
+                    write!(out, " ({})", terminal_line(subject))?;
+                }
+            }
             "release_unavailable" => {
                 if let Some(version) = self.details["version_id"].as_str() {
                     write!(out, " Active version {version}.")?;
@@ -251,6 +271,37 @@ impl Output {
             "Run {local_id}. Inputs go through the service to the worker of verified publisher {publisher}."
         )?;
         stderr.flush()?;
+        Ok(())
+    }
+
+    pub fn initialized(&self, data: Value, description: &str) -> Result<()> {
+        if self.json {
+            return self.emit("result", data);
+        }
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "Workspace {}",
+            terminal_line(local::required_string(&data, "path")?)
+        )?;
+        for (field, label) in [
+            ("created", "Created"),
+            ("preserved", "Preserved"),
+            ("missing", "Fill or verify"),
+        ] {
+            for path in data[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                writeln!(stdout, "{label} {}", terminal_line(path))?;
+            }
+        }
+        if !description.is_empty() {
+            writeln!(stdout, "\n{}", terminal_text(description))?;
+        }
+        stdout.flush()?;
         Ok(())
     }
 
@@ -301,6 +352,30 @@ impl Output {
                             "Signed out of {}",
                             data["service"].as_str().unwrap_or_default()
                         )?;
+                    }
+                }
+                "result" if self.command == "submit" && data["parameter_sources"].is_object() => {
+                    let share = local::required_string(&data, "share")?;
+                    let version = local::required_string(&data, "version_id")?;
+                    let availability = if data["online"] == true {
+                        "online"
+                    } else {
+                        "offline"
+                    };
+                    writeln!(stdout, "Checked {share} ({version}, {availability})")?;
+                    if let Some(parameters) = data["parameters"].as_object() {
+                        for (name, value) in parameters {
+                            let source = match data["parameter_sources"][name].as_str() {
+                                Some("set") => "--set",
+                                Some("file") => "parameters.json",
+                                _ => "published default",
+                            };
+                            writeln!(
+                                stdout,
+                                "{name} = {} ({source})",
+                                terminal_line(&value.to_string())
+                            )?;
+                        }
                     }
                 }
                 "result" | "pending" => writeln!(
@@ -360,13 +435,11 @@ enum Command {
         share: String,
         email: String,
     },
-    Submit {
-        share: Option<String>,
-        invite_file: Option<PathBuf>,
-        wait: bool,
-        timeout: Option<Duration>,
-        require_success: bool,
+    Init {
+        share: String,
+        path: PathBuf,
     },
+    Submit(submission::Options),
     Collect {
         run: String,
         wait: bool,
@@ -406,7 +479,16 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
         [verb, flag]
             if matches!(
                 verb.to_str(),
-                Some("auth" | "share" | "shares" | "describe" | "access" | "submit" | "collect")
+                Some(
+                    "auth"
+                        | "share"
+                        | "shares"
+                        | "describe"
+                        | "access"
+                        | "init"
+                        | "submit"
+                        | "collect"
+                )
             ) && help_flag(flag) =>
         {
             Command::Help
@@ -441,80 +523,122 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
             _ => return Err(Error::usage()),
         },
         [verb, subcommand, rest @ ..] if *verb == "access" => parse_access(subcommand, rest)?,
-        [verb, rest @ ..] if *verb == "submit" || *verb == "collect" => {
-            let mut rest = rest.iter();
-            let mut selection = None;
-            let mut invite_file = None;
-            let mut wait = false;
-            let mut timeout = None;
-            let mut require_success = false;
+        [verb, rest @ ..] if *verb == "init" => match positional(rest).as_slice() {
+            [share] => Command::Init {
+                share: share_argument(share)?,
+                path: PathBuf::from("."),
+            },
+            [share, path] => Command::Init {
+                share: share_argument(share)?,
+                path: PathBuf::from(path),
+            },
+            _ => return Err(Error::usage()),
+        },
+        [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
+        [verb, rest @ ..] if *verb == "collect" => {
+            let mut selected = None;
             let mut literal = false;
-            while let Some(arg) = rest.next() {
-                if !literal
-                    && *verb == "submit"
-                    && let Some(path) = value_option(arg, "--invite-file", &mut rest)?
-                {
-                    if invite_file.replace(path.into()).is_some() {
-                        return Err(Error::usage());
-                    }
-                    continue;
-                }
-                let arg = arg.to_str().ok_or_else(Error::usage)?;
-                match arg {
-                    "--" if !literal => literal = true,
-                    "--wait" if !literal && !wait => wait = true,
-                    "--require-success" if !literal && *verb == "submit" && !require_success => {
-                        require_success = true
-                    }
-                    "--wait-timeout" if !literal && *verb == "submit" && timeout.is_none() => {
-                        timeout = Some(duration(
-                            rest.next()
-                                .and_then(|s| s.to_str())
-                                .ok_or_else(Error::usage)?,
-                        )?);
-                    }
-                    flag if !literal
-                        && *verb == "submit"
-                        && timeout.is_none()
-                        && flag.starts_with("--wait-timeout=") =>
-                    {
-                        timeout = Some(duration(flag.trim_start_matches("--wait-timeout="))?);
-                    }
-                    item if selection.is_none() && (literal || !item.starts_with('-')) => {
-                        selection = Some(item.to_owned())
+            let mut wait = false;
+            for argument in rest {
+                match argument.to_str() {
+                    Some("--") if !literal => literal = true,
+                    Some("--wait") if !literal && !wait => wait = true,
+                    Some(run) if selected.is_none() && submission::is_selector(run) => {
+                        selected = Some(run.to_owned());
                     }
                     _ => return Err(Error::usage()),
                 }
             }
-            if *verb == "submit" {
-                if selection
-                    .as_deref()
-                    .is_some_and(|share| !local::share_ref(share))
-                    || (!wait && (timeout.is_some() || require_success))
-                {
-                    return Err(Error::usage());
-                }
-                Command::Submit {
-                    share: selection,
-                    invite_file,
-                    wait,
-                    timeout,
-                    require_success,
-                }
-            } else {
-                let selection = selection.ok_or_else(Error::usage)?;
-                if !submission::is_selector(&selection) {
-                    return Err(Error::usage());
-                }
-                Command::Collect {
-                    run: selection,
-                    wait,
-                }
+            Command::Collect {
+                run: selected.ok_or_else(Error::usage)?,
+                wait,
             }
         }
+
         _ => return Err(Error::usage()),
     };
     Ok(Arguments { root, command })
+}
+
+fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
+    let mut options = submission::Options::default();
+    let mut rest = args.iter();
+    let mut literal = false;
+    while let Some(argument) = rest.next() {
+        if !literal {
+            if let Some(path) = value_option(argument, "--invite-file", &mut rest)? {
+                if options.invite_file.replace(path.into()).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(path) = value_option(argument, "--inputs", &mut rest)? {
+                if options.input_root.replace(path.into()).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(version) = value_option(argument, "--expect-version", &mut rest)? {
+                let version = version
+                    .to_str()
+                    .filter(|value| local::uuid(value))
+                    .ok_or_else(Error::usage)?;
+                if options
+                    .expected_version
+                    .replace(version.to_owned())
+                    .is_some()
+                {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(assignment) = value_option(argument, "--set", &mut rest)? {
+                options
+                    .sets
+                    .push(assignment.to_str().ok_or_else(Error::usage)?.to_owned());
+                continue;
+            }
+            if let Some(value) = value_option(argument, "--wait-timeout", &mut rest)? {
+                if options
+                    .wait
+                    .timeout
+                    .replace(duration(value.to_str().ok_or_else(Error::usage)?)?)
+                    .is_some()
+                {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            match argument.to_str() {
+                Some("--") => {
+                    literal = true;
+                    continue;
+                }
+                Some("--wait") if !options.wait.enabled => {
+                    options.wait.enabled = true;
+                    continue;
+                }
+                Some("--require-success") if !options.wait.require_success => {
+                    options.wait.require_success = true;
+                    continue;
+                }
+                Some("--validate-only") if !options.validate_only => {
+                    options.validate_only = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if options.share.replace(share_argument(argument)?).is_some() {
+            return Err(Error::usage());
+        }
+    }
+    if (!options.wait.enabled && (options.wait.timeout.is_some() || options.wait.require_success))
+        || (options.validate_only && (options.wait.enabled || options.invite_file.is_some()))
+    {
+        return Err(Error::usage());
+    }
+    Ok(options)
 }
 
 fn help_flag(value: &OsStr) -> bool {
@@ -699,24 +823,10 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
         Command::Revoke { share, email } => {
             finite(output, access::revoke(&session, &share, &email))
         }
-        Command::Submit {
-            share,
-            invite_file,
-            wait,
-            timeout,
-            require_success,
-        } => submission::submit(
-            &session,
-            &root,
-            share.as_deref(),
-            invite_file.as_deref(),
-            submission::Wait {
-                enabled: wait,
-                timeout,
-                require_success,
-            },
-            output,
-        ),
+        Command::Init { share, path } => {
+            submission::init(&session, &local::resolve(&root.path, &path), &share, output)
+        }
+        Command::Submit(options) => submission::submit(&session, &root, options, output),
         Command::Collect { run, wait } => submission::collect(&session, &root, &run, wait, output),
         _ => unreachable!(),
     }
@@ -746,6 +856,7 @@ fn invocation_command(values: &[OsString]) -> &'static str {
         Some("share") => "share",
         Some("shares") => "shares",
         Some("describe") => "describe",
+        Some("init") => "init",
         Some("submit") => "submit",
         Some("collect") => "collect",
         Some("auth") => match words.next() {
@@ -809,7 +920,8 @@ fn main() -> ExitCode {
             Command::AccessList(_) => "access list",
             Command::Accept(_) => "access accept",
             Command::Revoke { .. } => "access revoke",
-            Command::Submit { .. } => "submit",
+            Command::Init { .. } => "init",
+            Command::Submit(_) => "submit",
             Command::Collect { .. } => "collect",
         },
         Err(_) => invocation_command(&values),

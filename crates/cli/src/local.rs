@@ -243,6 +243,19 @@ impl Dir {
         Ok(dir)
     }
 
+    pub fn open_optional(path: &Path) -> Result<Option<Self>> {
+        let mut current = Self::open(Path::new("/"), false)?;
+        for component in path.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) if current.stat(name)?.is_none() => return Ok(None),
+                Component::Normal(name) => current = current.child(name)?,
+                _ => return Err(Error::invalid("Expected a normalized local path")),
+            }
+        }
+        Ok(Some(current))
+    }
+
     pub fn child(&self, name: impl AsRef<OsStr>) -> Result<Self> {
         let name = name.as_ref();
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -273,8 +286,8 @@ impl Dir {
         self.child(name)
     }
 
-    pub fn stat(&self, name: &str) -> Result<Option<fs::Stat>> {
-        match fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW) {
+    pub fn stat(&self, name: impl AsRef<OsStr>) -> Result<Option<fs::Stat>> {
+        match fs::statat(&self.file, name.as_ref(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(Some(stat)),
             Err(rustix::io::Errno::NOENT) => Ok(None),
             error => map_fs(error).map(Some),
@@ -499,10 +512,6 @@ pub fn required_number(value: &Value, key: &str) -> Result<u64> {
         .ok_or_else(|| Error::invalid("Missing required integer"))
 }
 
-pub fn empty_parameters(value: &Value) -> bool {
-    value.as_object().is_some_and(Map::is_empty)
-}
-
 pub fn input_contract(inputs: &Value) -> bool {
     let Some(files) = inputs["files"].as_object() else {
         return false;
@@ -548,10 +557,4 @@ pub fn file_extensions(value: &Value) -> bool {
                     && distinct.insert(extension)
             })
     })
-}
-
-pub fn simple_contract(inputs: &Value) -> bool {
-    input_contract(inputs)
-        && empty_parameters(&inputs["files"])
-        && empty_parameters(&inputs["parameters"]["properties"])
 }

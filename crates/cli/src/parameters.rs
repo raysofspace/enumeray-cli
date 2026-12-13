@@ -1,5 +1,5 @@
 // This contract code is also compiled by the service from its pinned public tree.
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -183,16 +183,4 @@ pub fn effective(schema: &Value, supplied: &Value) -> Result<Value, String> {
         }
     }
     Ok(Value::Object(values))
-}
-
-pub fn defaults(schema: &Value) -> Map<String, Value> {
-    schema["properties"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, spec)| {
-            spec.get("default")
-                .map(|value| (name.clone(), value.clone()))
-        })
-        .collect()
 }
