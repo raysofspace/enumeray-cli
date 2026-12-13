@@ -491,7 +491,9 @@ fn verify_saved(run: &Dir, record: &Value, session: &Session) -> Result<()> {
         ));
     }
     let inputs = run.child("inputs")?;
-    if inputs.read("parameters.json", input::MAX_PARAMETERS)? != canonical(&record["parameters"])? {
+    if inputs.read("parameters.json", crate::parameters::MAX_BYTES)?
+        != canonical(&record["parameters"])?
+    {
         return Err(Error::corruption());
     }
     let entries = request["entries"]

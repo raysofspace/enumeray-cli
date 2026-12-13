@@ -7,7 +7,6 @@ use std::io::Read;
 use std::path::Path;
 
 pub const MAX_FILE: u64 = 167_772_160_000;
-pub const MAX_PARAMETERS: usize = 1 << 20;
 
 pub struct Plan {
     pub parameters: Value,
@@ -186,7 +185,7 @@ fn parameter_values(
     }
     let effective = parameters::effective(schema, &supplied)
         .map_err(|key| bad_parameter("Invalid or missing effective parameter", &key))?;
-    if canonical(&effective)?.len() > MAX_PARAMETERS {
+    if canonical(&effective)?.len() > parameters::MAX_BYTES {
         return Err(Error::new(
             2,
             "limit_exceeded",
