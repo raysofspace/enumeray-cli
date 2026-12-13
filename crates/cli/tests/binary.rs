@@ -22,7 +22,11 @@ fn identifies_the_development_build() {
 
 #[test]
 fn rejects_unsupported_invocations_without_echoing_arguments() {
-    for args in [vec![], vec!["share"], vec!["--help", "private-argument"]] {
+    for args in [
+        vec![],
+        vec!["share", "one", "two"],
+        vec!["--help", "private-argument"],
+    ] {
         let out = Command::new(env!("CARGO_BIN_EXE_enumeray"))
             .args(args)
             .output()
