@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 fn blob<'a>(file: &Fingerprint<'a>) -> Blob<'a> {
     Blob {
@@ -361,6 +362,9 @@ fn existing_record(root: &Dir, record: &Value) -> Result<bool> {
 fn compatible(left: &Value, right: &Value) -> Result<bool> {
     let lr = required_number(left, "observation_revision").map_err(|_| conflict())?;
     let rr = required_number(right, "observation_revision").map_err(|_| conflict())?;
+    if ![left, right].into_iter().all(valid_finalized_observation) {
+        return Ok(false);
+    }
     if lr == rr {
         return Ok(canonical(left)? == canonical(right)?);
     }
@@ -385,25 +389,7 @@ fn compatible(left: &Value, right: &Value) -> Result<bool> {
         .as_object()
         .zip(newer.as_object())
         .is_some_and(|(before, after)| before.keys().eq(after.keys()));
-    let valid_changes = [older, newer].iter().all(|observation| {
-        matches!(
-            observation["cancellation"].as_str(),
-            Some("none" | "requested" | "unsupported" | "confirmed" | "superseded")
-        ) && observation["logs_closed"].is_boolean()
-            && settled.iter().all(|key| {
-                observation[*key].is_null()
-                    || observation[*key].as_str().is_some_and(|value| {
-                        value.ends_with('Z')
-                            && time::OffsetDateTime::parse(
-                                value,
-                                &time::format_description::well_known::Rfc3339,
-                            )
-                            .is_ok()
-                    })
-            })
-    });
     Ok(same_fields
-        && valid_changes
         && !older["result"].is_null()
         && fixed.iter().all(|key| older[*key] == newer[*key])
         && settled
@@ -413,6 +399,37 @@ fn compatible(left: &Value, right: &Value) -> Result<bool> {
         && ["execution_budget", "recovery"]
             .iter()
             .all(|key| older[*key] == newer[*key]))
+}
+
+fn valid_finalized_observation(observation: &Value) -> bool {
+    let Some(logs_closed) = observation["logs_closed"].as_bool() else {
+        return false;
+    };
+    let closed_recovery = observation["recovery"]["closed_at"].is_string();
+    let expiry = &observation["expires_at"];
+    let valid_expiry = if logs_closed || closed_recovery {
+        valid_timestamp(expiry)
+    } else {
+        expiry.is_null()
+    };
+    matches!(
+        (
+            observation["state"].as_str(),
+            observation["cancellation"].as_str()
+        ),
+        (
+            Some("succeeded" | "failed"),
+            Some("none" | "unsupported" | "superseded")
+        ) | (Some("cancelled"), Some("confirmed"))
+    ) && valid_timestamp(&observation["finished_at"])
+        && (observation["started_at"].is_null() || valid_timestamp(&observation["started_at"]))
+        && valid_expiry
+}
+
+fn valid_timestamp(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|value| value.ends_with('Z') && OffsetDateTime::parse(value, &Rfc3339).is_ok())
 }
 
 #[cfg(test)]
