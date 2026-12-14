@@ -99,7 +99,7 @@ impl SnapshotPlan {
             }
             Some(Kind::Directory) => {
                 let dir = parent.child(name)?;
-                if !same_file(&stat, &dir.identity()?) {
+                if !same_file(&stat, &dir.identity()?) || !parent.same_mount_as(&dir)? {
                     return Err(path_error("Directory changed during inspection", path));
                 }
                 for name in dir.names()? {
@@ -139,7 +139,7 @@ impl SnapshotPlan {
                 continue;
             }
             let from = directory_at(source, folder, false)?;
-            let read = from.file(name)?;
+            let read = from.data_file(name)?;
             let opened =
                 fstat(&read).map_err(|_| path_error("Could not check the opened file", path))?;
             if !same_file(before, &opened) || !from.same_mount_at(name, &opened)? {
@@ -259,10 +259,23 @@ pub fn directory_at(root: &Dir, path: &str, create: bool) -> Result<Dir> {
             current.child(component)?
         };
         let observed = next.identity()?;
-        if observed.st_dev != device || !current.same_mount_at(component, &observed)? {
+        if observed.st_dev != device || !current.same_mount_as(&next)? {
             return Err(Error::local("Data path crosses a mount boundary"));
         }
         current = next;
     }
     Ok(current)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_paths_cannot_cross_the_open_root_mount() {
+        let root = Dir::open(std::path::Path::new("/"), false).unwrap();
+        let proc = root.child("proc").unwrap();
+        assert!(!root.same_mount_as(&proc).unwrap());
+        assert!(directory_at(&root, "proc", false).is_err());
+    }
 }

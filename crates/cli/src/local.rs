@@ -338,6 +338,34 @@ impl Dir {
         }
     }
 
+    fn same_data_mount(&self, file: &File) -> Result<bool> {
+        if self.identity()?.st_dev != map_fs(fs::fstat(file))?.st_dev {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mask = fs::StatxFlags::MNT_ID;
+            let root = map_fs(fs::statx(&self.file, "", AtFlags::EMPTY_PATH, mask))?;
+            let opened = map_fs(fs::statx(file, "", AtFlags::EMPTY_PATH, mask))?;
+            Ok((root.stx_mask & opened.stx_mask & mask.bits()) != 0
+                && root.stx_mnt_id == opened.stx_mnt_id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(true)
+    }
+
+    pub fn same_mount_as(&self, child: &Dir) -> Result<bool> {
+        self.same_data_mount(&child.file)
+    }
+
+    pub fn data_file(&self, name: &str) -> Result<File> {
+        let file = self.file(name)?;
+        if !self.same_data_mount(&file)? {
+            return Err(Error::invalid("Data file crosses a mount boundary"));
+        }
+        Ok(file)
+    }
+
     pub fn file(&self, name: &str) -> Result<File> {
         self.open_regular(name, OFlags::RDONLY)
     }
@@ -347,7 +375,11 @@ impl Dir {
     }
 
     pub(crate) fn update_file(&self, name: &str) -> Result<File> {
-        self.open_regular(name, OFlags::RDWR)
+        let file = self.open_regular(name, OFlags::RDWR)?;
+        if !self.same_data_mount(&file)? {
+            return Err(Error::invalid("Transfer file crosses a mount boundary"));
+        }
+        Ok(file)
     }
 
     fn open_regular(&self, name: &str, access: OFlags) -> Result<File> {
@@ -367,10 +399,16 @@ impl Dir {
     }
 
     pub fn read(&self, name: &str, max: usize) -> Result<Vec<u8>> {
+        Self::read_limited(self.file(name)?, max)
+    }
+
+    pub fn read_data(&self, name: &str, max: usize) -> Result<Vec<u8>> {
+        Self::read_limited(self.data_file(name)?, max)
+    }
+
+    fn read_limited(file: File, max: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        self.file(name)?
-            .take(max as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        file.take(max as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > max {
             return Err(Error::invalid("Local file exceeds the supported size"));
         }

@@ -341,6 +341,30 @@ struct DownloadJournal {
 }
 
 impl DownloadJournal {
+    fn saved(
+        scratch: &Dir,
+        scope: &Dir,
+        record: &str,
+        blob: &Blob<'_>,
+        target: &std::path::Path,
+    ) -> Result<Option<Self>> {
+        if scratch.stat(record)?.is_none() {
+            return Ok(None);
+        }
+        let journal: Self = read_as(scratch.json(record)?)?;
+        if journal.blob_id != blob.id
+            || journal.size != blob.size
+            || journal.digest != blob.digest
+            || journal.root != identity(&scope.identity()?)
+            || journal.destination != target
+            || journal.ranges.len() as u64 != blob.size.div_ceil(PART_BYTES).max(1)
+            || !local::uuid(&journal.temporary)
+        {
+            return Err(Error::corruption());
+        }
+        Ok(Some(journal))
+    }
+
     fn open(
         scratch: &Dir,
         scope: &Dir,
@@ -350,18 +374,10 @@ impl DownloadJournal {
     ) -> Result<(Self, File)> {
         let root = identity(&scope.identity()?);
         let count = blob.size.div_ceil(PART_BYTES).max(1);
-        let journal = if scratch.stat(record)?.is_some() {
-            let journal: Self = read_as(scratch.json(record)?)?;
-            if journal.blob_id != blob.id
-                || journal.size != blob.size
-                || journal.digest != blob.digest
-                || journal.root != root
-                || journal.destination != target
-                || journal.ranges.len() as u64 != count
-                || !local::uuid(&journal.temporary)
-            {
-                return Err(Error::corruption());
-            }
+        let saved = Self::saved(scratch, scope, record, blob, &target)?;
+        let journal = if let Some(journal) = saved
+            && scratch.stat(&journal.temporary)?.is_some()
+        {
             journal
         } else {
             let temporary = local::unique();
@@ -428,14 +444,6 @@ pub(crate) fn download(
         return Err(Error::corruption());
     }
     recheck_parent()?;
-    if destination.stat(name)?.is_some() {
-        return if matches_local(destination, name, &blob, deadline)? {
-            Ok(())
-        } else {
-            Err(file_conflict())
-        };
-    }
-
     let record = format!("{}.json", blob.id);
     let target = destination.path.join(name);
     let scope = scratch
@@ -449,8 +457,22 @@ pub(crate) fn download(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(Error::corruption)?;
-    if !scratch.is_bound_to(&scope, scratch_name)? {
+    if !scratch.is_bound_to(&scope, scratch_name)? || !scope.same_mount_as(scratch)? {
         return Err(Error::corruption());
+    }
+    if destination.stat(name)?.is_some() {
+        if !matches_local(destination, name, &blob, deadline)? {
+            return Err(file_conflict());
+        }
+        recheck_parent()?;
+        if let Some(journal) = DownloadJournal::saved(scratch, &scope, &record, &blob, &target)?
+            && scratch.stat(&journal.temporary)?.is_none()
+        {
+            // The final rename can survive an interruption before journal removal.
+            scratch.remove_file(&record)?;
+            scratch.sync()?;
+        }
+        return Ok(());
     }
     let (mut journal, mut pending) =
         DownloadJournal::open(scratch, &scope, &record, &blob, target)?;
@@ -503,7 +525,7 @@ pub(crate) fn download(
     }
     remaining(deadline)?;
     recheck_parent()?;
-    if !scratch.is_bound_to(&scope, scratch_name)? {
+    if !scratch.is_bound_to(&scope, scratch_name)? || !scope.same_mount_as(scratch)? {
         return Err(Error::corruption());
     }
     match scratch.install_file(&journal.temporary, destination, name) {
@@ -609,7 +631,7 @@ fn matches_local(
     blob: &Blob<'_>,
     deadline: Option<Instant>,
 ) -> Result<bool> {
-    let mut file = root.file(name).map_err(|_| file_conflict())?;
+    let mut file = root.data_file(name).map_err(|_| file_conflict())?;
     let before = file_stat(&file)?;
     if file.metadata()?.len() != blob.size {
         return Ok(false);

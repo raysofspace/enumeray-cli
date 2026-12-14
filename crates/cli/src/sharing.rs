@@ -822,7 +822,7 @@ fn prepare_execution(
         let inputs = staging.ensure("inputs")?;
         let effective = canonical(parameters)?;
         if inputs.stat("parameters.json")?.is_some() {
-            if inputs.read("parameters.json", crate::parameters::MAX_BYTES)? != effective {
+            if inputs.read_data("parameters.json", crate::parameters::MAX_BYTES)? != effective {
                 return Err(Error::corruption());
             }
         } else {
@@ -1300,8 +1300,8 @@ fn compare_smoke_outputs(
         .filter(|path| reference_tree.kind(path) == Some(Kind::File))
     {
         let (parent, leaf) = split(name);
-        let mut wanted = directory_at(expected, parent, false)?.file(leaf)?;
-        let mut made = directory_at(actual, parent, false)?.file(leaf)?;
+        let mut wanted = directory_at(expected, parent, false)?.data_file(leaf)?;
+        let mut made = directory_at(actual, parent, false)?.data_file(leaf)?;
         let size = wanted.metadata()?.len();
         if made.metadata()?.len() != size {
             return Err(smoke_mismatch(name));
@@ -1493,7 +1493,7 @@ fn publish_outputs(
         let reservation = json!({"target": {"kind": "output", "run_id": run, "assignment_id": assigned},
                                  "size": file.size, "sha256": file.digest});
         let key = saved_key(&uploads, &format!("{index}.json"), &reservation)?;
-        let source = directory_at(&bytes, parent, false)?.file(name)?;
+        let source = directory_at(&bytes, parent, false)?.data_file(name)?;
         let blob = transfer::upload(
             |method, path| worker.request(method, path),
             &key,

@@ -331,7 +331,7 @@ impl Inventory {
                     self.add(&full, json!({"path": full, "kind": "directory"}))?;
                 }
                 let selected = root.child(name)?;
-                if !same_file(&stat, &selected.identity()?) {
+                if !same_file(&stat, &selected.identity()?) || !root.same_mount_as(&selected)? {
                     return Err(Error::local("A source directory changed while staging"));
                 }
                 let copy = target.map(|dir| dir.ensure(name)).transpose()?;
@@ -373,7 +373,7 @@ impl Inventory {
         before: &Stat,
     ) -> Result<()> {
         portable(path)?;
-        let source = root.file(name)?;
+        let source = root.data_file(name)?;
         let opened = rustix::fs::fstat(&source)
             .map_err(|_| Error::local("Could not check the opened source file"))?;
         if !same_file(before, &opened) {
@@ -393,7 +393,7 @@ impl Inventory {
             let evidence = copy_hashed(&mut reader, &mut file)?;
             file.sync_all()?;
             target.sync()?;
-            if copy_hashed(target.file(name)?, io::sink())? != evidence {
+            if copy_hashed(target.data_file(name)?, io::sink())? != evidence {
                 return Err(Error::local("Staged bytes failed verification"));
             }
             evidence
@@ -781,21 +781,19 @@ pub fn smoke_fixture(root: &Dir, manifest: &Value) -> Result<Option<SmokeFixture
     let Some(path) = manifest["smoke_test"].as_str() else {
         return Ok(None);
     };
-    let mut fixture = root.child(path.split('/').next().unwrap_or_default())?;
-    for part in path.split('/').skip(1) {
-        fixture = fixture.child(part)?;
-    }
+    portable(path)?;
+    let fixture = data_tree::directory_at(root, path, false)?;
     if fixture.names()? != ["expected", "inputs"] {
         return Err(Error::invalid(
             "The smoke fixture must contain exactly inputs and expected directories",
         ));
     }
-    let inputs = fixture.child("inputs")?;
-    let expected = fixture.child("expected")?;
+    let inputs = data_tree::directory_at(&fixture, "inputs", false)?;
+    let expected = data_tree::directory_at(&fixture, "expected", false)?;
     file_tree(&inputs, &manifest["inputs"]["files"], true)?;
     file_tree(&expected, &manifest["outputs"], false)?;
     let raw = if inputs.stat("parameters.json")?.is_some() {
-        inputs.json("parameters.json")?
+        local::decode(&inputs.read_data("parameters.json", local::JSON_LIMIT)?)?
     } else {
         json!({})
     };

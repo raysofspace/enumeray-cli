@@ -295,7 +295,7 @@ pub fn init(session: &Session, path: &Path, share: &str, output: &Output) -> Res
         if name != "parameters.json"
             && match files[name]["kind"].as_str() {
                 Some("directory") => inputs.child(name)?.names()?.is_empty(),
-                _ => inputs.file(name)?.metadata()?.len() == 0,
+                _ => inputs.data_file(name)?.metadata()?.len() == 0,
             }
         {
             missing.push(path);
@@ -434,7 +434,7 @@ fn upload_inputs(session: &Session, run: &Dir, record: &mut Value) -> Result<()>
         }
         let (parent, name) = split(entry.path);
         let folder = directory_at(&inputs, parent, false)?;
-        let frozen = folder.file(name)?;
+        let frozen = folder.data_file(name)?;
         if frozen.metadata()?.len() != file.size {
             return Err(Error::corruption());
         }
@@ -691,7 +691,7 @@ fn verify_saved(run: &Dir, record: &Value, session: &Session) -> Result<()> {
         _ => return Err(Error::corruption()),
     }
     let inputs = run.child("inputs")?;
-    if inputs.read("parameters.json", crate::parameters::MAX_BYTES)?
+    if inputs.read_data("parameters.json", crate::parameters::MAX_BYTES)?
         != canonical(&record["parameters"])?
     {
         return Err(Error::corruption());

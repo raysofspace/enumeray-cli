@@ -63,6 +63,7 @@ pub fn install(
     let existing = open_outputs(run)?;
     let present = preflight(existing.as_ref(), &entries, deadline)?;
     let outputs = run.ensure("outputs")?;
+    bound(run, &outputs, "", &outputs)?;
     let scratch = run.ensure(".download")?;
     for entry in &entries {
         let (parent, name) = split(entry.path);
@@ -94,9 +95,12 @@ fn open_outputs(root: &Dir) -> Result<Option<Dir>> {
     {
         return Err(conflict());
     }
-    root.stat("outputs")?
-        .map(|_| root.child("outputs").map_err(|_| conflict()))
-        .transpose()
+    if root.stat("outputs")?.is_none() {
+        return Ok(None);
+    }
+    let outputs = root.child("outputs").map_err(|_| conflict())?;
+    bound(root, &outputs, "", &outputs)?;
+    Ok(Some(outputs))
 }
 
 fn preflight<'a>(
@@ -170,7 +174,7 @@ fn bound(root: &Dir, outputs: &Dir, parent: &str, folder: &Dir) -> Result<()> {
     let current = Dir::open(&root.path, false)?.identity()?;
     if (before.st_dev, before.st_ino) != (current.st_dev, current.st_ino)
         || !outputs.is_bound_to(root, "outputs")?
-        || outputs.identity()?.st_dev != before.st_dev
+        || !root.same_mount_as(outputs)?
     {
         return Err(conflict());
     }
@@ -212,6 +216,7 @@ pub fn export(
     let existing = open_outputs(&destination)?;
     preflight(existing.as_ref(), &entries, None)?;
     let outputs = destination.ensure("outputs")?;
+    bound(&destination, &outputs, "", &outputs)?;
     let temporary = format!(".export-{}", local::unique());
     let scratch = destination.mkdir(&temporary)?;
     let copied = (|| {
@@ -229,7 +234,7 @@ pub fn export(
                 }
                 continue;
             }
-            let original = directory_at(&source, parent, false)?.file(name)?;
+            let original = directory_at(&source, parent, false)?.data_file(name)?;
             let staging = local::unique();
             let mut pending = scratch.create_file(&staging, Mode::RUSR | Mode::WUSR)?;
             let read = std::io::Read::take(original, file.size + 1);

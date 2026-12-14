@@ -88,7 +88,7 @@ pub fn inspect(
         let directory = root.as_ref().expect("the listing has a root");
         let name = "parameters.json";
         let opened = directory
-            .file(name)
+            .data_file(name)
             .map_err(|_| bad_path("Expected a safe regular input file", name))?;
         let stat =
             fs::fstat(&opened).map_err(|_| bad_path("Could not inspect input file", name))?;
