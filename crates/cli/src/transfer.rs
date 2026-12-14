@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -312,7 +312,16 @@ pub(crate) fn upload(
         retry.check()?;
         let part_size = (size - offset).min(PART_BYTES);
         let mut bytes = vec![0; part_size as usize];
-        source.read_exact(&mut bytes)?;
+        match source.read_exact(&mut bytes) {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(Error::new(
+                    1,
+                    "integrity_error",
+                    "The upload source is shorter than its recorded size",
+                ));
+            }
+            result => result?,
+        }
         whole.update(&bytes);
         let part = Part {
             part: number as u32,
@@ -871,7 +880,9 @@ fn identity(stat: &fs::Stat) -> (u64, u64) {
 }
 
 fn file_stat(file: &File) -> Result<fs::Stat> {
-    fs::fstat(file).map_err(|_| Error::local("Could not check the temporary file identity"))
+    fs::fstat(file).map_err(|error| {
+        Error::local("Could not check the temporary file identity").with_local_io(&error.into())
+    })
 }
 
 fn valid_digest(digest: &str) -> bool {

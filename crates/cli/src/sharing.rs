@@ -795,6 +795,7 @@ impl ExecutionContext<'_> {
                     publish_logs(self.worker, endpoint, &current, &logs)?;
                 }
                 settle_result(self.worker, self.release, job, endpoint, &current)
+                    .map_err(result_delivery_error)
             })();
             match outcome {
                 Ok(()) => return Ok(true),
@@ -1837,10 +1838,14 @@ fn output_tree_integrity() -> Error {
     )
 }
 
-fn snapshot_read_error(mut error: Error, integrity: fn() -> Error) -> Error {
+fn result_delivery_error(mut error: Error) -> Error {
+    error.retryable |= error.local_io_failure;
+    error
+}
+
+fn snapshot_read_error(error: Error, integrity: fn() -> Error) -> Error {
     if error.local_io_failure {
-        error.retryable = true;
-        return error;
+        return result_delivery_error(error);
     }
     integrity()
 }
@@ -1911,7 +1916,9 @@ fn publish_outputs(
         } else {
             saved_key(&uploads, &key_name, &reservation)?
         };
-        let source = directory_at(&bytes, parent)?.data_file(name)?;
+        let source = directory_at(&bytes, parent)
+            .and_then(|folder| folder.data_file(name))
+            .map_err(|error| snapshot_read_error(error, output_tree_integrity))?;
         let blob = transfer::upload(
             |method, path| worker.transfer_request(method, path),
             &key,
@@ -1969,6 +1976,31 @@ fn snapshot_outputs(
 mod tests {
     use super::*;
     use crate::local::hash;
+
+    #[test]
+    fn result_delivery_retries_temporary_storage_failures() {
+        use rustix::io::Errno;
+        let filesystem_error =
+            |error: Errno| Error::from(std::io::Error::from_raw_os_error(error.raw_os_error()));
+        let temporary = result_delivery_error(filesystem_error(Errno::IO));
+        assert_eq!(temporary.code, "local_error");
+        assert!(temporary.retryable());
+
+        let missing = result_delivery_error(filesystem_error(Errno::NOENT));
+        assert!(!missing.retryable());
+        let corrupt = result_delivery_error(Error::corruption());
+        assert_eq!(corrupt.code, "integrity_error");
+        assert!(!corrupt.retryable());
+
+        let conflict = Error::service(409, &json!({"code": "blob_conflict", "retryable": false}));
+        let conflict = result_delivery_error(conflict);
+        assert_eq!(conflict.code, "blob_conflict");
+        assert!(!conflict.retryable());
+        let unavailable = Error::service(503, &json!({"code": "unavailable", "retryable": true}));
+        let unavailable = result_delivery_error(unavailable);
+        assert_eq!(unavailable.code, "unavailable");
+        assert!(unavailable.retryable());
+    }
 
     #[test]
     fn reopened_output_inventory_requires_its_empty_directory() {
