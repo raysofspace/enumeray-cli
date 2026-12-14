@@ -339,11 +339,12 @@ impl Dir {
     }
 
     fn same_data_mount(&self, file: &File) -> Result<bool> {
-        if self.identity()?.st_dev != map_fs(fs::fstat(file))?.st_dev {
-            return Ok(false);
-        }
+        let same_device = self.identity()?.st_dev == map_fs(fs::fstat(file))?.st_dev;
         #[cfg(target_os = "linux")]
         {
+            if !same_device {
+                return Ok(false);
+            }
             let mask = fs::StatxFlags::MNT_ID;
             let root = map_fs(fs::statx(&self.file, "", AtFlags::EMPTY_PATH, mask))?;
             let opened = map_fs(fs::statx(file, "", AtFlags::EMPTY_PATH, mask))?;
@@ -351,7 +352,7 @@ impl Dir {
                 && root.stx_mnt_id == opened.stx_mnt_id)
         }
         #[cfg(not(target_os = "linux"))]
-        Ok(true)
+        Ok(same_device)
     }
 
     pub fn same_mount_as(&self, child: &Dir) -> Result<bool> {
