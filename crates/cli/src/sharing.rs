@@ -2165,6 +2165,14 @@ mod tests {
         let outside = home.mkdir("outside").unwrap();
         for name in ["inputs", "outputs", "work"] {
             let mut program = local_program(&release, &job, &tree, &local::unique()).unwrap();
+            assert_eq!(
+                program.inputs.path.as_os_str(),
+                tree.path.join("inputs").as_os_str()
+            );
+            assert_eq!(
+                program.outputs.path.as_os_str(),
+                tree.path.join("outputs").as_os_str()
+            );
             tree.rename(name, &tree, "original").unwrap();
             std::os::unix::fs::symlink(&outside.path, tree.path.join(name)).unwrap();
             assert!(local_program(&release, &job, &tree, &local::unique()).is_err());
