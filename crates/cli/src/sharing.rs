@@ -938,7 +938,11 @@ fn prepare_execution<T>(
                 "The staging directory or its inputs changed before publication",
             ));
         }
-        job.rename(".prepare", job, "execution")?;
+        if !job.install_exclusive(".prepare", job, "execution")? {
+            return Err(Error::local(
+                "Execution directory appeared during preparation",
+            ));
+        }
         if !execution_bound(job, "execution", &staging, Some(inputs))? {
             return Err(Error::local(
                 "The execution directory or its inputs changed during publication",
@@ -2136,6 +2140,26 @@ mod tests {
         }
         assert_eq!(target.read("untouched", 8).unwrap(), b"sentinel");
         std::fs::remove_dir_all(&fixture.path).unwrap();
+    }
+
+    #[test]
+    fn preparation_preserves_an_execution_directory_created_during_fill() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let mut destination = None;
+        let result = prepare_execution(&job, &json!({}), |_| {
+            destination = Some(job.mkdir("execution")?);
+            Ok(())
+        });
+        assert!(result.is_err());
+        let visible = job.child("execution").unwrap();
+        assert!(destination.unwrap().same_directory(&visible).unwrap());
+        assert!(visible.names().unwrap().is_empty());
+        assert!(job.stat(".prepare").unwrap().is_none());
+        std::fs::remove_dir_all(&job.path).unwrap();
     }
 
     #[test]

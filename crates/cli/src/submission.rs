@@ -64,7 +64,7 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
     if let Some(path) = &options.invite_file {
         crate::access::accept(session, workspace, path, Some(share))?;
     } else {
-        transfer::Retry::default().run(|| session.verify())?;
+        transfer::Retry::default().run(|| session.verify_for_submit(None))?;
     }
     let description = crate::access::describe(session, share)?;
     let version = preflight(&description, &options)?;
@@ -231,10 +231,7 @@ fn resume(
         .map(|(loaded, timeout)| loaded + timeout);
     let verified = verify_saved(&run, &record, session, deadline).and_then(|_| {
         transfer::Retry::collection(deadline)
-            .run(|| match deadline {
-                Some(deadline) => session.verify_collection(deadline),
-                None => session.verify(),
-            })
+            .run(|| session.verify_for_submit(deadline))
             .map_err(|error| submission_error(error, &run, &record))
     });
     match verified {

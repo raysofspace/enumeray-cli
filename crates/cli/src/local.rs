@@ -658,7 +658,7 @@ impl Dir {
             }
             file.write_all(bytes)?;
             file.sync_all()?;
-            self.install_file(&staging, self, name)
+            self.install_exclusive(&staging, self, name)
         })();
         if !matches!(result, Ok(true)) {
             let _ = self.remove_file(&staging);
@@ -687,7 +687,7 @@ impl Dir {
         }))
     }
 
-    pub fn install_file(&self, staging: &str, target: &Self, name: &str) -> Result<bool> {
+    pub fn install_exclusive(&self, staging: &str, target: &Self, name: &str) -> Result<bool> {
         match fs::renameat_with(
             &self.file,
             staging,

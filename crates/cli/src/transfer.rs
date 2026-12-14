@@ -738,7 +738,7 @@ pub(crate) fn download(
     if !scratch.is_bound_to(&scope, scratch_name)? || !scope.same_mount_as(scratch)? {
         return Err(Error::corruption());
     }
-    if !scratch.install_file(&journal.temporary, destination, name)? {
+    if !scratch.install_exclusive(&journal.temporary, destination, name)? {
         if !matches_local(destination, name, &blob, retry)? {
             return Err(file_conflict());
         }

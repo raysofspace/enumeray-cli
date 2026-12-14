@@ -246,7 +246,7 @@ pub fn export(
             }
             pending.sync_all()?;
             bound(&destination, &outputs, parent, &folder)?;
-            if !scratch.install_file(&staging, &folder, name)? {
+            if !scratch.install_exclusive(&staging, &folder, name)? {
                 if !transfer::check_local(&folder, name, &blob(file)).map_err(|_| conflict())? {
                     return Err(conflict());
                 }
@@ -261,7 +261,7 @@ pub fn export(
         } else {
             scratch.write_private_file("run.json", &canonical(record)?)?;
             bound(&destination, &outputs, "", &outputs)?;
-            if !scratch.install_file("run.json", &destination, "run.json")?
+            if !scratch.install_exclusive("run.json", &destination, "run.json")?
                 && !existing_record(&destination, record)?
             {
                 return Err(conflict());

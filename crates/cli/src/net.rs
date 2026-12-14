@@ -126,11 +126,13 @@ impl Session {
         self.active.confirm_account(&account)
     }
 
-    pub(crate) fn verify_collection(&self, deadline: Instant) -> Result<()> {
-        let account = self
-            .request(Method::GET, "/me")
-            .collection_until(deadline)
-            .json(&[200])?;
+    pub(crate) fn verify_for_submit(&self, deadline: Option<Instant>) -> Result<()> {
+        let request = self.request(Method::GET, "/me");
+        let request = match deadline {
+            Some(deadline) => request.collection_until(deadline),
+            None => request,
+        };
+        let account = request.transfer_json(&[200])?;
         self.active.confirm_account(&account)
     }
 
