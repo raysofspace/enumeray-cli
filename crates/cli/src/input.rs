@@ -1,7 +1,7 @@
 use crate::data_tree::{SnapshotPlan, declared_kind, limit_error};
 use crate::local::{self, Dir, canonical, decode, required_number, same_file};
 use crate::{Error, Result, parameters};
-use rustix::fs::{self, Mode, Stat};
+use rustix::fs::{self, FileType, Mode, Stat};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;
@@ -31,14 +31,14 @@ pub fn inspect(
     let root = match selected {
         Some(path) => {
             let path = local::resolve(&workspace.path, path);
-            check_root(&path, workspace, state_root)?;
+            check_root_path(&path, workspace, state_root)?;
             Some(
                 Dir::open(&path, false)
                     .map_err(|_| Error::invalid("Expected an existing safe --inputs directory"))?,
             )
         }
         None if workspace.stat("inputs")?.is_some() => {
-            check_root(&workspace.path.join("inputs"), workspace, state_root)?;
+            check_root_path(&workspace.path.join("inputs"), workspace, state_root)?;
             Some(
                 workspace
                     .child("inputs")
@@ -48,7 +48,10 @@ pub fn inspect(
         None => None,
     };
     let names = match &root {
-        Some(root) => root.names()?,
+        Some(root) => {
+            check_open_root(root, workspace, state_root)?;
+            root.names()?
+        }
         None => Vec::new(),
     };
     let files = contract["files"].as_object().expect("checked declaration");
@@ -123,7 +126,7 @@ pub fn inspect(
     })
 }
 
-fn check_root(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()> {
+fn check_root_path(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()> {
     for control in [
         &workspace.path.join("runs"),
         &workspace.path.join(".enumeray"),
@@ -147,10 +150,32 @@ fn check_root(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()> {
                 "The input directory overlaps Enumeray state",
             ));
         }
-        if name == Some("runs")
+    }
+    Ok(())
+}
+
+fn check_open_root(root: &Dir, workspace: &Dir, state_root: &Path) -> Result<()> {
+    let protected = [
+        directory_child(workspace, "runs")?,
+        directory_child(workspace, ".enumeray")?,
+        Dir::open_optional(state_root)?,
+    ];
+    for private in protected.into_iter().flatten() {
+        if private.contains_directory(root)? || root.contains_directory(&private)? {
+            return Err(Error::invalid(
+                "The input directory overlaps Enumeray state",
+            ));
+        }
+    }
+    for ancestor in root.path.ancestors() {
+        let name = ancestor.file_name().and_then(|name| name.to_str());
+        if name.map(local::folded).as_deref() == Some("runs")
             && let Some(parent) = ancestor.parent()
-            && let Some(meta) = Dir::open_optional(&parent.join(".enumeray"))?
-            && meta.stat("workspace.json")?.is_some()
+            && let Some(parent) = Dir::open_optional(parent)?
+            && let Some(runs) = directory_child(&parent, "runs")?
+            && runs.contains_directory(root)?
+            && parent.stat(".enumeray")?.is_some()
+            && parent.child(".enumeray")?.stat("workspace.json")?.is_some()
         {
             return Err(Error::invalid(
                 "The input directory overlaps another workspace's runs",
@@ -158,6 +183,14 @@ fn check_root(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn directory_child(parent: &Dir, name: &str) -> Result<Option<Dir>> {
+    parent
+        .stat(name)?
+        .filter(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+        .map(|_| parent.child(name))
+        .transpose()
 }
 
 fn parameter_values(
@@ -271,6 +304,79 @@ fn check_parameter_identity(root: &Dir, before: Option<&Stat>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_root_rejects_case_aliases_of_reserved_directories() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let fixture = parent.mkdir(&local::unique()).unwrap();
+        let workspace = fixture.mkdir("workspace").unwrap();
+        let other = fixture.mkdir("other").unwrap();
+        other
+            .mkdir(".enumeray")
+            .unwrap()
+            .write_new("workspace.json", b"{}", Mode::RUSR)
+            .unwrap();
+        let state = fixture.mkdir("private-state").unwrap();
+        let description = json!({"max_input_bytes": 100, "inputs": {
+            "files": {"readings.csv": {"kind": "file"}},
+            "parameters": {"type": "object", "additionalProperties": false, "properties": {}},
+        }});
+
+        for (root, reserved, spelling) in [
+            (&workspace, "runs", "RuNs"),
+            (&other, "runs", "RuNs"),
+            (&fixture, "private-state", "Private-State"),
+        ] {
+            let control = root.ensure(reserved).unwrap();
+            let case_alias = root.stat(spelling).unwrap().is_some();
+            root.ensure(spelling)
+                .unwrap()
+                .mkdir("existing-run")
+                .unwrap()
+                .mkdir("inputs")
+                .unwrap()
+                .write_new("readings.csv", b"fixture", Mode::RUSR)
+                .unwrap();
+            let input = root.path.join(spelling).join("existing-run/inputs");
+            let plan = inspect(&workspace, Some(&input), &state.path, &description, &[]);
+            if case_alias {
+                let error = plan.err().expect("a reserved directory alias was accepted");
+                assert_eq!(error.code, "invalid_input");
+                assert!(error.message.contains("overlaps"));
+                assert_eq!(
+                    control
+                        .child("existing-run")
+                        .unwrap()
+                        .child("inputs")
+                        .unwrap()
+                        .read("readings.csv", 100)
+                        .unwrap(),
+                    b"fixture"
+                );
+            } else {
+                assert!(plan.is_ok(), "an independent input directory was rejected");
+                assert!(control.stat("existing-run").unwrap().is_none());
+            }
+        }
+
+        if fixture.stat("Workspace").unwrap().is_some() {
+            let ancestor = fixture.path.join("Workspace");
+            let error = inspect(&workspace, Some(&ancestor), &state.path, &description, &[])
+                .err()
+                .expect("an ancestor of a reserved directory was accepted");
+            assert_eq!(error.code, "invalid_input");
+            assert!(error.message.contains("overlaps"));
+        }
+
+        workspace
+            .mkdir("inputs")
+            .unwrap()
+            .write_new("readings.csv", b"fixture", Mode::RUSR)
+            .unwrap();
+        assert!(inspect(&workspace, None, &state.path, &description, &[]).is_ok());
+        std::fs::remove_dir_all(&fixture.path).unwrap();
+    }
 
     #[test]
     fn freezing_rejects_replaced_parameter_identity_with_the_same_inventory() {
