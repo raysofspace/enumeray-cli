@@ -4,10 +4,9 @@ use crate::net::Session;
 use crate::submission::copy_hashed;
 use crate::transfer::{self, Blob};
 use crate::{Error, Result};
-use rustix::fs::Mode;
+use rustix::fs::{FileType, Mode};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Instant;
 
@@ -170,17 +169,13 @@ fn verify_tree(
 }
 
 fn bound(root: &Dir, outputs: &Dir, parent: &str, folder: &Dir) -> Result<()> {
-    let before = root.identity()?;
-    let current = Dir::open(&root.path, false)?.identity()?;
-    if (before.st_dev, before.st_ino) != (current.st_dev, current.st_ino)
+    if !root.same_directory(&Dir::open(&root.path, false)?)?
         || !outputs.is_bound_to(root, "outputs")?
         || !root.same_mount_as(outputs)?
     {
         return Err(conflict());
     }
-    let actual = directory_at(outputs, parent)?.identity()?;
-    let opened = folder.identity()?;
-    if (actual.st_dev, actual.st_ino) != (opened.st_dev, opened.st_ino) {
+    if !directory_at(outputs, parent)?.same_directory(folder)? {
         return Err(conflict());
     }
     Ok(())
@@ -193,25 +188,15 @@ pub fn export(
     record: &Value,
     path: &Path,
 ) -> Result<()> {
-    for private in [
-        workspace.path.join("runs"),
-        workspace.path.join("inputs"),
-        workspace.path.join(".enumeray"),
-        session.state_dir.clone(),
-    ] {
-        if private.starts_with(path) || path.starts_with(private) {
-            return Err(Error::invalid(
-                "The export destination overlaps a data or control directory",
-            ));
-        }
-    }
-    let state = Dir::open(&session.state_dir, false)?.ensure("export-locks")?;
-    let _lock = state.lock(&local::hash(path.as_os_str().as_bytes()))?;
     let entries = data_tree::inventory(&record["observation"]["result"]["entries"], true)?;
     let entries: Vec<_> = entries.iter().collect();
     let source = run.child("outputs")?;
     verify_tree(run, &source, &entries, None)?;
-    let destination = Dir::open(path, true)?;
+    let state = Dir::open(&session.state_dir, false)?;
+    let destination = open_export(path, workspace, run, &state)?;
+    let identity = destination.identity()?;
+    let locks = state.ensure("export-locks")?;
+    let _lock = locks.lock(&format!("{}-{}", identity.st_dev, identity.st_ino))?;
     let record_exists = existing_record(&destination, record)?;
     let existing = open_outputs(&destination)?;
     preflight(existing.as_ref(), &entries, None)?;
@@ -256,15 +241,75 @@ pub fn export(
             if !existing_record(&destination, record)? {
                 return Err(conflict());
             }
-        } else if !destination.install_private_file("run.json", &canonical(record)?)?
-            && !existing_record(&destination, record)?
-        {
-            return Err(conflict());
+        } else {
+            scratch.write_private_file("run.json", &canonical(record)?)?;
+            bound(&destination, &outputs, "", &outputs)?;
+            if !scratch.install_file("run.json", &destination, "run.json")?
+                && !existing_record(&destination, record)?
+            {
+                return Err(conflict());
+            }
         }
         destination.sync()
     })();
     let cleanup = destination.discard_tree(&temporary, &scratch);
-    copied.and(cleanup)
+    copied.and(cleanup)?;
+    bound(&destination, &outputs, "", &outputs)
+}
+
+fn open_export(path: &Path, workspace: &Dir, run: &Dir, state: &Dir) -> Result<Dir> {
+    let overlap = || Error::invalid("The export destination overlaps a data or control directory");
+    let slots = ["runs", "inputs", ".enumeray"];
+    for private in slots
+        .map(|slot| workspace.path.join(slot))
+        .iter()
+        .chain([&state.path])
+    {
+        if private.starts_with(path) || path.starts_with(private) {
+            return Err(overlap());
+        }
+    }
+
+    let mut controls = Vec::new();
+    for slot in slots {
+        if let Some(directory) = open_workspace_directory(workspace, slot)? {
+            controls.push(directory);
+        }
+    }
+    let mut protected = vec![run, state];
+    protected.extend(&controls);
+
+    // Detect folded lookup in this workspace so creating a destination can't
+    // also create a reserved slot that is currently absent.
+    let case_insensitive = match open_workspace_directory(workspace, "RUNS")? {
+        Some(alias) => workspace.child("runs")?.same_directory(&alias)?,
+        None => false,
+    };
+    Dir::open_checked(path, true, |opened, next| {
+        for &private in &protected {
+            if opened.same_directory(private)?
+                || (next.is_none() && opened.contains_directory(private)?)
+            {
+                return Err(overlap());
+            }
+        }
+        if case_insensitive
+            && let Some(name) = next.and_then(|name| name.to_str())
+            && slots.contains(&local::folded(name).as_str())
+            && opened.same_directory(workspace)?
+        {
+            return Err(overlap());
+        }
+        Ok(())
+    })
+}
+
+fn open_workspace_directory(workspace: &Dir, name: &str) -> Result<Option<Dir>> {
+    workspace
+        .stat(name)?
+        .filter(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+        .map(|_| workspace.child(name))
+        .transpose()
 }
 
 fn existing_record(root: &Dir, record: &Value) -> Result<bool> {
@@ -352,4 +397,28 @@ fn compatible(left: &Value, right: &Value) -> Result<bool> {
         && ["execution_budget", "recovery"]
             .iter()
             .all(|key| older[*key] == newer[*key]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_distinguishes_workspace_roots_from_an_independent_destination() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let fixture = parent.mkdir(&local::unique()).unwrap();
+        let workspace = fixture.mkdir("workspace").unwrap();
+        let runs = workspace.mkdir("runs").unwrap();
+        let run = runs.mkdir("run").unwrap();
+        let state = fixture.mkdir("state").unwrap();
+        let destination_path = fixture.path.join("results");
+        let destination = open_export(&destination_path, &workspace, &run, &state).unwrap();
+        let reopened = Dir::open(&destination_path, false).unwrap();
+        assert!(destination.same_directory(&reopened).unwrap());
+        assert!(runs.contains_directory(&run).unwrap());
+        assert!(!destination.contains_directory(&runs).unwrap());
+        assert!(open_export(&runs.path, &workspace, &run, &state).is_err());
+        std::fs::remove_dir_all(&fixture.path).unwrap();
+    }
 }

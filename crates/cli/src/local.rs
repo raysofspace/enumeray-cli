@@ -220,6 +220,14 @@ pub struct Dir {
 
 impl Dir {
     pub fn open(path: &Path, create: bool) -> Result<Self> {
+        Self::open_checked(path, create, |_, _| Ok(()))
+    }
+
+    pub(crate) fn open_checked(
+        path: &Path,
+        create: bool,
+        check: impl Fn(&Self, Option<&OsStr>) -> Result<()>,
+    ) -> Result<Self> {
         if !path.is_absolute() {
             return Err(Error::invalid("Expected an absolute local path"));
         }
@@ -233,6 +241,7 @@ impl Dir {
             match part {
                 Component::RootDir => {}
                 Component::Normal(name) => {
+                    check(&dir, Some(name))?;
                     dir = if create {
                         dir.ensure(name)?
                     } else {
@@ -242,6 +251,7 @@ impl Dir {
                 _ => return Err(Error::invalid("Expected a normalized local path")),
             }
         }
+        check(&dir, None)?;
         Ok(dir)
     }
 
@@ -324,6 +334,26 @@ impl Dir {
 
     pub fn identity(&self) -> Result<fs::Stat> {
         map_fs(fs::fstat(&self.file))
+    }
+
+    pub(crate) fn same_directory(&self, other: &Self) -> Result<bool> {
+        let left = self.identity()?;
+        let right = other.identity()?;
+        Ok((left.st_dev, left.st_ino) == (right.st_dev, right.st_ino))
+    }
+
+    pub(crate) fn contains_directory(&self, other: &Self) -> Result<bool> {
+        let mut current = other.child(".")?;
+        loop {
+            if self.same_directory(&current)? {
+                return Ok(true);
+            }
+            let parent = current.child("..")?;
+            if current.same_directory(&parent)? {
+                return Ok(false);
+            }
+            current = parent;
+        }
     }
 
     pub fn same_mount_at(&self, name: &str, observed: &fs::Stat) -> Result<bool> {
