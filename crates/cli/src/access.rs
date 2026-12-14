@@ -58,9 +58,9 @@ pub fn shares(session: &Session) -> Result<Value> {
 }
 
 pub fn describe(session: &Session, share: &str) -> Result<Value> {
-    let description = session
-        .request(Method::GET, &format!("/shares/{share}"))
-        .json(&[200])?;
+    let path = format!("/shares/{share}");
+    let description = crate::transfer::Retry::default()
+        .run(|| session.request(Method::GET, &path).transfer_json(&[200]))?;
     summary(&description)?;
     required_id(&description, "version_id")?;
     required_number(&description, "max_input_bytes")?;
