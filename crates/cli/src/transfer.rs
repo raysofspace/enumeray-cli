@@ -128,8 +128,37 @@ pub(crate) fn upload(
     request: impl Fn(Method, &str) -> Result<Request>,
     key: &str,
     reservation: &Value,
+    source: impl Read,
+    journal_dir: &Dir,
+) -> Result<String> {
+    upload_inner(request, key, reservation, source, journal_dir, None)
+}
+
+pub(crate) fn recover_upload(
+    request: impl Fn(Method, &str) -> Result<Request>,
+    key: &str,
+    reservation: &Value,
+    source: impl Read,
+    journal_dir: &Dir,
+    expected_blob: &str,
+) -> Result<String> {
+    upload_inner(
+        request,
+        key,
+        reservation,
+        source,
+        journal_dir,
+        Some(expected_blob),
+    )
+}
+
+fn upload_inner(
+    request: impl Fn(Method, &str) -> Result<Request>,
+    key: &str,
+    reservation: &Value,
     mut source: impl Read,
     journal_dir: &Dir,
+    expected_blob: Option<&str>,
 ) -> Result<String> {
     let size = required_number(reservation, "size")?;
     let digest = required_string(reservation, "sha256")?;
@@ -155,11 +184,30 @@ pub(crate) fn upload(
             .restore_blob_id
             .as_deref()
             .is_some_and(|id| !local::uuid(id))
+        || expected_blob.is_some_and(|expected| {
+            !local::uuid(expected)
+                || journal
+                    .restore_blob_id
+                    .as_deref()
+                    .is_some_and(|id| id != expected)
+                || journal
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.blob_id != expected)
+        })
     {
         return Err(Error::corruption());
     }
 
-    let initial = open_upload(&request, &mut journal, journal_dir, &record, size, digest)?;
+    let initial = open_upload(
+        &request,
+        &mut journal,
+        journal_dir,
+        &record,
+        size,
+        digest,
+        expected_blob,
+    )?;
     let identity = initial.identity();
     let path = format!("/uploads/{}", identity.upload_id);
     let mut whole = Sha256::new();
@@ -261,6 +309,7 @@ fn open_upload(
     record: &str,
     size: u64,
     digest: &str,
+    expected_blob: Option<&str>,
 ) -> Result<Progress> {
     if let Some(identity) = journal.identity.clone() {
         match retry(None, || inspect(request, &identity, size, digest)) {
@@ -275,27 +324,32 @@ fn open_upload(
     if let Some(blob) = &journal.restore_blob_id {
         reservation["restore_blob_id"] = json!(blob);
     }
-    let reserve = |key: &str| {
+    let reserve = |key: &str, body: &Value| {
         retry(None, || {
             request(Method::POST, "/uploads")?
                 .key(key)
-                .value(&reservation)?
+                .value(body)?
                 .json(&[201])
         })
     };
-    let reserved: Progress = read_as(match reserve(&journal.key) {
+    let reserved: Progress = read_as(match reserve(&journal.key, &reservation) {
         Err(error) if error.code == "key_expired" => {
             journal.key = local::unique();
+            if let Some(expected) = expected_blob {
+                journal.restore_blob_id = Some(expected.to_owned());
+                reservation["restore_blob_id"] = json!(expected);
+            }
             directory.write_json(record, &json!(journal))?;
-            reserve(&journal.key)?
+            reserve(&journal.key, &reservation)?
         }
         outcome => outcome?,
     })?;
     reserved.validate(size, digest, None)?;
-    if journal
-        .restore_blob_id
-        .as_ref()
-        .is_some_and(|id| reserved.blob_id != *id)
+    if expected_blob.is_some_and(|id| reserved.blob_id != id)
+        || journal
+            .restore_blob_id
+            .as_ref()
+            .is_some_and(|id| reserved.blob_id != *id)
     {
         return Err(Error::corruption());
     }
@@ -465,6 +519,7 @@ pub(crate) fn download(
             return Err(file_conflict());
         }
         recheck_parent()?;
+        destination.sync()?;
         if let Some(journal) = DownloadJournal::saved(scratch, &scope, &record, &blob, &target)?
             && scratch.stat(&journal.temporary)?.is_none()
         {
@@ -528,20 +583,18 @@ pub(crate) fn download(
     if !scratch.is_bound_to(&scope, scratch_name)? || !scope.same_mount_as(scratch)? {
         return Err(Error::corruption());
     }
-    match scratch.install_file(&journal.temporary, destination, name) {
-        Ok(()) => {}
-        Err(_) if destination.stat(name)?.is_some() => {
-            if !matches_local(destination, name, &blob, deadline)? {
-                return Err(file_conflict());
-            }
-            if scratch
-                .stat(&journal.temporary)?
-                .is_some_and(|visible| local::same_file(&visible, &verified))
-            {
-                scratch.remove_file(&journal.temporary)?;
-            }
+    if !scratch.install_file(&journal.temporary, destination, name)? {
+        if !matches_local(destination, name, &blob, deadline)? {
+            return Err(file_conflict());
         }
-        Err(error) => return Err(error),
+        recheck_parent()?;
+        destination.sync()?;
+        if scratch
+            .stat(&journal.temporary)?
+            .is_some_and(|visible| local::same_file(&visible, &verified))
+        {
+            scratch.remove_file(&journal.temporary)?;
+        }
     }
     scratch.remove_file(&record)?;
     scratch.sync()

@@ -438,13 +438,25 @@ fn upload_inputs(session: &Session, run: &Dir, record: &mut Value) -> Result<()>
         if frozen.metadata()?.len() != file.size {
             return Err(Error::corruption());
         }
-        let blob = transfer::upload(
-            |method, path| Ok(session.request(method, path)),
-            required_id(&saved, "key")?,
-            &expected,
-            frozen,
-            &journal,
-        )?;
+        let key = required_id(&saved, "key")?;
+        let blob = if record["phase"] == "prepared" {
+            transfer::recover_upload(
+                |method, path| Ok(session.request(method, path)),
+                key,
+                &expected,
+                frozen,
+                &journal,
+                required_id(&record["request"]["entries"][index], "blob_id")?,
+            )?
+        } else {
+            transfer::upload(
+                |method, path| Ok(session.request(method, path)),
+                key,
+                &expected,
+                frozen,
+                &journal,
+            )?
+        };
         attached[index]["blob_id"] = json!(blob);
     }
     if record["phase"] == "prepared" {

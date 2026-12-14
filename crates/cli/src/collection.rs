@@ -244,13 +244,11 @@ pub fn export(
             }
             pending.sync_all()?;
             bound(&destination, &outputs, parent, &folder)?;
-            if let Err(error) = scratch.install_file(&staging, &folder, name) {
-                if folder.stat(name)?.is_none() {
-                    return Err(error);
-                }
+            if !scratch.install_file(&staging, &folder, name)? {
                 if !transfer::check_local(&folder, name, &blob(file)).map_err(|_| conflict())? {
                     return Err(conflict());
                 }
+                folder.sync()?;
             }
         }
         verify_tree(&destination, &outputs, &entries, None)?;
@@ -258,12 +256,12 @@ pub fn export(
             if !existing_record(&destination, record)? {
                 return Err(conflict());
             }
-        } else if let Err(error) = destination.write_private_file("run.json", &canonical(record)?)
+        } else if !destination.install_private_file("run.json", &canonical(record)?)?
             && !existing_record(&destination, record)?
         {
-            return Err(error);
+            return Err(conflict());
         }
-        Ok(())
+        destination.sync()
     })();
     let cleanup = std::fs::remove_dir_all(&scratch.path).map_err(Error::from);
     copied.and(cleanup)

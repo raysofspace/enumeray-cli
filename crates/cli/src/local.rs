@@ -483,6 +483,14 @@ impl Dir {
     }
 
     pub fn write_private_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        if self.install_private_file(name, bytes)? {
+            Ok(())
+        } else {
+            Err(Error::local("A private record already exists"))
+        }
+    }
+
+    pub fn install_private_file(&self, name: &str, bytes: &[u8]) -> Result<bool> {
         let staging = format!(".record-{}", Uuid::new_v4());
         let mode = Mode::RUSR | Mode::WUSR;
         let mut file = self.create_file(&staging, mode)?;
@@ -495,16 +503,9 @@ impl Dir {
             }
             file.write_all(bytes)?;
             file.sync_all()?;
-            map_fs(fs::renameat_with(
-                &self.file,
-                &staging,
-                &self.file,
-                name,
-                fs::RenameFlags::NOREPLACE,
-            ))?;
-            self.sync()
+            self.install_file(&staging, self, name)
         })();
-        if result.is_err() {
+        if !matches!(result, Ok(true)) {
             let _ = self.remove_file(&staging);
         }
         result
@@ -531,16 +532,23 @@ impl Dir {
         }))
     }
 
-    pub fn install_file(&self, staging: &str, target: &Self, name: &str) -> Result<()> {
-        map_fs(fs::renameat_with(
+    pub fn install_file(&self, staging: &str, target: &Self, name: &str) -> Result<bool> {
+        match fs::renameat_with(
             &self.file,
             staging,
             &target.file,
             name,
             fs::RenameFlags::NOREPLACE,
-        ))?;
+        ) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::EXIST) => return Ok(false),
+            error => map_fs(error)?,
+        }
         self.sync()?;
-        target.sync()
+        if self.path != target.path {
+            target.sync()?;
+        }
+        Ok(true)
     }
 
     pub fn remove_file(&self, name: &str) -> Result<()> {
