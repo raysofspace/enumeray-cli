@@ -341,7 +341,8 @@ fn existing_record(root: &Dir, record: &Value) -> Result<bool> {
         return Ok(false);
     }
     let existing = root
-        .json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)
+        .read_data("run.json", data_tree::MAX_RUN_JSON_BYTES)
+        .and_then(|bytes| local::decode(&bytes))
         .map_err(|_| conflict())?;
     let mut expected = record.clone();
     let mut saved = existing;

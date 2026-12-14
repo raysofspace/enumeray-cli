@@ -333,6 +333,9 @@ mod tests {
         let proc = root.child("proc").unwrap();
         assert!(!root.same_mount_as(&proc).unwrap());
         assert!(directory_at(&root, "proc").is_err());
+        // A chosen root can itself be on a different mount.
+        let process = std::process::id().to_string();
+        assert!(directory_at(&proc, &process).is_ok());
         // The Docker fixture mounts /proc/sys separately on the same device.
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
         let mounted = |path| {
@@ -348,6 +351,7 @@ mod tests {
         if mounted("/etc/hosts") {
             let etc = root.child("etc").unwrap();
             assert!(etc.data_file("hosts").is_err());
+            assert!(etc.read_data("hosts", MAX_RUN_JSON_BYTES).is_err());
         }
     }
 }

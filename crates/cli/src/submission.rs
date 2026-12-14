@@ -470,7 +470,7 @@ fn save_reservations(run: &Dir, record: &Value) -> Result<()> {
 fn upload_inputs(session: &Session, run: &Dir, record: &mut Value) -> Result<()> {
     let raw = record["inputs"].as_array().ok_or_else(Error::corruption)?;
     let entries = data_tree::inventory(&record["inputs"], false)?;
-    let inputs = run.child("inputs")?;
+    let inputs = directory_at(run, "inputs")?;
     let transfers = run.ensure("input-transfers")?;
     let mut attached = raw.clone();
     for (index, entry) in entries.iter().enumerate() {
@@ -770,7 +770,7 @@ fn verify_saved_record(run: &Dir, record: &Value, session: &Session) -> Result<(
 fn verify_frozen_inputs(run: &Dir, record: &Value, deadline: Option<Instant>) -> Result<()> {
     let check = || check_collection_deadline(deadline);
     check()?;
-    let inputs = run.child("inputs")?;
+    let inputs = directory_at(run, "inputs")?;
     check()?;
     if inputs.read_data("parameters.json", crate::parameters::MAX_BYTES)?
         != canonical(&record["parameters"])?
