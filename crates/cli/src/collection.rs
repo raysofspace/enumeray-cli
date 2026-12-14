@@ -324,14 +324,30 @@ fn compatible(left: &Value, right: &Value) -> Result<bool> {
         .as_object()
         .zip(newer.as_object())
         .is_some_and(|(before, after)| before.keys().eq(after.keys()));
+    let valid_changes = [older, newer].iter().all(|observation| {
+        matches!(
+            observation["cancellation"].as_str(),
+            Some("none" | "requested" | "unsupported" | "confirmed" | "superseded")
+        ) && observation["logs_closed"].is_boolean()
+            && settled.iter().all(|key| {
+                observation[*key].is_null()
+                    || observation[*key].as_str().is_some_and(|value| {
+                        value.ends_with('Z')
+                            && time::OffsetDateTime::parse(
+                                value,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .is_ok()
+                    })
+            })
+    });
     Ok(same_fields
+        && valid_changes
         && !older["result"].is_null()
         && fixed.iter().all(|key| older[*key] == newer[*key])
-        && settled.iter().all(|key| {
-            (older[*key].is_null() || older[*key].is_string())
-                && (older[*key].is_null() || older[*key] == newer[*key])
-        })
-        && older["logs_closed"].is_boolean()
+        && settled
+            .iter()
+            .all(|key| older[*key].is_null() || older[*key] == newer[*key])
         && (older["logs_closed"] != true || newer["logs_closed"] == true)
         && ["execution_budget", "recovery"]
             .iter()
