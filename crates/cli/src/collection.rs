@@ -27,6 +27,15 @@ fn conflict() -> Error {
     )
 }
 
+pub(crate) fn result_entries(result: &Value) -> Result<Vec<Entry<'_>>> {
+    if !result.as_object().is_some_and(|fields| fields.len() == 2)
+        || !result["complete"].is_boolean()
+    {
+        return Err(Error::invalid("Invalid finalized result"));
+    }
+    data_tree::inventory(&result["entries"], true)
+}
+
 pub fn install(
     session: &Session,
     run: &Dir,
@@ -35,10 +44,7 @@ pub fn install(
     deadline: Option<Instant>,
     mut note_missing: impl FnMut(),
 ) -> Result<bool> {
-    if !result["complete"].is_boolean() {
-        return Err(Error::invalid("Invalid result completeness flag"));
-    }
-    let manifest = data_tree::inventory(&result["entries"], true)?;
+    let manifest = result_entries(result)?;
     if let Some(path) = selected {
         local::portable(path)?;
         if !manifest

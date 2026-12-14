@@ -930,6 +930,15 @@ fn merge(run: &Dir, record: &mut Value, observation: Value) -> Result<()> {
     required_id(&observation["publisher"], "user_id")?;
     required_string(&observation["publisher"], "email")?;
     let revision = required_number(&observation, "observation_revision")?;
+    if !observation["result"].is_null() {
+        collection::result_entries(&observation["result"]).map_err(|_| {
+            Error::new(
+                1,
+                "integrity_error",
+                "The finalized result inventory is invalid",
+            )
+        })?;
+    }
     let previous = &record["observation"];
     if !previous.is_null() {
         let older = required_number(previous, "observation_revision")?;
@@ -1039,6 +1048,46 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_result_observation_preserves_the_saved_run() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let run = parent.mkdir(&local::unique()).unwrap();
+        let receipt = json!({
+            "run_id": Uuid::new_v4(), "share": "sh_00000000000000000000000000000000",
+            "version_id": Uuid::new_v4(), "accepted_at": "2026-01-01T00:00:00Z",
+        });
+        let mut queued = receipt.clone();
+        queued["state"] = json!("queued");
+        queued["logs_closed"] = json!(false);
+        queued["description"] = json!("Directory run");
+        queued["publisher"] = json!({"user_id": Uuid::new_v4(), "email": "owner@example.test"});
+        queued["observation_revision"] = json!(1);
+        queued["result"] = Value::Null;
+        let mut record = json!({"receipt": receipt, "observation": queued.clone()});
+        run.write_json("run.json", &record).unwrap();
+        let before = run.read("run.json", 4096).unwrap();
+
+        let mut finalized = queued;
+        finalized["state"] = json!("succeeded");
+        finalized["observation_revision"] = json!(2);
+        finalized["result"] =
+            json!({"complete": true, "entries": [{"kind": "directory", "path": "output/empty"}]});
+        let malformed = merge(&run, &mut record, finalized.clone());
+        let after = run.read("run.json", 4096).unwrap();
+        finalized["result"]["entries"] = json!([
+            {"kind": "directory", "path": "output"},
+            {"kind": "directory", "path": "output/empty"},
+        ]);
+        let corrected = merge(&run, &mut record, finalized.clone());
+        std::fs::remove_dir_all(&run.path).unwrap();
+
+        assert!(malformed.is_err());
+        assert_eq!(after, before);
+        corrected.unwrap();
+        assert_eq!(record["observation"], finalized);
+    }
 
     #[test]
     fn collection_lock_wait_expires_or_acquires_after_release() {
