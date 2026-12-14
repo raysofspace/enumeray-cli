@@ -782,14 +782,14 @@ pub fn smoke_fixture(root: &Dir, manifest: &Value) -> Result<Option<SmokeFixture
         return Ok(None);
     };
     portable(path)?;
-    let fixture = data_tree::directory_at(root, path, false)?;
+    let fixture = data_tree::directory_at(root, path)?;
     if fixture.names()? != ["expected", "inputs"] {
         return Err(Error::invalid(
             "The smoke fixture must contain exactly inputs and expected directories",
         ));
     }
-    let inputs = data_tree::directory_at(&fixture, "inputs", false)?;
-    let expected = data_tree::directory_at(&fixture, "expected", false)?;
+    let inputs = data_tree::directory_at(&fixture, "inputs")?;
+    let expected = data_tree::directory_at(&fixture, "expected")?;
     file_tree(&inputs, &manifest["inputs"]["files"], true)?;
     file_tree(&expected, &manifest["outputs"], false)?;
     let raw = if inputs.stat("parameters.json")?.is_some() {

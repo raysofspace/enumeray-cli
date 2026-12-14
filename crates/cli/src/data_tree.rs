@@ -132,13 +132,13 @@ impl SnapshotPlan {
         let mut entries = Vec::with_capacity(self.entries.len());
         for (path, before) in &self.entries {
             let (folder, name) = split(path);
-            let to = directory_at(target, folder, false)?;
+            let to = directory_at(target, folder)?;
             if entry_kind(before) == Some(Kind::Directory) {
                 to.mkdir(name)?;
                 entries.push(json!({"path": path, "kind": "directory"}));
                 continue;
             }
-            let from = directory_at(source, folder, false)?;
+            let from = directory_at(source, folder)?;
             let read = from.data_file(name)?;
             let opened =
                 fstat(&read).map_err(|_| path_error("Could not check the opened file", path))?;
@@ -249,17 +249,11 @@ pub fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
-pub fn directory_at(root: &Dir, path: &str, create: bool) -> Result<Dir> {
+pub fn directory_at(root: &Dir, path: &str) -> Result<Dir> {
     let mut current = root.child(".")?;
-    let device = current.identity()?.st_dev;
     for component in path.split('/').filter(|part| !part.is_empty()) {
-        let next = if create {
-            current.ensure(component)?
-        } else {
-            current.child(component)?
-        };
-        let observed = next.identity()?;
-        if observed.st_dev != device || !current.same_mount_as(&next)? {
+        let next = current.child(component)?;
+        if !current.same_mount_as(&next)? {
             return Err(Error::local("Data path crosses a mount boundary"));
         }
         current = next;
@@ -276,7 +270,7 @@ mod tests {
         let root = Dir::open(std::path::Path::new("/"), false).unwrap();
         let proc = root.child("proc").unwrap();
         assert!(!root.same_mount_as(&proc).unwrap());
-        assert!(directory_at(&root, "proc", false).is_err());
+        assert!(directory_at(&root, "proc").is_err());
         // The Docker fixture mounts /proc/sys separately on the same device.
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
         let mounted = |path| {
@@ -287,7 +281,7 @@ mod tests {
         if mounted("/proc/sys") {
             let sys = proc.child("sys").unwrap();
             assert!(!proc.same_mount_as(&sys).unwrap());
-            assert!(directory_at(&proc, "sys", false).is_err());
+            assert!(directory_at(&proc, "sys").is_err());
         }
         if mounted("/etc/hosts") {
             let etc = root.child("etc").unwrap();

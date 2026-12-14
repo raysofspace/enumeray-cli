@@ -433,7 +433,7 @@ fn upload_inputs(session: &Session, run: &Dir, record: &mut Value) -> Result<()>
             return Err(Error::corruption());
         }
         let (parent, name) = split(entry.path);
-        let folder = directory_at(&inputs, parent, false)?;
+        let folder = directory_at(&inputs, parent)?;
         let frozen = folder.data_file(name)?;
         if frozen.metadata()?.len() != file.size {
             return Err(Error::corruption());
@@ -709,7 +709,7 @@ fn verify_saved(run: &Dir, record: &Value, session: &Session) -> Result<()> {
     for entry in entries {
         if let Some(file) = entry.file {
             let (parent, name) = split(entry.path);
-            let folder = directory_at(&inputs, parent, false)?;
+            let folder = directory_at(&inputs, parent)?;
             if !transfer::check_local(
                 &folder,
                 name,

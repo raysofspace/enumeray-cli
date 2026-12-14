@@ -67,7 +67,7 @@ pub fn install(
     let scratch = run.ensure(".download")?;
     for entry in &entries {
         let (parent, name) = split(entry.path);
-        let folder = directory_at(&outputs, parent, false)?;
+        let folder = directory_at(&outputs, parent)?;
         if let Some(file) = &entry.file {
             transfer::download(
                 |method, path| Ok(session.request(method, path)),
@@ -116,7 +116,7 @@ fn preflight<'a>(
             if !parent.is_empty() && !present.contains(parent) {
                 continue;
             }
-            let folder = directory_at(outputs, parent, false).map_err(|_| conflict())?;
+            let folder = directory_at(outputs, parent).map_err(|_| conflict())?;
             if !existing.contains_key(parent) {
                 let mut names = BTreeMap::new();
                 for name in folder.names()? {
@@ -148,7 +148,7 @@ fn preflight<'a>(
                     return Err(conflict());
                 }
             } else {
-                directory_at(outputs, entry.path, false).map_err(|_| conflict())?;
+                directory_at(outputs, entry.path).map_err(|_| conflict())?;
             }
             present.insert(entry.path);
         }
@@ -178,7 +178,7 @@ fn bound(root: &Dir, outputs: &Dir, parent: &str, folder: &Dir) -> Result<()> {
     {
         return Err(conflict());
     }
-    let actual = directory_at(outputs, parent, false)?.identity()?;
+    let actual = directory_at(outputs, parent)?.identity()?;
     let opened = folder.identity()?;
     if (actual.st_dev, actual.st_ino) != (opened.st_dev, opened.st_ino) {
         return Err(conflict());
@@ -222,7 +222,7 @@ pub fn export(
     let copied = (|| {
         for entry in &entries {
             let (parent, name) = split(entry.path);
-            let folder = directory_at(&outputs, parent, false)?;
+            let folder = directory_at(&outputs, parent)?;
             bound(&destination, &outputs, parent, &folder)?;
             let Some(file) = &entry.file else {
                 folder.ensure(name)?;
@@ -234,7 +234,7 @@ pub fn export(
                 }
                 continue;
             }
-            let original = directory_at(&source, parent, false)?.data_file(name)?;
+            let original = directory_at(&source, parent)?.data_file(name)?;
             let staging = local::unique();
             let mut pending = scratch.create_file(&staging, Mode::RUSR | Mode::WUSR)?;
             let read = std::io::Read::take(original, file.size + 1);

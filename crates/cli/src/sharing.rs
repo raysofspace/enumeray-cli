@@ -595,7 +595,7 @@ impl ExecutionContext<'_> {
             prepare_execution(&job, &parameters, |inputs| {
                 for entry in &input {
                     let (parent, name) = split(entry.path);
-                    let folder = directory_at(inputs, parent, false)?;
+                    let folder = directory_at(inputs, parent)?;
                     if let Some(file) = &entry.file {
                         transfer::download(
                             |method, path| self.worker.request(method, path),
@@ -609,8 +609,7 @@ impl ExecutionContext<'_> {
                             name,
                             None,
                             || {
-                                if !same_directory(&folder, &directory_at(inputs, parent, false)?)?
-                                {
+                                if !same_directory(&folder, &directory_at(inputs, parent)?)? {
                                     return Err(Error::local("Worker input destination changed"));
                                 }
                                 Ok(())
@@ -1300,8 +1299,8 @@ fn compare_smoke_outputs(
         .filter(|path| reference_tree.kind(path) == Some(Kind::File))
     {
         let (parent, leaf) = split(name);
-        let mut wanted = directory_at(expected, parent, false)?.data_file(leaf)?;
-        let mut made = directory_at(actual, parent, false)?.data_file(leaf)?;
+        let mut wanted = directory_at(expected, parent)?.data_file(leaf)?;
+        let mut made = directory_at(actual, parent)?.data_file(leaf)?;
         let size = wanted.metadata()?.len();
         if made.metadata()?.len() != size {
             return Err(smoke_mismatch(name));
@@ -1493,7 +1492,7 @@ fn publish_outputs(
         let reservation = json!({"target": {"kind": "output", "run_id": run, "assignment_id": assigned},
                                  "size": file.size, "sha256": file.digest});
         let key = saved_key(&uploads, &format!("{index}.json"), &reservation)?;
-        let source = directory_at(&bytes, parent, false)?.data_file(name)?;
+        let source = directory_at(&bytes, parent)?.data_file(name)?;
         let blob = transfer::upload(
             |method, path| worker.request(method, path),
             &key,
