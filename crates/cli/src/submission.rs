@@ -456,6 +456,7 @@ fn upload_inputs(session: &Session, run: &Dir, record: &mut Value) -> Result<()>
                 frozen,
                 &journal,
             )?
+            .id
         };
         attached[index]["blob_id"] = json!(blob);
     }

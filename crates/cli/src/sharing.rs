@@ -1615,7 +1615,7 @@ fn settle_result(
         }
         return Ok(());
     }
-    let result = publish_outputs(worker, release, job, assignment)?;
+    let (result, _) = publish_outputs(worker, release, job, assignment)?;
     if let Some(expected) = saved {
         if expected != result {
             return Err(Error::corruption());
@@ -1623,22 +1623,34 @@ fn settle_result(
     } else {
         job.write_json(prepared, &result)?;
     }
-    let finalized = match worker
-        .request(Method::PUT, &format!("{endpoint}/result"))?
-        .value(&result)?
-        .json_bounded(&[200], data_tree::MAX_INVENTORY_JSON_BYTES)
-    {
-        Ok(finalized) => finalized,
-        Err(error) if !error.rejects_operation() => {
-            let current = worker.inspect(endpoint)?;
-            check_same_assignment(assignment, &current)?;
-            let committed = &current["run"]["result"];
-            if committed.is_null() {
-                return Err(error);
-            }
-            committed.clone()
+    let finalized = loop {
+        let error = match worker
+            .request(Method::PUT, &format!("{endpoint}/result"))?
+            .value(&result)?
+            .json_bounded(&[200], data_tree::MAX_INVENTORY_JSON_BYTES)
+        {
+            Ok(finalized) => break finalized,
+            Err(error) if !error.rejects_operation() || error.code == "blob_conflict" => error,
+            Err(error) => return Err(error),
+        };
+        let current = worker.inspect(endpoint)?;
+        check_same_assignment(assignment, &current)?;
+        let committed = &current["run"]["result"];
+        if !committed.is_null() {
+            break committed.clone();
         }
-        Err(error) => return Err(error),
+        if error.code != "blob_conflict" {
+            return Err(error);
+        }
+        // A conflict alone does not establish expiry. Only retry if a saved upload
+        // required restoration, and keep the exact prepared manifest and blob IDs.
+        let (recovered, restored) = publish_outputs(worker, release, job, &current)?;
+        if recovered != result {
+            return Err(Error::corruption());
+        }
+        if !restored {
+            return Err(error);
+        }
     };
     if finalized != result {
         return Err(Error::corruption());
@@ -1674,7 +1686,7 @@ fn publish_outputs(
     release: &Release,
     job: &Dir,
     assignment: &Value,
-) -> Result<Value> {
+) -> Result<(Value, bool)> {
     let snapshot = if job.stat("output-snapshot")?.is_some() {
         job.child("output-snapshot")?
     } else {
@@ -1700,6 +1712,7 @@ fn publish_outputs(
     let run = required_id(&assignment["run"], "run_id")?;
     let assigned = required_id(assignment, "assignment_id")?;
     let mut pairs = Vec::new();
+    let mut restored = false;
     for (index, entry) in inventory.iter().enumerate() {
         let Some(file) = &entry.file else { continue };
         let (parent, name) = split(entry.path);
@@ -1718,12 +1731,13 @@ fn publish_outputs(
             source,
             &uploads,
         )?;
-        pairs.push((index, blob));
+        restored |= blob.restored;
+        pairs.push((index, blob.id));
     }
     for (index, blob) in pairs {
         result["entries"][index]["blob_id"] = json!(blob);
     }
-    Ok(result)
+    Ok((result, restored))
 }
 
 fn snapshot_pending(mut error: Error) -> Error {

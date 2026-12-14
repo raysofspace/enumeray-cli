@@ -124,13 +124,18 @@ impl UploadJournal {
     }
 }
 
+pub(crate) struct UploadedBlob {
+    pub id: String,
+    pub restored: bool,
+}
+
 pub(crate) fn upload(
     request: impl Fn(Method, &str) -> Result<Request>,
     key: &str,
     reservation: &Value,
     source: impl Read,
     journal_dir: &Dir,
-) -> Result<String> {
+) -> Result<UploadedBlob> {
     upload_inner(request, key, reservation, source, journal_dir, None)
 }
 
@@ -150,6 +155,7 @@ pub(crate) fn recover_upload(
         journal_dir,
         Some(expected_blob),
     )
+    .map(|blob| blob.id)
 }
 
 fn upload_inner(
@@ -159,7 +165,7 @@ fn upload_inner(
     mut source: impl Read,
     journal_dir: &Dir,
     expected_blob: Option<&str>,
-) -> Result<String> {
+) -> Result<UploadedBlob> {
     let size = required_number(reservation, "size")?;
     let digest = required_string(reservation, "sha256")?;
     if !local::uuid(key) || size > MAX_FILE_BYTES || !valid_digest(digest) {
@@ -199,6 +205,10 @@ fn upload_inner(
         return Err(Error::corruption());
     }
 
+    let previous_upload = journal
+        .identity
+        .as_ref()
+        .map(|identity| identity.upload_id.clone());
     let initial = open_upload(
         &request,
         &mut journal,
@@ -259,7 +269,11 @@ fn upload_inner(
         return Err(Error::corruption());
     }
     seal(&request, initial, &identity, &confirmed)?;
-    Ok(identity.blob_id)
+    Ok(UploadedBlob {
+        restored: journal.restore_blob_id.is_some()
+            && previous_upload.as_deref() != Some(identity.upload_id.as_str()),
+        id: identity.blob_id,
+    })
 }
 
 fn seal(
