@@ -133,35 +133,6 @@ pub(crate) fn upload(
     request: impl Fn(Method, &str) -> Result<Request>,
     key: &str,
     reservation: &Value,
-    source: impl Read,
-    journal_dir: &Dir,
-) -> Result<UploadedBlob> {
-    upload_inner(request, key, reservation, source, journal_dir, None)
-}
-
-pub(crate) fn recover_upload(
-    request: impl Fn(Method, &str) -> Result<Request>,
-    key: &str,
-    reservation: &Value,
-    source: impl Read,
-    journal_dir: &Dir,
-    expected_blob: &str,
-) -> Result<String> {
-    upload_inner(
-        request,
-        key,
-        reservation,
-        source,
-        journal_dir,
-        Some(expected_blob),
-    )
-    .map(|blob| blob.id)
-}
-
-fn upload_inner(
-    request: impl Fn(Method, &str) -> Result<Request>,
-    key: &str,
-    reservation: &Value,
     mut source: impl Read,
     journal_dir: &Dir,
     expected_blob: Option<&str>,

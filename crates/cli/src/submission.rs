@@ -453,26 +453,18 @@ fn upload_inputs(session: &Session, run: &Dir, record: &mut Value) -> Result<()>
             return Err(Error::corruption());
         }
         let key = required_id(&saved, "key")?;
-        let blob = if record["phase"] == "prepared" {
-            transfer::recover_upload(
-                |method, path| Ok(session.request(method, path)),
-                key,
-                &expected,
-                frozen,
-                &journal,
-                required_id(&record["request"]["entries"][index], "blob_id")?,
-            )?
-        } else {
-            transfer::upload(
-                |method, path| Ok(session.request(method, path)),
-                key,
-                &expected,
-                frozen,
-                &journal,
-            )?
-            .id
-        };
-        attached[index]["blob_id"] = json!(blob);
+        let expected_blob = (record["phase"] == "prepared")
+            .then(|| required_id(&record["request"]["entries"][index], "blob_id"))
+            .transpose()?;
+        let blob = transfer::upload(
+            |method, path| Ok(session.request(method, path)),
+            key,
+            &expected,
+            frozen,
+            &journal,
+            expected_blob,
+        )?;
+        attached[index]["blob_id"] = json!(blob.id);
     }
     if record["phase"] == "prepared" {
         if record["request"]["entries"] != json!(attached) {

@@ -1615,7 +1615,7 @@ fn settle_result(
         }
         return Ok(());
     }
-    let (result, _) = publish_outputs(worker, release, job, assignment)?;
+    let (result, _) = publish_outputs(worker, release, job, assignment, saved.as_ref())?;
     if let Some(expected) = saved {
         if expected != result {
             return Err(Error::corruption());
@@ -1644,7 +1644,7 @@ fn settle_result(
         }
         // A conflict alone does not establish expiry. Only retry if a saved upload
         // required restoration, and keep the exact prepared manifest and blob IDs.
-        let (recovered, restored) = publish_outputs(worker, release, job, &current)?;
+        let (recovered, restored) = publish_outputs(worker, release, job, &current, Some(&result))?;
         if recovered != result {
             return Err(Error::corruption());
         }
@@ -1686,10 +1686,14 @@ fn publish_outputs(
     release: &Release,
     job: &Dir,
     assignment: &Value,
+    prepared: Option<&Value>,
 ) -> Result<(Value, bool)> {
     let snapshot = if job.stat("output-snapshot")?.is_some() {
         job.child("output-snapshot")?
     } else {
+        if prepared.is_some() {
+            return Err(Error::corruption());
+        }
         let staged = format!(".output-{}", local::unique());
         let snapshot = job.mkdir(&staged).map_err(snapshot_pending)?;
         let captured = snapshot_outputs(release, job, &snapshot, assignment);
@@ -1704,8 +1708,25 @@ fn publish_outputs(
     let mut result =
         snapshot.json_bounded("inventory.json", data_tree::MAX_INVENTORY_JSON_BYTES)?;
     let inventory = data_tree::inventory(&result["entries"], false)?;
+    if let Some(prepared) = prepared {
+        let expected = data_tree::inventory(&prepared["entries"], true)?;
+        if prepared["complete"] != result["complete"]
+            || expected.len() != inventory.len()
+            || expected.iter().zip(&inventory).any(|(saved, frozen)| {
+                saved.path != frozen.path
+                    || saved.file.as_ref().map(|file| (file.size, file.digest))
+                        != frozen.file.as_ref().map(|file| (file.size, file.digest))
+            })
+        {
+            return Err(Error::corruption());
+        }
+    }
     let bytes = snapshot.child("bytes")?;
-    let uploads = job.ensure("uploads")?;
+    let uploads = if prepared.is_some() {
+        job.child("uploads")?
+    } else {
+        job.ensure("uploads")?
+    };
     let slots = release.manifest["outputs"]
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
@@ -1718,11 +1739,19 @@ fn publish_outputs(
         let (parent, name) = split(entry.path);
         let reservation = json!({"target": {"kind": "output", "run_id": run, "assignment_id": assigned},
                                  "size": file.size, "sha256": file.digest});
-        let key = saved_key(
-            &uploads,
-            &output_upload_name(slots, entry.path)?,
-            &reservation,
-        )?;
+        let name = output_upload_name(slots, entry.path)?;
+        let expected_blob = prepared
+            .map(|manifest| required_id(&manifest["entries"][index], "blob_id"))
+            .transpose()?;
+        let key = if expected_blob.is_some() {
+            let saved = uploads.json(&name)?;
+            if saved["request"] != reservation {
+                return Err(Error::corruption());
+            }
+            required_id(&saved, "idempotency_key")?.to_owned()
+        } else {
+            saved_key(&uploads, &name, &reservation)?
+        };
         let source = directory_at(&bytes, parent)?.data_file(name)?;
         let blob = transfer::upload(
             |method, path| worker.request(method, path),
@@ -1730,6 +1759,7 @@ fn publish_outputs(
             &reservation,
             source,
             &uploads,
+            expected_blob,
         )?;
         restored |= blob.restored;
         pairs.push((index, blob.id));
