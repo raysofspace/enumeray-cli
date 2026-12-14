@@ -13,7 +13,6 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,8 +24,6 @@ pub(crate) use bulk::BulkResponse;
 
 const KEYRING_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-pub(crate) const VERIFICATION_RETRY_MESSAGE: &str =
-    "Upload verification failed. Retry completion on the saved upload.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -461,13 +458,6 @@ impl Request {
             }
         };
         let mut error = Error::service(status.as_u16(), &body["error"]);
-        if status == StatusCode::SERVICE_UNAVAILABLE
-            && error.code == "unavailable"
-            && error.retryable()
-            && body["error"]["message"].as_str() == Some(VERIFICATION_RETRY_MESSAGE)
-        {
-            error.message = Cow::Borrowed(VERIFICATION_RETRY_MESSAGE);
-        }
         error.retry_after = retry_after;
         Err(error)
     }
