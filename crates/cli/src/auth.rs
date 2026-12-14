@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const SCOPES: &str = "openid email offline_access shares:read shares:manage runs:read runs:write";
@@ -23,6 +23,28 @@ const SIGN_IN: &str =
     "Could not renew the saved session. Check your verified email and sign in again.";
 const SESSION_BUDGET: Duration = Duration::from_secs(30);
 const STORE_BUDGET: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Deadline {
+    Authority(Validity),
+    Monotonic(Instant),
+}
+
+impl Deadline {
+    fn budget(duration: Duration) -> Self {
+        Self::Authority(Validity::budget(duration))
+    }
+
+    pub(crate) fn remaining(self) -> Result<Duration> {
+        match self {
+            Self::Authority(validity) => validity.remaining(),
+            Self::Monotonic(until) => until
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(Error::network),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
@@ -101,7 +123,7 @@ impl Credential {
 
     fn load(
         deployment: &Deployment,
-        deadline: Validity,
+        deadline: Deadline,
         stopped: &AtomicBool,
     ) -> Result<Option<Self>> {
         auth_store::lookup(&deployment.transport.origin, deadline, stopped)?
@@ -109,7 +131,7 @@ impl Credential {
             .transpose()
     }
 
-    fn save(&self, deadline: Validity, stopped: &AtomicBool) -> Result<()> {
+    fn save(&self, deadline: Deadline, stopped: &AtomicBool) -> Result<()> {
         let bytes = serde_json::to_vec(self).map_err(|_| auth_store::unavailable())?;
         auth_store::save(&self.service, &bytes, deadline, stopped)
     }
@@ -126,14 +148,13 @@ impl Active {
         deadline: Validity,
         stopped: &AtomicBool,
     ) -> Result<Option<Arc<Self>>> {
-        Ok(
-            Credential::load(&deployment, deadline, stopped)?.map(|credential| {
-                Arc::new(Self {
-                    deployment,
-                    credential: Mutex::new(credential),
-                })
-            }),
-        )
+        let credential = Credential::load(&deployment, Deadline::Authority(deadline), stopped)?;
+        Ok(credential.map(|credential| {
+            Arc::new(Self {
+                deployment,
+                credential: Mutex::new(credential),
+            })
+        }))
     }
 
     pub(crate) fn user_id(&self) -> Result<String> {
@@ -172,7 +193,7 @@ impl Active {
     pub(crate) fn bearer(
         &self,
         rejected: Option<&str>,
-        deadline: Validity,
+        deadline: Deadline,
         stopped: &AtomicBool,
     ) -> Result<String> {
         let mut cached = self
@@ -209,7 +230,7 @@ impl Active {
             current.expires_at = Some(refreshed.expires_at);
             current.sync_pending = true;
             // Commit the new pair even if the caller interrupted the request after the issuer rotated it.
-            current.save(Validity::budget(STORE_BUDGET), &AtomicBool::new(false))?;
+            current.save(Deadline::budget(STORE_BUDGET), &AtomicBool::new(false))?;
         }
         if current.sync_pending {
             if !verified_signature {
@@ -226,7 +247,7 @@ impl Active {
             }
             current.email = required_string(&account, "email")?.to_owned();
             current.sync_pending = false;
-            current.save(Validity::budget(STORE_BUDGET), &AtomicBool::new(false))?;
+            current.save(Deadline::budget(STORE_BUDGET), &AtomicBool::new(false))?;
         }
         *cached = current;
         Ok(cached.access_token.clone())
@@ -270,7 +291,7 @@ struct Metadata {
     revocation_endpoint: Option<String>,
 }
 
-fn metadata(deployment: &Deployment, deadline: Validity) -> Result<Metadata> {
+fn metadata(deployment: &Deployment, deadline: Deadline) -> Result<Metadata> {
     let url = format!(
         "{}/.well-known/openid-configuration",
         deployment.issuer.trim_end_matches('/')
@@ -301,7 +322,7 @@ fn post(
     deployment: &Deployment,
     url: &Url,
     fields: &[(&str, &str)],
-    deadline: Validity,
+    deadline: Deadline,
 ) -> Result<(u16, Value)> {
     let response = deployment
         .transport
@@ -315,7 +336,7 @@ fn post(
     Ok((status, read_json(response).unwrap_or(Value::Null)))
 }
 
-fn keys(deployment: &Deployment, metadata: &Metadata, deadline: Validity) -> Result<JwkSet> {
+fn keys(deployment: &Deployment, metadata: &Metadata, deadline: Deadline) -> Result<JwkSet> {
     let url = https_url(&metadata.jwks_uri)?;
     let response = deployment
         .transport
@@ -496,7 +517,7 @@ fn verify_signature(deployment: &Deployment, keys: &JwkSet, token: &str) -> Resu
     Ok(true)
 }
 
-fn verify_pending(deployment: &Deployment, token: &str, deadline: Validity) -> Result<()> {
+fn verify_pending(deployment: &Deployment, token: &str, deadline: Deadline) -> Result<()> {
     let metadata = metadata(deployment, deadline)?;
     if !verify_signature(deployment, &keys(deployment, &metadata, deadline)?, token)? {
         return Err(invalid_token());
@@ -547,7 +568,7 @@ fn wait(interval: Duration, deadline: Validity, stopped: &AtomicBool) -> Result<
 fn synchronize(
     deployment: &Deployment,
     access_token: &str,
-    deadline: Validity,
+    deadline: Deadline,
     stopped: &AtomicBool,
 ) -> Result<Value> {
     for attempt in 0..3 {
@@ -568,7 +589,7 @@ fn synchronize(
 
 fn recovery_message(mut error: Error) -> Error {
     if error.status != 130 {
-        error.message = SIGN_IN;
+        error.message = SIGN_IN.into();
     }
     error
 }
@@ -594,8 +615,8 @@ fn device_login(
     stopped: &AtomicBool,
 ) -> Result<Value> {
     let origin = &deployment.transport.origin;
-    auth_store::lookup(origin, Validity::budget(STORE_BUDGET), stopped)?;
-    let deadline = Validity::budget(SESSION_BUDGET);
+    auth_store::lookup(origin, Deadline::budget(STORE_BUDGET), stopped)?;
+    let deadline = Deadline::budget(SESSION_BUDGET);
     let metadata = metadata(deployment, deadline)?;
     let device_endpoint = https_url(
         metadata
@@ -644,7 +665,7 @@ fn device_login(
                 ("grant_type", DEVICE_GRANT),
                 ("device_code", &code.device_code),
             ],
-            deadline.earliest(Validity::budget(SESSION_BUDGET)),
+            Deadline::Authority(deadline.earliest(Validity::budget(SESSION_BUDGET))),
         );
         require_running(stopped)?;
         let (status, body) = match reply {
@@ -655,7 +676,11 @@ fn device_login(
             reply => reply?,
         };
         if status == 200 {
-            break pair(deployment, &keys(deployment, &metadata, deadline)?, &body)?;
+            break pair(
+                deployment,
+                &keys(deployment, &metadata, Deadline::Authority(deadline))?,
+                &body,
+            )?;
         }
         match body["error"].as_str() {
             Some("authorization_pending") => {}
@@ -672,7 +697,7 @@ fn device_login(
     if !tokens.signature_verified {
         return Err(invalid_token());
     }
-    let deadline = Validity::budget(SESSION_BUDGET);
+    let deadline = Deadline::budget(SESSION_BUDGET);
     let account = synchronize(deployment, &tokens.access_token, deadline, stopped)?;
     let credential = Credential {
         service: origin.clone(),
@@ -686,11 +711,11 @@ fn device_login(
         sync_pending: false,
     };
     let _guard = auth_store::lock(origin, deadline, stopped)?;
-    credential.save(Validity::budget(STORE_BUDGET), &AtomicBool::new(false))?;
+    credential.save(Deadline::budget(STORE_BUDGET), &AtomicBool::new(false))?;
     Ok(signed_in_data(deployment, &account))
 }
 
-fn refresh(deployment: &Deployment, current: &Credential, deadline: Validity) -> Result<TokenPair> {
+fn refresh(deployment: &Deployment, current: &Credential, deadline: Deadline) -> Result<TokenPair> {
     let refresh = current.refresh_token.as_deref().ok_or_else(invalid_token)?;
     let metadata = metadata(deployment, deadline)?;
     let keys = keys(deployment, &metadata, deadline)?;
@@ -719,7 +744,7 @@ fn refresh(deployment: &Deployment, current: &Credential, deadline: Validity) ->
 
 fn logout(deployment: &Deployment) -> Result<Value> {
     let origin = &deployment.transport.origin;
-    let deadline = Validity::budget(STORE_BUDGET);
+    let deadline = Deadline::budget(STORE_BUDGET);
     let stopped = AtomicBool::new(false);
     let guard = auth_store::lock(origin, deadline, &stopped)?;
     let bytes = auth_store::lookup(origin, deadline, &stopped)?;
@@ -741,7 +766,7 @@ fn logout(deployment: &Deployment) -> Result<Value> {
 
 fn revoke(deployment: &Deployment, bytes: &[u8]) -> Result<()> {
     let credential = Credential::parse(bytes, deployment)?;
-    let deadline = Validity::budget(STORE_BUDGET);
+    let deadline = Deadline::budget(STORE_BUDGET);
     let metadata = metadata(deployment, deadline)?;
     let Some(endpoint) = metadata.revocation_endpoint else {
         return Ok(());

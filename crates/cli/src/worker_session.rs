@@ -144,6 +144,89 @@ struct Authority {
     lease: Option<Validity>,
 }
 
+impl Authority {
+    fn validity(&self) -> Result<Validity> {
+        let lease = self
+            .lease
+            .ok_or_else(|| Error::local("The worker has no confirmed lease"))?;
+        let validity = lease.earliest(self.credential.validity);
+        validity.check()?;
+        Ok(validity)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TransferAuthority {
+    state: Arc<Mutex<Authority>>,
+    authority_live: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
+}
+
+impl TransferAuthority {
+    pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+    fn authority(&self) -> Result<MutexGuard<'_, Authority>> {
+        self.state
+            .lock()
+            .map_err(|_| Error::local("Could not read the worker's authorization state"))
+    }
+
+    fn validity(&self) -> Result<Validity> {
+        self.authority()?.validity()
+    }
+
+    fn check_flags(&self) -> Result<()> {
+        if self.interrupted.load(Ordering::Acquire) {
+            return Err(Error::new(130, "interrupted", "Sharing stopped"));
+        }
+        if !self.authority_live.load(Ordering::Acquire) {
+            return Err(Error::new(
+                1,
+                "stale_lease",
+                "The live worker lease could not be renewed",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        self.check_flags()?;
+        self.validity().map(|_| ())
+    }
+
+    pub(crate) fn bearer(&self) -> Result<String> {
+        self.check_flags()?;
+        let state = self.authority()?;
+        state.validity()?;
+        Ok(state.credential.token.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        token: &str,
+        live: Arc<AtomicBool>,
+        interrupted: Arc<AtomicBool>,
+    ) -> Self {
+        let valid = Validity::budget(Duration::from_secs(30));
+        Self {
+            state: Arc::new(Mutex::new(Authority {
+                credential: Credential {
+                    token: token.to_owned(),
+                    validity: valid,
+                },
+                lease: Some(valid),
+            })),
+            authority_live: live,
+            interrupted,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_fixture_bearer(&self, token: &str) {
+        self.authority().unwrap().credential.token = token.to_owned();
+    }
+}
+
 #[derive(Clone)]
 pub struct Worker {
     transport: Transport,
@@ -151,11 +234,17 @@ pub struct Worker {
     worker_id: String,
     share: String,
     pub lease: String,
-    authority: Arc<Mutex<Authority>>,
+    transfer: TransferAuthority,
 }
 
 impl Worker {
-    pub fn issue(session: &Session, share: &str, worker_id: &str) -> Result<Self> {
+    pub fn issue(
+        session: &Session,
+        share: &str,
+        worker_id: &str,
+        authority_live: Arc<AtomicBool>,
+        interrupted: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let credential = issue(
             session,
             share,
@@ -168,35 +257,28 @@ impl Worker {
             worker_id: worker_id.to_owned(),
             share: share.to_owned(),
             lease: local::unique(),
-            authority: Arc::new(Mutex::new(Authority {
-                credential,
-                lease: None,
-            })),
+            transfer: TransferAuthority {
+                state: Arc::new(Mutex::new(Authority {
+                    credential,
+                    lease: None,
+                })),
+                authority_live,
+                interrupted,
+            },
         })
     }
 
     fn authority(&self) -> Result<MutexGuard<'_, Authority>> {
-        self.authority
-            .lock()
-            .map_err(|_| Error::local("Could not read the worker's authorization state"))
-    }
-
-    fn combined(state: &Authority) -> Result<Validity> {
-        let lease = state
-            .lease
-            .ok_or_else(|| Error::local("The worker has no confirmed lease"))?;
-        let validity = lease.earliest(state.credential.validity);
-        validity.check()?;
-        Ok(validity)
+        self.transfer.authority()
     }
 
     pub fn validity(&self) -> Result<Validity> {
-        Self::combined(&*self.authority()?)
+        self.transfer.validity()
     }
 
     pub fn request(&self, method: Method, path: &str) -> Result<Request> {
         let state = self.authority()?;
-        let validity = Self::combined(&state)?;
+        let validity = state.validity()?;
         Ok(self
             .transport
             .request(method, path, &state.credential.token)
@@ -204,11 +286,22 @@ impl Worker {
             .authorize_until(validity))
     }
 
+    pub(crate) fn transfer_authority(&self) -> &TransferAuthority {
+        &self.transfer
+    }
+
+    pub(crate) fn transfer_request(&self, method: Method, path: &str) -> Result<Request> {
+        self.transfer.check()?;
+        Ok(self
+            .request(method, path)?
+            .for_worker(self.transfer.clone()))
+    }
+
     pub fn renew(&self, body: &Value) -> Result<Value> {
         let request = {
             let state = self.authority()?;
             let validity = if state.lease.is_some() {
-                Self::combined(&state)?
+                state.validity()?
             } else {
                 state.credential.validity.check()?;
                 state.credential.validity
@@ -259,9 +352,10 @@ impl Worker {
         Ok(())
     }
 
-    pub fn maintain(&self, authority: Arc<AtomicBool>) -> Maintenance {
+    pub fn maintain(&self) -> Maintenance {
         let lease = self.clone();
         let credential = self.clone();
+        let authority = Arc::clone(&self.transfer.authority_live);
         let rotation_authority = Arc::clone(&authority);
         Maintenance::start(
             HEARTBEAT_INTERVAL,
@@ -288,7 +382,13 @@ impl Worker {
     }
 
     pub fn inspect(&self, path: &str) -> Result<Value> {
-        self.request(Method::GET, path)?.json(&[200])
+        self.request(Method::GET, path)?
+            .json_bounded(&[200], crate::data_tree::MAX_ASSIGNMENT_JSON_BYTES)
+    }
+
+    pub(crate) fn inspect_transfer(&self, path: &str) -> Result<Value> {
+        self.transfer_request(Method::GET, path)?
+            .json_bounded(&[200], crate::data_tree::MAX_ASSIGNMENT_JSON_BYTES)
     }
 }
 
@@ -386,6 +486,30 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_authority_uses_the_current_lease_and_shutdown_flags() {
+        let valid = Validity::budget(Duration::from_secs(30));
+        let guard = TransferAuthority {
+            state: Arc::new(Mutex::new(Authority {
+                credential: Credential {
+                    token: String::new(),
+                    validity: valid,
+                },
+                lease: Some(Validity::budget(Duration::ZERO)),
+            })),
+            authority_live: Arc::new(AtomicBool::new(true)),
+            interrupted: Arc::new(AtomicBool::new(false)),
+        };
+        let transfer = guard.clone();
+        assert_eq!(transfer.check().unwrap_err().code, "stale_lease");
+        guard.authority().unwrap().lease = Some(valid);
+        transfer.check().unwrap();
+        guard.authority_live.store(false, Ordering::Release);
+        assert_eq!(transfer.check().unwrap_err().code, "stale_lease");
+        guard.interrupted.store(true, Ordering::Release);
+        assert_eq!(transfer.check().unwrap_err().status, 130);
+    }
 
     #[test]
     fn stale_response_does_not_extend_original_request_horizon() {

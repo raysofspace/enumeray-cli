@@ -1,6 +1,8 @@
 mod access;
 mod auth;
 mod auth_store;
+mod collection;
+mod data_tree;
 mod input;
 mod local;
 mod net;
@@ -8,9 +10,11 @@ mod parameters;
 mod publication;
 mod sharing;
 mod submission;
+mod transfer;
 mod worker_session;
 
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -24,7 +28,7 @@ const HELP: &str = "enumeray [--json] [-C DIR] <command>
 Development build, API major 2.
 
   auth login|status|logout   Manage the active account
-  share [PATH] [--name NAME] [--with EMAIL]
+  share [PATH] [--name NAME] [--with EMAIL] [--max-input-bytes BYTES|default]
                              Publish and serve a local program
   shares                     List accessible published shares
   describe SHARE             Show a published share's contract
@@ -33,7 +37,10 @@ Development build, API major 2.
                              Submit to a published share
   submit [SHARE] --validate-only [--inputs DIR] [--set KEY=JSON] [--expect-version ID]
                              Check inputs and report effective parameters
-  collect RUN [--wait]       Verify and save a workspace run's results
+  submit --resume RUN [--wait]
+                             Resume the saved request and input transfers
+  collect RUN [--wait] [--output DIR | --file PATH]
+                             Verify and save a workspace run's results
   access invite SHARE EMAIL  Create a private invitation file
   access list SHARE          List invitations and grants
   access accept --invite-file PATH
@@ -48,7 +55,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Error {
     status: u8,
     code: String,
-    message: &'static str,
+    message: Cow<'static, str>,
+    local_io_failure: bool,
     retryable: bool,
     retry_after: Option<Duration>,
     request_id: Option<String>,
@@ -61,7 +69,8 @@ impl Error {
         Self {
             status,
             code: code.to_owned(),
-            message,
+            message: Cow::Borrowed(message),
+            local_io_failure: false,
             retryable: false,
             retry_after: None,
             request_id: None,
@@ -76,6 +85,15 @@ impl Error {
 
     pub fn local(message: &'static str) -> Self {
         Self::new(1, "local_error", message)
+    }
+
+    fn with_local_io(mut self, cause: &io::Error) -> Self {
+        self.local_io_failure = !matches!(
+            cause.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ) && cause.raw_os_error()
+            != Some(rustix::io::Errno::LOOP.raw_os_error());
+        self
     }
 
     pub fn corruption() -> Self {
@@ -111,7 +129,8 @@ impl Error {
             404 => "The requested resource is unavailable",
             409 => "The operation conflicts with current service state",
             410 => "The requested resource has expired",
-            429 | 503 => "The service is temporarily at capacity",
+            429 => "Request rate allowance is exhausted. Retry the original request.",
+            503 => "A required service is temporarily unavailable. Retry the original request.",
             _ => "The service rejected the request",
         };
         let accepted = [
@@ -134,7 +153,14 @@ impl Error {
             "stale_revision",
             "revision_conflict",
             "invalid_range",
+            "range_invalid",
             "upload_expired",
+            "blob_expired",
+            "blob_conflict",
+            "digest_mismatch",
+            "part_conflict",
+            "parts_missing",
+            "limit_exceeded",
             "capacity",
             "rate_limited",
             "unavailable",
@@ -148,6 +174,41 @@ impl Error {
             .filter(|code| accepted.contains(code))
             .unwrap_or("service_error");
         let mut error = Self::new(1, code, message);
+        let service_message = object["message"].as_str().unwrap_or_default();
+        if code == "limit_exceeded"
+            && let Some(measurement) = service_message.strip_prefix("Input inventory has ")
+            && let Some((size, ceiling)) = measurement
+                .strip_suffix(" bytes limit")
+                .and_then(|message| message.split_once(" bytes, exceeding the "))
+            && let (Ok(size), Ok(ceiling)) = (size.parse::<u64>(), ceiling.parse::<u64>())
+        {
+            error.message = "Input inventory exceeds the byte limit".into();
+            error.details = Box::new(json!({"total_bytes": size, "max_input_bytes": ceiling}));
+        }
+        if status == 413
+            && code == "limit_exceeded"
+            && let Some(ceiling) = service_message
+                .strip_prefix("The input file exceeds its ")
+                .or_else(|| service_message.strip_prefix("The output file exceeds its "))
+                .and_then(|rest| {
+                    rest.strip_suffix(" bytes limit. Reduce the file size before retrying.")
+                })
+                .and_then(|value| value.parse::<u64>().ok())
+        {
+            error.message =
+                format!("The file exceeds the service limit of {ceiling} bytes.").into();
+        }
+        if status == 503 && code == "unavailable" {
+            error.message = match service_message {
+                "Storage budget is temporarily exhausted. Retry the original request." => {
+                    "Storage budget is temporarily exhausted. Retry the original request.".into()
+                }
+                "Bulk transfer capacity is busy. Retry the original request." => {
+                    "Bulk transfer capacity is busy. Retry the original request.".into()
+                }
+                _ => error.message,
+            };
+        }
         error.request_id = object["request_id"]
             .as_str()
             .filter(|id| local::uuid(id))
@@ -197,6 +258,16 @@ impl Error {
         self
     }
 
+    fn with_recovery_action(mut self, action: &str) -> Self {
+        if self.retryable() {
+            let reason = self
+                .message
+                .trim_end_matches(". Retry the original request.");
+            self.message = format!("{}. {action}", reason.trim_end_matches('.')).into();
+        }
+        self
+    }
+
     fn data(&self) -> Value {
         let mut data = self.details.as_object().cloned().unwrap_or_default();
         data.insert("code".into(), json!(self.code));
@@ -211,7 +282,7 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(self.message)?;
+        out.write_str(&self.message)?;
         match self.code.as_str() {
             "binding_mismatch" => {
                 if let (Some(service), Some(account)) = (
@@ -236,6 +307,12 @@ impl fmt::Display for Error {
                 {
                     write!(out, " ({})", terminal_line(subject))?;
                 }
+                if let (Some(size), Some(ceiling)) = (
+                    self.details["total_bytes"].as_u64(),
+                    self.details["max_input_bytes"].as_u64(),
+                ) {
+                    write!(out, ". Found {size} bytes with a limit of {ceiling} bytes.")?;
+                }
             }
             "release_unavailable" => {
                 if let Some(version) = self.details["version_id"].as_str() {
@@ -249,8 +326,8 @@ impl fmt::Display for Error {
 }
 
 impl From<io::Error> for Error {
-    fn from(_: io::Error) -> Self {
-        Self::local("Could not complete local filesystem or process I/O")
+    fn from(error: io::Error) -> Self {
+        Self::local("Could not complete local filesystem or process I/O").with_local_io(&error)
     }
 }
 
@@ -316,13 +393,18 @@ impl Output {
             writeln!(stdout)?;
         } else {
             match event {
-                "ready" => writeln!(
-                    stdout,
-                    "{} {} ({}) is online",
-                    data["share"].as_str().unwrap_or(""),
-                    terminal_line(data["name"].as_str().unwrap_or("")),
-                    data["version_id"].as_str().unwrap_or("")
-                )?,
+                "ready" => {
+                    writeln!(
+                        stdout,
+                        "{} {} ({}) is online",
+                        data["share"].as_str().unwrap_or(""),
+                        terminal_line(data["name"].as_str().unwrap_or("")),
+                        data["version_id"].as_str().unwrap_or("")
+                    )?;
+                    if let Some(bytes) = data["max_input_bytes"].as_u64() {
+                        writeln!(stdout, "Input file bytes allowed per run {bytes}")?;
+                    }
+                }
                 "result" if self.command == "help" => writeln!(stdout, "{HELP}")?,
                 "result" if self.command == "version" => writeln!(
                     stdout,
@@ -422,6 +504,7 @@ enum Command {
         path: PathBuf,
         name: Option<String>,
         invite: Option<String>,
+        max_input_bytes: Option<Option<u64>>,
     },
     Shares,
     Describe(String),
@@ -440,10 +523,7 @@ enum Command {
         path: PathBuf,
     },
     Submit(submission::Options),
-    Collect {
-        run: String,
-        wait: bool,
-    },
+    Collect(submission::Collect),
 }
 
 struct Arguments {
@@ -538,23 +618,44 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
         }
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
         [verb, rest @ ..] if *verb == "collect" => {
-            let mut selected = None;
+            let mut options = submission::Collect {
+                selector: String::new(),
+                wait: false,
+                file: None,
+                output: None,
+            };
             let mut literal = false;
-            let mut wait = false;
-            for argument in rest {
+            let mut arguments = rest.iter();
+            while let Some(argument) = arguments.next() {
+                if !literal {
+                    if let Some(path) = path_option(argument, "--output", &mut arguments)? {
+                        if options.output.replace(path.into()).is_some() {
+                            return Err(Error::usage());
+                        }
+                        continue;
+                    }
+                    if let Some(path) = value_option(argument, "--file", &mut arguments)? {
+                        let path = path.to_str().ok_or_else(Error::usage)?;
+                        local::portable(path)?;
+                        if options.file.replace(path.to_owned()).is_some() {
+                            return Err(Error::usage());
+                        }
+                        continue;
+                    }
+                }
                 match argument.to_str() {
                     Some("--") if !literal => literal = true,
-                    Some("--wait") if !literal && !wait => wait = true,
-                    Some(run) if selected.is_none() && submission::is_selector(run) => {
-                        selected = Some(run.to_owned());
+                    Some("--wait") if !literal && !options.wait => options.wait = true,
+                    Some(run) if options.selector.is_empty() && submission::is_selector(run) => {
+                        options.selector = run.to_owned()
                     }
                     _ => return Err(Error::usage()),
                 }
             }
-            Command::Collect {
-                run: selected.ok_or_else(Error::usage)?,
-                wait,
+            if options.selector.is_empty() || (options.output.is_some() && options.file.is_some()) {
+                return Err(Error::usage());
             }
+            Command::Collect(options)
         }
 
         _ => return Err(Error::usage()),
@@ -568,6 +669,16 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
     let mut literal = false;
     while let Some(argument) = rest.next() {
         if !literal {
+            if let Some(run) = value_option(argument, "--resume", &mut rest)? {
+                let run = run
+                    .to_str()
+                    .filter(|run| submission::is_selector(run))
+                    .ok_or_else(Error::usage)?;
+                if options.resume.replace(run.to_owned()).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
             if let Some(path) = path_option(argument, "--invite-file", &mut rest)? {
                 if options.invite_file.replace(path.into()).is_some() {
                     return Err(Error::usage());
@@ -637,6 +748,13 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
     }
     if (!options.wait.enabled && (options.wait.timeout.is_some() || options.wait.require_success))
         || (options.validate_only && (options.wait.enabled || options.invite_file.is_some()))
+        || (options.resume.is_some()
+            && (options.share.is_some()
+                || options.invite_file.is_some()
+                || options.input_root.is_some()
+                || options.expected_version.is_some()
+                || !options.sets.is_empty()
+                || options.validate_only))
     {
         return Err(Error::usage());
     }
@@ -706,6 +824,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
     let mut path = None;
     let mut name = None;
     let mut invite = None;
+    let mut max_input_bytes = None;
     let mut literal = false;
     while let Some(arg) = rest.next() {
         if !literal {
@@ -722,6 +841,31 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
                     ));
                 }
                 if name.replace(value.to_owned()).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(value) = value_option(arg, "--max-input-bytes", &mut rest)? {
+                let value = value.to_str().ok_or_else(Error::usage)?;
+                let limit = if value == "default" {
+                    None
+                } else {
+                    Some(
+                        value
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|limit| {
+                                *limit <= data_tree::MAX_TOTAL
+                                    && value.bytes().all(|byte| byte.is_ascii_digit())
+                            })
+                            .ok_or_else(|| {
+                                Error::invalid(
+                                    "Expected --max-input-bytes from 0 to 1099511627776 or default",
+                                )
+                            })?,
+                    )
+                };
+                if max_input_bytes.replace(limit).is_some() {
                     return Err(Error::usage());
                 }
                 continue;
@@ -744,6 +888,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
         path: path.unwrap_or_else(|| PathBuf::from(".")),
         name,
         invite,
+        max_input_bytes,
     })
 }
 
@@ -817,13 +962,19 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
     }
     let session = net::load_session()?;
     match args.command {
-        Command::Share { path, name, invite } => {
+        Command::Share {
+            path,
+            name,
+            invite,
+            max_input_bytes,
+        } => {
             let project = local::Dir::open(&local::resolve(&root.path, &path), false)?;
             sharing::serve(
                 &session,
                 &project,
                 name.as_deref(),
                 invite.as_deref(),
+                max_input_bytes,
                 output,
             )
         }
@@ -841,7 +992,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             submission::init(&session, &local::resolve(&root.path, &path), &share, output)
         }
         Command::Submit(options) => submission::submit(&session, &root, options, output),
-        Command::Collect { run, wait } => submission::collect(&session, &root, &run, wait, output),
+        Command::Collect(options) => submission::collect(&session, &root, options, output),
         _ => unreachable!(),
     }
 }
@@ -936,7 +1087,7 @@ fn main() -> ExitCode {
             Command::Revoke { .. } => "access revoke",
             Command::Init { .. } => "init",
             Command::Submit(_) => "submit",
-            Command::Collect { .. } => "collect",
+            Command::Collect(_) => "collect",
         },
         Err(_) => invocation_command(&values),
     };
@@ -980,5 +1131,48 @@ mod tests {
             &json!({"code": "forbidden", "retryable": false, "request_id": id}),
         );
         assert!(denial.rejects_operation());
+    }
+
+    #[test]
+    fn reservation_refusal_reports_only_the_effective_file_limit() {
+        for purpose in ["input", "output"] {
+            let failure = Error::service(
+                413,
+                &json!({"code": "limit_exceeded", "retryable": false,
+                         "message": format!("The {purpose} file exceeds its 48 bytes limit. Reduce the file size before retrying.")}),
+            );
+            assert!(
+                failure.data()["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("48 bytes")
+            );
+            assert!(failure.to_string().contains("48 bytes"));
+            assert!(!failure.retryable());
+        }
+        let unknown = Error::service(
+            413,
+            &json!({"code": "limit_exceeded", "message": "The input file exceeds its 48 bytes limit. Private text."}),
+        );
+        assert!(!unknown.to_string().contains("Private text"));
+    }
+
+    #[test]
+    fn recognized_capacity_pressure_shows_the_retry_path() {
+        let failure = Error::service(
+            503,
+            &json!({"code": "unavailable", "retryable": true,
+                     "message": "Storage budget is temporarily exhausted. Retry the original request."}),
+        );
+        assert!(failure.retryable());
+        assert_eq!(
+            failure.to_string(),
+            "Storage budget is temporarily exhausted. Retry the original request."
+        );
+        let recovery = failure.with_recovery_action("Resume with `enumeray submit --resume r123`.");
+        assert_eq!(
+            recovery.data()["message"],
+            "Storage budget is temporarily exhausted. Resume with `enumeray submit --resume r123`."
+        );
     }
 }

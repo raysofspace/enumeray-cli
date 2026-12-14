@@ -1,26 +1,20 @@
+use crate::data_tree::{SnapshotPlan, declared_kind, limit_error};
 use crate::local::{self, Dir, canonical, decode, required_number, same_file};
 use crate::{Error, Result, parameters};
-use rustix::fs::{self, Mode, Stat};
+use rustix::fs::{self, FileType, Mode, Stat};
 use serde_json::{Value, json};
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-
-pub const MAX_FILE: u64 = 167_772_160_000;
 
 pub struct Plan {
     pub parameters: Value,
     pub sources: Value,
-    file: Option<Source>,
+    tree: Option<SnapshotPlan>,
+    tree_names: Vec<String>,
     parameter_file: Option<Stat>,
     root: Option<Dir>,
     names: Vec<String>,
-}
-
-struct Source {
-    name: String,
-    file: File,
-    stat: Stat,
+    ceiling: u64,
 }
 
 pub fn inspect(
@@ -34,25 +28,7 @@ pub fn inspect(
     if !local::input_contract(contract) {
         return Err(Error::invalid("Unsupported input declaration"));
     }
-    let root = match selected {
-        Some(path) => {
-            let path = local::resolve(&workspace.path, path);
-            check_root(&path, workspace, state_root)?;
-            Some(
-                Dir::open(&path, false)
-                    .map_err(|_| Error::invalid("Expected an existing safe --inputs directory"))?,
-            )
-        }
-        None if workspace.stat("inputs")?.is_some() => {
-            check_root(&workspace.path.join("inputs"), workspace, state_root)?;
-            Some(
-                workspace
-                    .child("inputs")
-                    .map_err(|_| bad_path("Expected a safe input directory", "inputs"))?,
-            )
-        }
-        None => None,
-    };
+    let root = open_input_root(workspace, selected, state_root)?;
     let names = match &root {
         Some(root) => root.names()?,
         None => Vec::new(),
@@ -60,95 +36,177 @@ pub fn inspect(
     let files = contract["files"].as_object().expect("checked declaration");
     let mut supplied = json!({});
     let mut parameter_file = None;
-    let mut file = None;
-    for name in &names {
+    let tree_names: Vec<_> = names
+        .iter()
+        .filter(|name| name.as_str() != "parameters.json")
+        .cloned()
+        .collect();
+    for name in &tree_names {
+        if !files.contains_key(name) {
+            return Err(bad_path("Undeclared input entry", name));
+        }
+    }
+    let tree = root
+        .as_ref()
+        .map(|directory| SnapshotPlan::inspect(directory, &tree_names))
+        .transpose()?;
+    for (name, slot) in files {
+        match tree.as_ref().and_then(|tree| tree.kind(name)) {
+            Some(kind) if kind != declared_kind(slot) => {
+                return Err(bad_path("Input entry has the wrong kind", name));
+            }
+            None if slot["required"] != false => {
+                return Err(bad_path("Required input entry is missing", name));
+            }
+            _ => {}
+        }
+    }
+    let ceiling = required_number(description, "max_input_bytes")?.min(crate::data_tree::MAX_TOTAL);
+    if let Some(tree) = &tree
+        && tree.bytes > ceiling
+    {
+        return Err(limit_error(tree.bytes, ceiling));
+    }
+    if names.iter().any(|name| name == "parameters.json") {
         let directory = root.as_ref().expect("the listing has a root");
+        let name = "parameters.json";
         let opened = directory
-            .file(name)
+            .data_file(name)
             .map_err(|_| bad_path("Expected a safe regular input file", name))?;
         let stat =
             fs::fstat(&opened).map_err(|_| bad_path("Could not inspect input file", name))?;
-        if stat.st_dev != directory.identity()?.st_dev {
+        if !directory.same_mount_at(name, &stat)? {
             return Err(bad_path("Input file crosses a mount boundary", name));
         }
-        if name == "parameters.json" {
-            let mut bytes = Vec::new();
-            (&opened)
-                .take(local::JSON_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > local::JSON_LIMIT
-                || !directory
-                    .stat(name)?
-                    .is_some_and(|after| same_file(&stat, &after))
-            {
-                return Err(bad_path("Parameter file changed or is too large", name));
-            }
-            supplied = decode(&bytes).map_err(|_| bad_path("Invalid parameter JSON", name))?;
-            parameter_file = Some(stat);
-        } else if files.contains_key(name) {
-            let ceiling = required_number(description, "max_input_bytes")?.min(MAX_FILE);
-            let size = u64::try_from(stat.st_size)
-                .map_err(|_| bad_path("Invalid input file length", name))?;
-            if size > ceiling {
-                return Err(Error::new(2, "limit_exceeded", "Input file exceeds the byte limit")
-                    .with_details(json!({"input_path": name, "total_bytes": size, "max_input_bytes": ceiling})));
-            }
-            file = Some(Source {
-                name: name.clone(),
-                file: opened,
-                stat,
-            });
-        } else {
-            return Err(bad_path("Undeclared input file", name));
+        let mut bytes = Vec::new();
+        (&opened)
+            .take(local::JSON_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > local::JSON_LIMIT
+            || !directory
+                .stat(name)?
+                .is_some_and(|after| same_file(&stat, &after))
+        {
+            return Err(bad_path("Parameter file changed or is too large", name));
         }
-    }
-    if let Some((name, slot)) = files.iter().next()
-        && slot["required"] != false
-        && file.is_none()
-    {
-        return Err(bad_path("Required input file is missing", name));
+        supplied = decode(&bytes).map_err(|_| bad_path("Invalid parameter JSON", name))?;
+        parameter_file = Some(stat);
     }
     let (parameters, sources) = parameter_values(&contract["parameters"], supplied, sets)?;
     Ok(Plan {
         parameters,
         sources,
-        file,
+        tree,
+        tree_names,
         parameter_file,
         root,
         names,
+        ceiling,
     })
 }
 
-fn check_root(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()> {
+fn open_input_root(
+    workspace: &Dir,
+    selected: Option<&Path>,
+    state_root: &Path,
+) -> Result<Option<Dir>> {
+    let path = match selected {
+        Some(path) => local::resolve(&workspace.path, path),
+        None if workspace.stat("inputs")?.is_some() => workspace.path.join("inputs"),
+        None => return Ok(None),
+    };
+    check_root_path(&path, workspace, state_root)?;
+    let protected = [
+        directory_child(workspace, "runs")?,
+        directory_child(workspace, ".enumeray")?,
+        Dir::open_optional(state_root)?,
+    ];
+    let root = if selected.is_some() {
+        Dir::open_checked(&path, false, |opened, _| {
+            for private in protected.iter().flatten() {
+                if private.same_directory(opened)? {
+                    return Err(state_overlap());
+                }
+            }
+            check_other_workspace_runs(opened, &opened.path)
+        })
+        .map_err(|error| {
+            if error.code == "invalid_input" {
+                error
+            } else {
+                Error::invalid("Expected an existing safe --inputs directory")
+            }
+        })?
+    } else {
+        workspace
+            .child("inputs")
+            .map_err(|_| bad_path("Expected a safe input directory", "inputs"))?
+    };
+    if root.contains_directory(workspace)? {
+        return Err(state_overlap());
+    }
+    for private in protected.iter().flatten() {
+        if private.contains_directory(&root)? || root.contains_directory(private)? {
+            return Err(state_overlap());
+        }
+    }
+    for ancestor in root.path.ancestors() {
+        check_other_workspace_runs(&root, ancestor)?;
+    }
+    Ok(Some(root))
+}
+
+fn state_overlap() -> Error {
+    Error::invalid("The input directory overlaps Enumeray state")
+}
+
+fn check_root_path(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()> {
     for control in [
         &workspace.path.join("runs"),
         &workspace.path.join(".enumeray"),
         state_root,
     ] {
         if path.starts_with(control) || control.starts_with(path) {
-            return Err(Error::invalid(
-                "The input directory overlaps Enumeray state",
-            ));
+            return Err(state_overlap());
         }
     }
     for ancestor in path.ancestors() {
         let name = ancestor.file_name().and_then(|name| name.to_str());
-        if name.is_some_and(|name| local::folded(name) == ".enumeray") {
-            return Err(Error::invalid(
-                "The input directory overlaps Enumeray state",
-            ));
-        }
-        if name == Some("runs")
-            && let Some(parent) = ancestor.parent()
-            && let Some(meta) = Dir::open_optional(&parent.join(".enumeray"))?
-            && meta.stat("workspace.json")?.is_some()
-        {
-            return Err(Error::invalid(
-                "The input directory overlaps another workspace's runs",
-            ));
+        if name.is_some_and(|name| {
+            matches!(
+                local::folded(name).as_str(),
+                ".enumeray" | ".ssh" | ".git" | ".hg" | ".svn"
+            )
+        }) {
+            return Err(state_overlap());
         }
     }
     Ok(())
+}
+
+fn check_other_workspace_runs(root: &Dir, ancestor: &Path) -> Result<()> {
+    let name = ancestor.file_name().and_then(|name| name.to_str());
+    if name.map(local::folded).as_deref() == Some("runs")
+        && let Some(parent) = ancestor.parent()
+        && let Some(parent) = Dir::open_optional(parent)?
+        && let Some(runs) = directory_child(&parent, "runs")?
+        && runs.contains_directory(root)?
+        && parent.stat(".enumeray")?.is_some()
+        && parent.child(".enumeray")?.stat("workspace.json")?.is_some()
+    {
+        return Err(Error::invalid(
+            "The input directory overlaps another workspace's runs",
+        ));
+    }
+    Ok(())
+}
+
+fn directory_child(parent: &Dir, name: &str) -> Result<Option<Dir>> {
+    parent
+        .stat(name)?
+        .filter(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory)
+        .map(|_| parent.child(name))
+        .transpose()
 }
 
 fn parameter_values(
@@ -214,44 +272,24 @@ pub fn bad_path(message: &'static str, path: &str) -> Error {
 
 impl Plan {
     pub fn freeze(self, target: &Dir) -> Result<Value> {
+        if let Some(root) = &self.root {
+            check_parameter_identity(root, self.parameter_file.as_ref())?;
+        }
         target.write_new("parameters.json", &canonical(&self.parameters)?, Mode::RUSR)?;
-        let mut inventory = Vec::new();
-        if let Some(mut item) = self.file {
-            let directory = self.root.as_ref().expect("the file has a source directory");
-            let mut frozen = target.create_file(&item.name, Mode::RUSR)?;
-            let expected_size = item.stat.st_size as u64;
-            let (size, digest) = crate::submission::copy_hashed(
-                (&mut item.file).take(expected_size + 1),
-                &mut frozen,
-            )?;
-            let after =
-                fs::fstat(&item.file).map_err(|_| Error::local("Could not verify frozen input"))?;
-            if !same_file(&item.stat, &after)
-                || size != expected_size
-                || !directory
-                    .stat(&item.name)?
-                    .is_some_and(|actual| same_file(&item.stat, &actual))
-            {
-                return Err(bad_path("Input changed while freezing", &item.name));
-            }
-            frozen.sync_all()?;
-            target.sync()?;
-            inventory
-                .push(json!({"kind": "file", "path": item.name, "size": size, "sha256": digest}));
+        let inventory = match (&self.root, self.tree) {
+            (Some(source), Some(tree)) => tree.freeze(source, target, &self.tree_names)?,
+            _ => Vec::new(),
+        };
+        let copied = inventory
+            .iter()
+            .filter_map(|entry| entry["size"].as_u64())
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(Error::corruption)?;
+        if copied > self.ceiling {
+            return Err(limit_error(copied, self.ceiling));
         }
         if let Some(root) = self.root {
-            let parameters = root.stat("parameters.json")?;
-            let unchanged = match (&self.parameter_file, &parameters) {
-                (Some(before), Some(after)) => same_file(before, after),
-                (None, None) => true,
-                _ => false,
-            };
-            if !unchanged {
-                return Err(bad_path(
-                    "Parameter file changed while freezing",
-                    "parameters.json",
-                ));
-            }
+            check_parameter_identity(&root, self.parameter_file.as_ref())?;
             let current = Dir::open(&root.path, false)?.identity()?;
             let captured = root.identity()?;
             if (current.st_dev, current.st_ino) != (captured.st_dev, captured.st_ino)
@@ -264,9 +302,116 @@ impl Plan {
     }
 }
 
+fn check_parameter_identity(root: &Dir, before: Option<&Stat>) -> Result<()> {
+    let after = root.stat("parameters.json")?;
+    if match (before, after) {
+        (Some(before), Some(after)) => !same_file(before, &after),
+        (None, None) => false,
+        _ => true,
+    } {
+        return Err(bad_path(
+            "Parameter file changed while freezing",
+            "parameters.json",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_root_rejects_case_aliases_of_reserved_directories() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let fixture = parent.mkdir(&local::unique()).unwrap();
+        let workspace = fixture.mkdir("workspace").unwrap();
+        let other = fixture.mkdir("other").unwrap();
+        other
+            .mkdir(".enumeray")
+            .unwrap()
+            .write_new("workspace.json", b"{}", Mode::RUSR)
+            .unwrap();
+        let state = fixture.mkdir("private-state").unwrap();
+        let description = json!({"max_input_bytes": 100, "inputs": {
+            "files": {"readings.csv": {"kind": "file"}},
+            "parameters": {"type": "object", "additionalProperties": false, "properties": {}},
+        }});
+
+        let fresh_alias = fixture.stat("Workspace").unwrap().is_some();
+        let fresh = fixture.ensure("Workspace").unwrap();
+        fresh
+            .write_new("readings.csv", b"fixture", Mode::RUSR)
+            .unwrap();
+        let plan = inspect(
+            &workspace,
+            Some(&fresh.path),
+            &state.path,
+            &description,
+            &[],
+        );
+        if fresh_alias {
+            let error = plan.err().expect("a fresh workspace alias was accepted");
+            assert_eq!(error.code, "invalid_input");
+            assert!(error.message.contains("overlaps"));
+        } else {
+            assert!(
+                plan.is_ok(),
+                "an independent workspace sibling was rejected"
+            );
+        }
+
+        for (root, reserved, spelling) in [
+            (&workspace, "runs", "RuNs"),
+            (&other, "runs", "RuNs"),
+            (&fixture, "private-state", "Private-State"),
+        ] {
+            let control = root.ensure(reserved).unwrap();
+            let case_alias = root.stat(spelling).unwrap().is_some();
+            root.ensure(spelling)
+                .unwrap()
+                .mkdir("existing-run")
+                .unwrap()
+                .mkdir("inputs")
+                .unwrap()
+                .write_new("readings.csv", b"fixture", Mode::RUSR)
+                .unwrap();
+            let input = root.path.join(spelling).join("existing-run/inputs");
+            let plan = inspect(&workspace, Some(&input), &state.path, &description, &[]);
+            if case_alias {
+                let error = plan.err().expect("a reserved directory alias was accepted");
+                assert_eq!(error.code, "invalid_input");
+                assert!(error.message.contains("overlaps"));
+                let missing = input.join("missing");
+                let error = inspect(&workspace, Some(&missing), &state.path, &description, &[])
+                    .err()
+                    .expect("an alias through a reserved directory was accepted");
+                assert!(error.message.contains("overlaps"));
+                assert_eq!(
+                    control
+                        .child("existing-run")
+                        .unwrap()
+                        .child("inputs")
+                        .unwrap()
+                        .read("readings.csv", 100)
+                        .unwrap(),
+                    b"fixture"
+                );
+            } else {
+                assert!(plan.is_ok(), "an independent input directory was rejected");
+                assert!(control.stat("existing-run").unwrap().is_none());
+            }
+        }
+
+        workspace
+            .mkdir("inputs")
+            .unwrap()
+            .write_new("readings.csv", b"fixture", Mode::RUSR)
+            .unwrap();
+        assert!(inspect(&workspace, None, &state.path, &description, &[]).is_ok());
+        std::fs::remove_dir_all(&fixture.path).unwrap();
+    }
 
     #[test]
     fn freezing_rejects_replaced_parameter_identity_with_the_same_inventory() {

@@ -3,11 +3,15 @@ use rustix::fs::{self, AtFlags, FlockOperation, Mode, OFlags};
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::ffi::OsStr;
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
@@ -208,7 +212,9 @@ pub fn resolve(base: &Path, path: &Path) -> PathBuf {
 }
 
 fn map_fs<T>(result: rustix::io::Result<T>) -> Result<T> {
-    result.map_err(|_| Error::local("Could not access a safe local path"))
+    result.map_err(|error| {
+        Error::local("Could not access a safe local path").with_local_io(&error.into())
+    })
 }
 
 pub struct Dir {
@@ -218,6 +224,14 @@ pub struct Dir {
 
 impl Dir {
     pub fn open(path: &Path, create: bool) -> Result<Self> {
+        Self::open_checked(path, create, |_, _| Ok(()))
+    }
+
+    pub(crate) fn open_checked(
+        path: &Path,
+        create: bool,
+        check: impl Fn(&Self, Option<&OsStr>) -> Result<()>,
+    ) -> Result<Self> {
         if !path.is_absolute() {
             return Err(Error::invalid("Expected an absolute local path"));
         }
@@ -231,6 +245,7 @@ impl Dir {
             match part {
                 Component::RootDir => {}
                 Component::Normal(name) => {
+                    check(&dir, Some(name))?;
                     dir = if create {
                         dir.ensure(name)?
                     } else {
@@ -240,6 +255,7 @@ impl Dir {
                 _ => return Err(Error::invalid("Expected a normalized local path")),
             }
         }
+        check(&dir, None)?;
         Ok(dir)
     }
 
@@ -265,18 +281,31 @@ impl Dir {
         let file = map_fs(fs::openat(&self.file, name, flags, Mode::empty()))?;
         Ok(Self {
             file: file.into(),
-            path: self.path.join(name),
+            path: if name == "." {
+                self.path.clone()
+            } else {
+                self.path.join(name)
+            },
         })
     }
 
     pub fn mkdir(&self, name: &str) -> Result<Self> {
+        self.create_directory(name)?;
+        self.sync()?;
+        self.child(name)
+    }
+
+    pub(crate) fn mkdir_unsynced_data_directory(&self, name: &str) -> Result<Self> {
+        self.create_directory(name)?;
+        self.check_data_directory(self.child(name)?)
+    }
+
+    fn create_directory(&self, name: &str) -> Result<()> {
         map_fs(fs::mkdirat(
             &self.file,
             name,
             Mode::RUSR | Mode::WUSR | Mode::XUSR,
-        ))?;
-        self.sync()?;
-        self.child(name)
+        ))
     }
 
     pub fn ensure(&self, name: impl AsRef<OsStr>) -> Result<Self> {
@@ -289,6 +318,21 @@ impl Dir {
         self.child(name)
     }
 
+    pub(crate) fn ensure_data_directory(&self, name: &str) -> Result<Self> {
+        self.check_data_directory(self.ensure(name)?)
+    }
+
+    pub(crate) fn mkdir_data_directory(&self, name: &str) -> Result<Self> {
+        self.check_data_directory(self.mkdir(name)?)
+    }
+
+    fn check_data_directory(&self, opened: Self) -> Result<Self> {
+        if !self.same_mount_as(&opened)? {
+            return Err(Error::local("Data path crosses a mount boundary"));
+        }
+        Ok(opened)
+    }
+
     pub fn stat(&self, name: impl AsRef<OsStr>) -> Result<Option<fs::Stat>> {
         match fs::statat(&self.file, name.as_ref(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(Some(stat)),
@@ -298,18 +342,36 @@ impl Dir {
     }
 
     pub fn names(&self) -> Result<Vec<String>> {
+        self.names_checked(|| Ok(()))
+    }
+
+    pub(crate) fn names_checked(&self, check: impl FnMut() -> Result<()>) -> Result<Vec<String>> {
+        self.raw_names_checked(check)?
+            .into_iter()
+            .map(|name| {
+                name.into_string()
+                    .map_err(|_| Error::invalid("File name is not UTF-8"))
+            })
+            .collect()
+    }
+
+    pub(crate) fn raw_names(&self) -> Result<Vec<OsString>> {
+        self.raw_names_checked(|| Ok(()))
+    }
+
+    fn raw_names_checked(&self, mut check: impl FnMut() -> Result<()>) -> Result<Vec<OsString>> {
+        check()?;
         let mut names = Vec::new();
         for entry in map_fs(fs::Dir::read_from(&self.file))? {
             let entry = map_fs(entry)?;
-            let name = entry
-                .file_name()
-                .to_str()
-                .map_err(|_| Error::invalid("File name is not UTF-8"))?;
-            if name != "." && name != ".." {
-                names.push(name.to_owned());
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsString::from_vec(name.to_vec()));
             }
+            check()?;
         }
         names.sort();
+        check()?;
         Ok(names)
     }
 
@@ -317,15 +379,128 @@ impl Dir {
         map_fs(fs::fstat(&self.file))
     }
 
+    pub(crate) fn same_directory(&self, other: &Self) -> Result<bool> {
+        let left = self.identity()?;
+        let right = other.identity()?;
+        Ok((left.st_dev, left.st_ino) == (right.st_dev, right.st_ino))
+    }
+
+    pub(crate) fn contains_directory(&self, other: &Self) -> Result<bool> {
+        let mut current = other.child(".")?;
+        loop {
+            if self.same_directory(&current)? {
+                return Ok(true);
+            }
+            let parent = current.child("..")?;
+            if current.same_directory(&parent)? {
+                return Ok(false);
+            }
+            current = parent;
+        }
+    }
+
+    pub fn same_mount_at(&self, name: &str, observed: &fs::Stat) -> Result<bool> {
+        if self.identity()?.st_dev != observed.st_dev {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // A bind mount can retain the original device number.
+            let mask = fs::StatxFlags::MNT_ID;
+            let root = map_fs(fs::statx(&self.file, "", AtFlags::EMPTY_PATH, mask))?;
+            let entry = map_fs(fs::statx(&self.file, name, AtFlags::SYMLINK_NOFOLLOW, mask))?;
+            Ok((root.stx_mask & entry.stx_mask & mask.bits()) != 0
+                && root.stx_mnt_id == entry.stx_mnt_id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = name;
+            Ok(true)
+        }
+    }
+
+    fn same_data_mount(&self, file: &File) -> Result<bool> {
+        let same_device = self.identity()?.st_dev == map_fs(fs::fstat(file))?.st_dev;
+        #[cfg(target_os = "linux")]
+        {
+            if !same_device {
+                return Ok(false);
+            }
+            let mask = fs::StatxFlags::MNT_ID;
+            let root = map_fs(fs::statx(&self.file, "", AtFlags::EMPTY_PATH, mask))?;
+            let opened = map_fs(fs::statx(file, "", AtFlags::EMPTY_PATH, mask))?;
+            Ok((root.stx_mask & opened.stx_mask & mask.bits()) != 0
+                && root.stx_mnt_id == opened.stx_mnt_id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(same_device)
+    }
+
+    pub fn same_mount_as(&self, child: &Dir) -> Result<bool> {
+        self.same_data_mount(&child.file)
+    }
+
+    pub(crate) fn readable_output_directory(&self, name: &str) -> Result<Option<Self>> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(
+            readable(fs::openat(&self.file, name, flags, Mode::empty()))?.map(|file| Self {
+                file: file.into(),
+                path: self.path.join(name),
+            }),
+        )
+    }
+
+    pub(crate) fn readable_output_file(
+        &self,
+        name: &str,
+        before: &fs::Stat,
+    ) -> Result<Option<File>> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let Some(file) = readable(fs::openat(&self.file, name, flags, Mode::empty()))? else {
+            return Ok(None);
+        };
+        let opened = map_fs(fs::fstat(&file))?;
+        let file = File::from(file);
+        if !regular(&opened) || !same_file(before, &opened) || !self.same_data_mount(&file)? {
+            return Err(Error::local("Output file changed before freezing"));
+        }
+        Ok(Some(file))
+    }
+
+    pub fn data_file(&self, name: &str) -> Result<File> {
+        let file = self.file(name)?;
+        if !self.same_data_mount(&file)? {
+            return Err(Error::invalid("Data file crosses a mount boundary"));
+        }
+        Ok(file)
+    }
+
     pub fn file(&self, name: &str) -> Result<File> {
         self.open_regular(name, OFlags::RDONLY)
     }
 
     pub fn append_file(&self, name: &str) -> Result<File> {
-        self.open_regular(name, OFlags::WRONLY | OFlags::APPEND)
+        let file = self.open_regular(name, OFlags::WRONLY | OFlags::APPEND)?;
+        if !self.same_data_mount(&file)? {
+            return Err(Error::invalid("Data file crosses a mount boundary"));
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn update_file(&self, name: &str) -> Result<File> {
+        let file = self.open_regular(name, OFlags::RDWR)?;
+        if !self.same_data_mount(&file)? {
+            return Err(Error::invalid("Transfer file crosses a mount boundary"));
+        }
+        Ok(file)
     }
 
     fn open_regular(&self, name: &str, access: OFlags) -> Result<File> {
+        self.checked_regular(name, access)?
+            .ok_or_else(|| Error::local("Local file changed while opening"))
+    }
+
+    fn checked_regular(&self, name: &str, access: OFlags) -> Result<Option<File>> {
         let stat = self
             .stat(name)?
             .ok_or_else(|| Error::local("Required local file is missing"))?;
@@ -336,16 +511,22 @@ impl Dir {
         let fd = map_fs(fs::openat(&self.file, name, flags, Mode::empty()))?;
         let opened = map_fs(fs::fstat(&fd))?;
         if !regular(&opened) || !same_file(&stat, &opened) {
-            return Err(Error::local("Local file changed while opening"));
+            return Ok(None);
         }
-        Ok(fd.into())
+        Ok(Some(fd.into()))
     }
 
     pub fn read(&self, name: &str, max: usize) -> Result<Vec<u8>> {
+        Self::read_limited(self.file(name)?, max)
+    }
+
+    pub fn read_data(&self, name: &str, max: usize) -> Result<Vec<u8>> {
+        Self::read_limited(self.data_file(name)?, max)
+    }
+
+    fn read_limited(file: File, max: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        self.file(name)?
-            .take(max as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        file.take(max as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > max {
             return Err(Error::invalid("Local file exceeds the supported size"));
         }
@@ -353,7 +534,28 @@ impl Dir {
     }
 
     pub fn json(&self, name: &str) -> Result<Value> {
-        decode(&self.read(name, JSON_LIMIT)?)
+        self.json_bounded(name, JSON_LIMIT)
+    }
+
+    pub fn json_bounded(&self, name: &str, max: usize) -> Result<Value> {
+        decode(&self.read(name, max)?)
+    }
+
+    pub(crate) fn live_json(&self, name: &str) -> Result<Value> {
+        self.live_json_bounded(name, JSON_LIMIT)
+    }
+
+    pub(crate) fn live_json_bounded(&self, name: &str, max: usize) -> Result<Value> {
+        // If an atomic record replacement races stat/open, retry the same file checks.
+        for _ in 0..4 {
+            if let Some(file) = self.checked_regular(name, OFlags::RDONLY)? {
+                if !self.same_data_mount(&file)? {
+                    return Err(Error::invalid("Live record crosses a mount boundary"));
+                }
+                return decode(&Self::read_limited(file, max)?);
+            }
+        }
+        Err(Error::local("Live record changed repeatedly while opening"))
     }
 
     pub fn open_lock(&self, name: &str) -> Result<File> {
@@ -371,6 +573,38 @@ impl Dir {
         fs::flock(&file, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::local("Another process is using this local state"))?;
         Ok(file)
+    }
+
+    pub(crate) fn lock_until(&self, name: &str, deadline: Instant) -> Result<Option<File>> {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let file = self.open_lock(name)?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            match fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let locked = map_fs(fs::fstat(&file))?;
+                    if !self
+                        .stat(name)?
+                        .is_some_and(|visible| same_file(&locked, &visible))
+                    {
+                        return Err(Error::local("The collection lock changed while waiting"));
+                    }
+                    return Ok(Some(file));
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    thread::sleep(remaining.min(Duration::from_millis(20)));
+                }
+                Err(error) => return map_fs(Err(error)),
+            }
+        }
     }
 
     pub fn sync(&self) -> Result<()> {
@@ -415,6 +649,14 @@ impl Dir {
     }
 
     pub fn write_private_file(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        if self.install_private_file(name, bytes)? {
+            Ok(())
+        } else {
+            Err(Error::local("A private record already exists"))
+        }
+    }
+
+    pub fn install_private_file(&self, name: &str, bytes: &[u8]) -> Result<bool> {
         let staging = format!(".record-{}", Uuid::new_v4());
         let mode = Mode::RUSR | Mode::WUSR;
         let mut file = self.create_file(&staging, mode)?;
@@ -427,16 +669,9 @@ impl Dir {
             }
             file.write_all(bytes)?;
             file.sync_all()?;
-            map_fs(fs::renameat_with(
-                &self.file,
-                &staging,
-                &self.file,
-                name,
-                fs::RenameFlags::NOREPLACE,
-            ))?;
-            self.sync()
+            self.install_exclusive(&staging, self, name)
         })();
-        if result.is_err() {
+        if !matches!(result, Ok(true)) {
             let _ = self.remove_file(&staging);
         }
         result
@@ -456,28 +691,110 @@ impl Dir {
         result
     }
 
-    pub fn is_bound_to(&self, parent: &Self, name: &str) -> Result<bool> {
+    pub fn is_bound_to(&self, parent: &Self, name: impl AsRef<OsStr>) -> Result<bool> {
         let expected = self.identity()?;
         Ok(parent.stat(name)?.is_some_and(|current| {
             expected.st_dev == current.st_dev && expected.st_ino == current.st_ino
         }))
     }
 
-    pub fn install_file(&self, staging: &str, target: &Self, name: &str) -> Result<()> {
-        map_fs(fs::linkat(
+    pub fn install_exclusive(&self, staging: &str, target: &Self, name: &str) -> Result<bool> {
+        match fs::renameat_with(
             &self.file,
             staging,
             &target.file,
             name,
-            AtFlags::empty(),
-        ))?;
-        self.remove_file(staging)?;
+            fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::EXIST) => return Ok(false),
+            error => map_fs(error)?,
+        }
         self.sync()?;
-        target.sync()
+        if self.path != target.path {
+            target.sync()?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn install_owned_directory(
+        &self,
+        staging: &str,
+        owned: &Self,
+        target: &Self,
+        name: &str,
+    ) -> Result<Option<Self>> {
+        let opened = self.open_owned_directory(staging, owned)?;
+        if !self.install_exclusive(staging, target, name)? {
+            return Ok(None);
+        }
+        target.open_owned_directory(name, &opened).map(Some)
+    }
+
+    pub(crate) fn open_owned_directory(&self, name: &str, owned: &Self) -> Result<Self> {
+        let opened = self.child(name)?;
+        if !owned.same_directory(&opened)?
+            || !self.same_mount_as(&opened)?
+            || !owned.same_mount_as(&opened)?
+        {
+            return Err(Error::new(
+                1,
+                "integrity_error",
+                "The directory no longer matches the staged directory",
+            ));
+        }
+        Ok(opened)
+    }
+
+    pub(crate) fn discard_staged_directory(&self, name: &str, owned: &Self) -> Result<()> {
+        if self.stat(name)?.is_some() {
+            let opened = self.open_owned_directory(name, owned)?;
+            self.discard_tree(name, &opened)?;
+        }
+        Ok(())
     }
 
     pub fn remove_file(&self, name: &str) -> Result<()> {
         map_fs(fs::unlinkat(&self.file, name, AtFlags::empty()))
+    }
+
+    pub fn discard_tree(&self, name: impl AsRef<OsStr>, owned: &Self) -> Result<()> {
+        let name = name.as_ref();
+        if !owned.is_bound_to(self, name)? || !self.same_mount_as(owned)? {
+            return Err(Error::local(
+                "The private staging directory changed before cleanup",
+            ));
+        }
+        for entry in owned.raw_names()? {
+            let Some(stat) = owned.stat(&entry)? else {
+                continue;
+            };
+            if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory {
+                let child = owned.child(&entry)?;
+                if !same_file(&stat, &child.identity()?) {
+                    return Err(Error::local(
+                        "A private staging entry changed before cleanup",
+                    ));
+                }
+                owned.discard_tree(&entry, &child)?;
+            } else {
+                map_fs(fs::unlinkat(&owned.file, &entry, AtFlags::empty()))?;
+            }
+        }
+        if !owned.is_bound_to(self, name)? {
+            return Err(Error::local(
+                "The private staging directory changed during cleanup",
+            ));
+        }
+        map_fs(fs::unlinkat(&self.file, name, AtFlags::REMOVEDIR))?;
+        self.sync()
+    }
+}
+
+fn readable<T>(file: rustix::io::Result<T>) -> Result<Option<T>> {
+    match file {
+        Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => Ok(None),
+        outcome => map_fs(outcome).map(Some),
     }
 }
 
@@ -521,19 +838,22 @@ pub fn input_contract(inputs: &Value) -> bool {
     };
     inputs.as_object().is_some_and(|item| item.len() == 2)
         && crate::parameters::valid_declaration(&inputs["parameters"])
-        && files.len() <= 1
+        && {
+            let mut keys = BTreeSet::new();
+            files.keys().all(|name| keys.insert(folded(name)))
+        }
         && files.iter().all(|(name, slot)| {
             portable(name).is_ok()
                 && !name.contains('/')
                 && folded(name) != "parameters.json"
                 && slot.as_object().is_some_and(|fields| {
                     fields.iter().all(|(key, value)| match key.as_str() {
-                        "kind" => value == "file",
+                        "kind" => value == "file" || value == "directory",
                         "required" => value.is_boolean(),
                         "label" => value.as_str().is_some_and(|text| {
                             !text.trim().is_empty() && text.chars().count() <= 120
                         }),
-                        "accept" => file_extensions(value),
+                        "accept" => slot["kind"] != "directory" && file_extensions(value),
                         _ => false,
                     })
                 })

@@ -1,8 +1,12 @@
+mod output_tree;
+
 use crate::access;
-use crate::local::{self, Dir, canonical, hash, required_id, required_number, required_string};
+use crate::data_tree::{self, Kind, SnapshotPlan, directory_at, split};
+use crate::local::{self, Dir, canonical, required_id, required_number, required_string};
 use crate::net::{self, Session};
 use crate::publication::{self, Program, Release};
 use crate::submission::copy_hashed;
+use crate::transfer::{self, Blob};
 use crate::worker_session::{Validity, Worker};
 use crate::{Error, Output, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,7 +16,7 @@ use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Child, Command, ExitStatus, Stdio};
@@ -21,17 +25,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
 
 pub const SUPERVISOR: &str = "enumeray-local-supervisor";
-const PART_SIZE: usize = 16 * 1024 * 1024;
 const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
-const FILE_LIMIT: u64 = 10_000 * PART_SIZE as u64;
+const OUTPUT_SNAPSHOT: &str = "output-snapshot";
+const OUTPUT_SNAPSHOT_OWNER: &str = "output-snapshot-owner.json";
+const OUTPUT_SNAPSHOT_MARKER: &str = "owner";
 
 pub fn serve(
     session: &Session,
     project: &Dir,
     name: Option<&str>,
     invite: Option<&str>,
+    max_input_bytes: Option<Option<u64>>,
     output: &Output,
 ) -> Result<u8> {
     let project_meta = project.ensure(".enumeray")?;
@@ -81,12 +88,29 @@ pub fn serve(
     let interrupted = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&interrupted))?;
-    let worker = Worker::issue(session, share, worker_id)?;
-    let lease = json!({"lease_id": worker.lease, "ready": false});
-    home.write_json("lease.json", &lease)?;
-    worker.renew(&lease)?;
     let authority = Arc::new(AtomicBool::new(true));
-    let maintenance = worker.maintain(Arc::clone(&authority));
+    let worker = Worker::issue(
+        session,
+        share,
+        worker_id,
+        Arc::clone(&authority),
+        Arc::clone(&interrupted),
+    )?;
+    let mut lease = json!({"lease_id": worker.lease, "ready": false});
+    if let Some(limit) = max_input_bytes {
+        lease["max_input_bytes"] = json!(limit);
+    }
+    home.write_json("lease.json", &lease)?;
+    for attempt in 0.. {
+        match worker.renew(&lease) {
+            Ok(_) => break,
+            Err(error) if error.retryable() && attempt < 2 => {
+                thread::sleep(Duration::from_millis(200))
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let maintenance = worker.maintain();
     let result = (|| {
         let queued = recover(&worker, &runs)?;
         let trial = if let Some(id) = trial_id.as_deref() {
@@ -210,7 +234,11 @@ pub fn serve(
     let released = worker
         .request(Method::DELETE, "/worker/lease")
         .and_then(|request| request.timeout(Duration::from_secs(5)).send(&[204]));
-    result?;
+    if let Err(error) = result
+        && (error.code != "interrupted" || !interrupted.load(Ordering::Acquire))
+    {
+        return Err(error);
+    }
     released?;
     output.emit(
         "interrupted",
@@ -451,7 +479,9 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
                 {
                     return Err(Error::local("Unsafe worker run state"));
                 }
-                let journal = runs.child(id)?.json("assignment.json")?;
+                let journal = runs
+                    .child(id)?
+                    .json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
                 if journal["assignment_id"] != item["assignment_id"]
                     || journal["digest"] != item["digest"]
                 {
@@ -481,7 +511,8 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
         }
         if !ids.contains(&id) {
             let directory = runs.child(&id)?;
-            let journal = directory.json("assignment.json")?;
+            let journal =
+                directory.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
             if directory.stat("delivered.json")?.is_some() {
                 continue;
             }
@@ -503,7 +534,7 @@ fn claim(worker: &Worker, home: &Dir, share: &str, version: &str) -> Result<Opti
     let assignment = worker
         .request(Method::POST, "/worker/claim")?
         .key(&key)
-        .json(&[200, 204]);
+        .json_bounded(&[200, 204], data_tree::MAX_ASSIGNMENT_JSON_BYTES);
     let assignment = match assignment {
         Err(error) if error.retryable() => return Ok(None),
         result => result?,
@@ -550,7 +581,8 @@ impl ExecutionContext<'_> {
         if job.stat("assignment.json")?.is_none() {
             job.write_json("assignment.json", &original)?;
         } else {
-            let existing = job.json("assignment.json")?;
+            let existing =
+                job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
             if existing["assignment_id"] != assignment_id
                 || existing["submission"] != original["submission"]
                 || existing["digest"] != original["digest"]
@@ -578,45 +610,48 @@ impl ExecutionContext<'_> {
             if parameters != submitted["parameters"] {
                 return Err(Error::local("Assignment omitted effective parameters"));
             }
-            let input = assigned_input(&declaration["files"], &submitted["entries"])?;
-            prepare_execution(&job, &parameters, |inputs| {
-                if let Some(input) = &input {
-                    let response = self
-                        .worker
-                        .request(Method::GET, &format!("/blobs/{}", input.blob))?
-                        .send(&[200])?;
-                    let headers = response.headers();
-                    if response.content_length() != Some(input.size)
-                        || headers
-                            .get("x-blob-sha256")
-                            .and_then(|value| value.to_str().ok())
-                            != Some(input.digest)
-                        || headers
-                            .get("content-type")
-                            .and_then(|value| value.to_str().ok())
-                            != Some("application/octet-stream")
-                    {
-                        return Err(Error::corruption());
+            let input = assigned_inputs(&declaration["files"], &submitted["entries"])?;
+            let scratch = job.ensure("downloads")?;
+            let input_identity = prepare_execution(&job, &parameters, |inputs| {
+                for entry in &input {
+                    let (parent, name) = split(entry.path);
+                    let folder = directory_at(inputs, parent)?;
+                    if let Some(file) = &entry.file {
+                        transfer::download(
+                            |method, path| self.worker.transfer_request(method, path),
+                            &scratch,
+                            Blob {
+                                id: file.blob.expect("validated blob ID"),
+                                size: file.size,
+                                digest: file.digest,
+                            },
+                            &folder,
+                            name,
+                            transfer::Retry::worker(self.worker.transfer_authority()),
+                            || {
+                                if !same_directory(&folder, &directory_at(inputs, parent)?)? {
+                                    return Err(Error::local("Worker input destination changed"));
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    } else {
+                        folder.ensure(name)?;
                     }
-                    let mut frozen = inputs.create_file(input.path, Mode::RUSR)?;
-                    let (size, digest) = copy_hashed(response.take(input.size + 1), &mut frozen)?;
-                    if size != input.size || digest != input.digest {
-                        return Err(Error::corruption());
-                    }
-                    frozen.sync_all()?;
-                    inputs.sync()?;
                 }
-                Ok(())
+                verify_staged_inputs(inputs, &input, &parameters)
             })?;
             let mut intent = json!({"schema_version": 1, "run_id": run_id, "assignment_id": assignment_id,
-                "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent"});
+                "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent",
+                "input_identity_sha256": input_identity});
             job.write_json("launch.json", &intent)?;
             let checked = self.worker.validity()?;
             current = self.worker.inspect(&endpoint)?;
             if current["assignment_id"] != assignment_id
                 || current["run"]["run_id"] != run_id
                 || current["digest"] != self.release.digest
-                || current["submission"] != job.json("assignment.json")?["submission"]
+                || current["submission"]
+                    != job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?["submission"]
             {
                 return Err(Error::local("The assignment changed before launch"));
             }
@@ -664,7 +699,7 @@ impl ExecutionContext<'_> {
                 return Ok(());
             }
             self.worker.validity()?;
-            let snapshot = job.json("launch.json")?;
+            let snapshot = job.live_json("launch.json")?;
             if snapshot["assignment_id"] != assignment_id
                 || snapshot["run_id"] != run_id
                 || snapshot["digest"] != self.release.digest
@@ -689,7 +724,7 @@ impl ExecutionContext<'_> {
             }
             if let Some(child) = supervisor.as_mut() {
                 if child.try_wait()?.is_some() {
-                    let final_snapshot = job.json("launch.json")?;
+                    let final_snapshot = job.live_json("launch.json")?;
                     if matches!(
                         final_snapshot["state"].as_str(),
                         Some("succeeded" | "failed" | "cancelled")
@@ -723,26 +758,8 @@ impl ExecutionContext<'_> {
                 &evidence["finished_at"],
             )?;
         }
-        let execution = job.child("execution")?;
-        if current["run"]["logs_closed"] != true {
-            publish_logs(self.worker, &endpoint, &current, &execution.child("logs")?)?;
-        }
-        let result = publish_outputs(
-            self.worker,
-            self.release,
-            &job,
-            &execution.child("outputs")?,
-            &current,
-        )?;
-        let finalized = self
-            .worker
-            .request(Method::PUT, &format!("{endpoint}/result"))?
-            .value(&result)?
-            .json(&[200])?;
-        if finalized != result {
-            return Err(Error::local(
-                "The finalized file inventory differs from the verified output",
-            ));
+        if !self.deliver(&job, &endpoint, current)? {
+            return Ok(());
         }
         job.write_json(
             "delivered.json",
@@ -761,84 +778,195 @@ impl ExecutionContext<'_> {
         }
         Ok(())
     }
-}
 
-struct AssignedInput<'a> {
-    path: &'a str,
-    blob: &'a str,
-    size: u64,
-    digest: &'a str,
-}
-
-fn assigned_input<'a>(slots: &Value, entries: &'a Value) -> Result<Option<AssignedInput<'a>>> {
-    let entries = entries
-        .as_array()
-        .ok_or_else(|| Error::local("Invalid assignment input inventory"))?;
-    let Some(entry) = entries.first() else {
-        let required = slots
-            .as_object()
-            .is_some_and(|slots| slots.values().any(|slot| slot["required"] != false));
-        return if required {
-            Err(Error::local("Assignment omitted a required input"))
-        } else {
-            Ok(None)
-        };
-    };
-    let path = required_string(entry, "path")?;
-    let digest = required_string(entry, "sha256")?;
-    let size = required_number(entry, "size")?;
-    if entries.len() != 1
-        || entry["kind"] != "file"
-        || !slots
-            .as_object()
-            .is_some_and(|slots| slots.contains_key(path))
-        || path.contains('/')
-        || size > FILE_LIMIT
-        || digest.len() != 64
-        || !local::lower_hex(digest)
-        || !entry.as_object().is_some_and(|entry| entry.len() == 5)
-    {
-        return Err(Error::local(
-            "Assignment input does not match the pinned declaration",
-        ));
+    fn deliver(&self, job: &Dir, endpoint: &str, mut current: Value) -> Result<bool> {
+        let mut retry = false;
+        let mut delay = Duration::from_millis(250);
+        while self.authority.load(Ordering::Acquire) && !self.interrupted.load(Ordering::Acquire) {
+            self.worker.validity()?;
+            let outcome = (|| {
+                if retry {
+                    let fresh = self.worker.inspect_transfer(endpoint)?;
+                    check_same_assignment(&current, &fresh)?;
+                    current = fresh;
+                }
+                if current["run"]["logs_closed"] != true {
+                    let logs = directory_at(job, "execution/logs")?;
+                    publish_logs(self.worker, endpoint, &current, &logs)?;
+                }
+                settle_result(self.worker, self.release, job, endpoint, &current)
+                    .map_err(result_delivery_error)
+            })();
+            match outcome {
+                Ok(()) => return Ok(true),
+                Err(error) if error.retryable() => {
+                    eprintln!(
+                        "Run {} delivery is pending. {error}",
+                        current["run"]["run_id"]
+                    );
+                    let jitter = Uuid::new_v4().as_u128() % (delay.as_millis() + 1);
+                    let wait = Duration::from_millis(jitter as u64)
+                        .max(error.retry_after.unwrap_or_default());
+                    transfer::Retry::worker(self.worker.transfer_authority()).pause(wait)?;
+                    delay = (delay * 2).min(Duration::from_secs(10));
+                    retry = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
     }
-    local::portable(path)?;
-    Ok(Some(AssignedInput {
-        path,
-        blob: required_id(entry, "blob_id")?,
-        size,
-        digest,
-    }))
 }
 
-fn prepare_execution(
+fn assigned_inputs<'a>(slots: &Value, entries: &'a Value) -> Result<Vec<data_tree::Entry<'a>>> {
+    let inventory = data_tree::inventory(entries, true)?;
+    let roots = inventory.iter().filter(|entry| !entry.path.contains('/'));
+    let declared = slots
+        .as_object()
+        .ok_or_else(|| Error::local("Invalid input declaration"))?;
+    for entry in roots.clone() {
+        let slot = declared
+            .get(entry.path)
+            .ok_or_else(|| Error::local("Assignment contains an undeclared input"))?;
+        let kind = if entry.file.is_some() {
+            Kind::File
+        } else {
+            Kind::Directory
+        };
+        if data_tree::declared_kind(slot) != kind || local::folded(entry.path) == "parameters.json"
+        {
+            return Err(Error::local(
+                "Assignment input does not match the pinned declaration",
+            ));
+        }
+    }
+    if declared.iter().any(|(path, slot)| {
+        slot["required"] != false && !roots.clone().any(|entry| entry.path == path)
+    }) {
+        return Err(Error::local("Assignment omitted a required input"));
+    }
+    Ok(inventory)
+}
+
+fn staged_input_identity(inputs: &Dir, expected: &[data_tree::Entry<'_>]) -> Result<String> {
+    let roots = inputs
+        .names()?
+        .into_iter()
+        .filter(|name| name != "parameters.json")
+        .collect::<Vec<_>>();
+    let actual = SnapshotPlan::inspect(inputs, &roots)?;
+    if !actual.matches_inventory(expected) {
+        return Err(Error::corruption());
+    }
+    let parameters = inputs
+        .stat("parameters.json")?
+        .ok_or_else(Error::corruption)?;
+    if !local::regular(&parameters) || !inputs.same_mount_at("parameters.json", &parameters)? {
+        return Err(Error::corruption());
+    }
+    Ok(actual.staged_identity(&parameters))
+}
+
+fn verify_staged_inputs(
+    inputs: &Dir,
+    expected: &[data_tree::Entry<'_>],
+    parameters: &Value,
+) -> Result<String> {
+    let verified = staged_input_identity(inputs, expected)?;
+    if inputs.read_data("parameters.json", crate::parameters::MAX_BYTES)? != canonical(parameters)?
+    {
+        return Err(Error::corruption());
+    }
+    for entry in expected {
+        let Some(file) = &entry.file else { continue };
+        let (parent, name) = split(entry.path);
+        let folder = directory_at(inputs, parent)?;
+        if !transfer::check_local(
+            &folder,
+            name,
+            &Blob {
+                id: file.blob.expect("validated blob ID"),
+                size: file.size,
+                digest: file.digest,
+            },
+        )? {
+            return Err(Error::corruption());
+        }
+    }
+    if staged_input_identity(inputs, expected)? != verified {
+        return Err(Error::corruption());
+    }
+    Ok(verified)
+}
+
+fn prepare_execution<T>(
     job: &Dir,
     parameters: &Value,
-    fill: impl FnOnce(&Dir) -> Result<()>,
-) -> Result<()> {
+    fill: impl FnOnce(&Dir) -> Result<T>,
+) -> Result<T> {
     if job.stat("execution")?.is_some() {
         return Err(Error::local(
             "Execution directory already exists without a launch record",
         ));
     }
-    let staging = job.mkdir(".prepare")?;
+    let staging = job.ensure_data_directory(".prepare")?;
+    let mut opened_inputs = None;
     let result = (|| {
-        let inputs = staging.mkdir("inputs")?;
-        inputs.write_new("parameters.json", &canonical(parameters)?, Mode::RUSR)?;
-        fill(&inputs)?;
+        let inputs = opened_inputs.insert(staging.ensure_data_directory("inputs")?);
+        let effective = canonical(parameters)?;
+        if inputs.stat("parameters.json")?.is_some() {
+            if inputs.read_data("parameters.json", crate::parameters::MAX_BYTES)? != effective {
+                return Err(Error::corruption());
+            }
+        } else {
+            inputs.write_new("parameters.json", &effective, Mode::RUSR)?;
+        }
+        let captured = fill(inputs)?;
         staging.mkdir("outputs")?;
         staging.mkdir("work")?;
-        let logs = staging.mkdir("logs")?;
+        let logs = staging.mkdir_data_directory("logs")?;
         logs.write_new("stdout", b"", PRIVATE)?;
         logs.write_new("stderr", b"", PRIVATE)?;
         staging.mkdir("state")?;
-        job.rename(".prepare", job, "execution")
+        if !execution_bound(job, ".prepare", &staging, Some(inputs))? {
+            return Err(Error::local(
+                "The staging directory or its inputs changed before publication",
+            ));
+        }
+        if !job.install_exclusive(".prepare", job, "execution")? {
+            return Err(Error::local(
+                "Execution directory appeared during preparation",
+            ));
+        }
+        if !execution_bound(job, "execution", &staging, Some(inputs))? {
+            return Err(Error::local(
+                "The execution directory or its inputs changed during publication",
+            ));
+        }
+        Ok(captured)
     })();
-    if result.is_err() && job.stat(".prepare")?.is_some() {
-        std::fs::remove_dir_all(&staging.path)?;
-        job.sync()?;
+    if result.as_ref().is_err_and(|error| !error.retryable())
+        && execution_bound(job, ".prepare", &staging, opened_inputs.as_ref())?
+    {
+        job.discard_tree(".prepare", &staging)?;
     }
     result
+}
+
+fn execution_bound(job: &Dir, name: &str, staging: &Dir, inputs: Option<&Dir>) -> Result<bool> {
+    let Ok(current) = directory_at(job, name) else {
+        return Ok(false);
+    };
+    if !staging.same_directory(&current)? {
+        return Ok(false);
+    }
+    if let Some(inputs) = inputs {
+        let Ok(current_inputs) = directory_at(&current, "inputs") else {
+            return Ok(false);
+        };
+        return inputs.same_directory(&current_inputs);
+    }
+    Ok(true)
 }
 
 struct LocalProgram<'a> {
@@ -856,16 +984,19 @@ impl LocalProgram<'_> {
     fn spawn(&mut self) -> Result<Child> {
         let job = Dir::open(&self.job.path, false)?;
         let release = Dir::open(&self.release.dir.path, false)?;
+        let tree = directory_at(&job, "execution")?;
         if !same_directory(&job, self.job)?
+            || !self.job.same_mount_as(&job)?
             || !same_directory(&release, &self.release.dir)?
+            || !self.release.dir.same_mount_as(&release)?
             || !local::same_file(
                 &self.entry_identity,
                 &entrypoint_identity(&open_entrypoint(&release, &self.release.entrypoint)?)?,
             )
-            || !self.tree.is_bound_to(&job, "execution")?
-            || !self.inputs.is_bound_to(self.tree, "inputs")?
-            || !self.outputs.is_bound_to(self.tree, "outputs")?
-            || !self.work.is_bound_to(self.tree, "work")?
+            || !same_directory(self.tree, &tree)?
+            || !same_directory(&self.inputs, &directory_at(&tree, "inputs")?)?
+            || !same_directory(&self.outputs, &directory_at(&tree, "outputs")?)?
+            || !same_directory(&self.work, &directory_at(&tree, "work")?)?
         {
             return Err(Error::local(
                 "The verified execution or staged release paths changed before launch",
@@ -885,16 +1016,8 @@ fn same_directory(left: &Dir, right: &Dir) -> Result<bool> {
 }
 
 fn open_entrypoint(root: &Dir, entrypoint: &str) -> Result<File> {
-    if let Some((parent, name)) = entrypoint.rsplit_once('/') {
-        let mut components = parent.split('/');
-        let mut dir = root.child(components.next().unwrap_or_default())?;
-        for component in components {
-            dir = dir.child(component)?;
-        }
-        dir.file(name)
-    } else {
-        root.file(entrypoint)
-    }
+    let (parent, name) = split(entrypoint);
+    directory_at(root, parent)?.data_file(name)
 }
 
 fn entrypoint_identity(file: &File) -> Result<Stat> {
@@ -926,10 +1049,10 @@ fn local_program<'a>(
     id: &str,
 ) -> Result<LocalProgram<'a>> {
     let entry_identity = verified_entrypoint(release)?;
-    let inputs = tree.child("inputs")?;
-    let outputs = tree.child("outputs")?;
-    let work = tree.child("work")?;
-    let logs = tree.child("logs")?;
+    let inputs = directory_at(tree, "inputs")?;
+    let outputs = directory_at(tree, "outputs")?;
+    let work = directory_at(tree, "work")?;
+    let logs = directory_at(tree, "logs")?;
     let stdout = logs.append_file("stdout")?;
     let stderr = logs.append_file("stderr")?;
     let mut program = release
@@ -1020,38 +1143,19 @@ fn smoke_trial(
     release.revalidate()?;
     let fixture = publication::smoke_fixture(&release.dir, &release.manifest)?
         .ok_or_else(|| Error::local("A trial registration omitted its staged fixture"))?;
+    let fixture_inputs =
+        publication::file_tree(&fixture.inputs, &release.manifest["inputs"]["files"], true)?;
+    let names = fixture
+        .inputs
+        .names()?
+        .into_iter()
+        .filter(|name| name != "parameters.json")
+        .collect::<Vec<_>>();
     prepare_execution(&job, &fixture.parameters, |inputs| {
-        for name in fixture.inputs.names()? {
-            if name == "parameters.json" {
-                continue;
-            }
-            let source = fixture.inputs.file(&name)?;
-            let original = fixture
-                .inputs
-                .stat(&name)?
-                .ok_or_else(|| Error::local("A staged fixture file disappeared"))?;
-            let limit = u64::try_from(original.st_size)
-                .ok()
-                .filter(|size| *size <= FILE_LIMIT)
-                .ok_or_else(|| {
-                    Error::invalid("A staged fixture file exceeds the supported size")
-                })?;
-            let mut destination = inputs.create_file(&name, Mode::RUSR)?;
-            let evidence = copy_hashed(source.take(limit + 1), &mut destination)?;
-            destination.sync_all()?;
-            if evidence.0 != limit
-                || copy_hashed(inputs.file(&name)?, std::io::sink())? != evidence
-                || !fixture
-                    .inputs
-                    .stat(&name)?
-                    .is_some_and(|after| local::same_file(&original, &after))
-            {
-                return Err(Error::local("Staged smoke input changed during copying"));
-            }
-        }
-        inputs.sync()
+        fixture_inputs.freeze(&fixture.inputs, inputs, &names)?;
+        Ok(())
     })?;
-    let tree = job.child("execution")?;
+    let tree = directory_at(&job, "execution")?;
     let mut launch = local_program(release, &job, &tree, id)?;
     worker.validity()?.check()?;
     if interrupted.load(Ordering::Acquire) {
@@ -1093,10 +1197,10 @@ fn smoke_trial(
         check()?;
         let mut child = launch.spawn()?;
         wait_for_trial(&mut child, &check)?;
-        let logs = tree.child("logs")?;
-        logs.file("stdout")?.sync_all()?;
-        logs.file("stderr")?.sync_all()?;
-        let outputs = tree.child("outputs")?;
+        let logs = directory_at(&tree, "logs")?;
+        logs.data_file("stdout")?.sync_all()?;
+        logs.data_file("stderr")?.sync_all()?;
+        let outputs = directory_at(&tree, "outputs")?;
         compare_smoke_outputs(
             &fixture.expected,
             &outputs,
@@ -1296,28 +1400,31 @@ fn compare_smoke_outputs(
     check: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     check()?;
-    let expected_names = publication::file_tree(expected, slots, false)?;
-    let actual_names = actual.names()?;
-    if let Some(path) = expected_names
-        .iter()
-        .find(|name| !actual_names.contains(name))
+    let reference_tree = publication::file_tree(expected, slots, false)?;
+    let actual_tree = SnapshotPlan::inspect(actual, &actual.names()?)?;
+    if let Some(path) = reference_tree
+        .paths()
+        .find(|path| actual_tree.kind(path) != reference_tree.kind(path))
         .or_else(|| {
-            actual_names
-                .iter()
-                .find(|name| !expected_names.contains(name))
+            actual_tree
+                .paths()
+                .find(|path| reference_tree.kind(path).is_none())
         })
     {
         return Err(smoke_mismatch(path));
     }
-    publication::file_tree(actual, slots, false)?;
     let mut reference = [0; 65536];
     let mut computed = [0; 65536];
-    for name in expected_names {
-        let mut wanted = expected.file(&name)?;
-        let mut made = actual.file(&name)?;
+    for name in reference_tree
+        .paths()
+        .filter(|path| reference_tree.kind(path) == Some(Kind::File))
+    {
+        let (parent, leaf) = split(name);
+        let mut wanted = directory_at(expected, parent)?.data_file(leaf)?;
+        let mut made = directory_at(actual, parent)?.data_file(leaf)?;
         let size = wanted.metadata()?.len();
         if made.metadata()?.len() != size {
-            return Err(smoke_mismatch(&name));
+            return Err(smoke_mismatch(name));
         }
         let mut remaining = size;
         while remaining != 0 {
@@ -1326,12 +1433,12 @@ fn compare_smoke_outputs(
             wanted.read_exact(&mut reference[..chunk])?;
             made.read_exact(&mut computed[..chunk])?;
             if reference[..chunk] != computed[..chunk] {
-                return Err(smoke_mismatch(&name));
+                return Err(smoke_mismatch(name));
             }
             remaining -= chunk as u64;
         }
         if wanted.read(&mut reference[..1])? != 0 || made.read(&mut computed[..1])? != 0 {
-            return Err(smoke_mismatch(&name));
+            return Err(smoke_mismatch(name));
         }
     }
     check()
@@ -1374,9 +1481,41 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
             "The launch intent identifies a different staged entrypoint",
         ));
     }
-    let tree = job.child("execution")?;
-    let logs = tree.child("logs")?;
+    let tree = directory_at(&job, "execution")?;
+    let logs = directory_at(&tree, "logs")?;
     let mut launch = local_program(&release, &job, &tree, &id)?;
+    let assignment = job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
+    if assignment["assignment_id"] != journal["assignment_id"]
+        || assignment["digest"] != digest
+        || assignment["run"]["run_id"] != id
+    {
+        return Err(Error::corruption());
+    }
+    let input = assigned_inputs(
+        &release.manifest["inputs"]["files"],
+        &assignment["submission"]["entries"],
+    )?;
+    let verified = if let Some(expected) = journal.get("input_identity_sha256") {
+        staged_input_identity(&launch.inputs, &input).and_then(|current| {
+            if expected != &current {
+                return Err(Error::corruption());
+            }
+            Ok(current)
+        })
+    } else {
+        verify_staged_inputs(
+            &launch.inputs,
+            &input,
+            &assignment["submission"]["parameters"],
+        )
+    };
+    if let Err(error) = verified {
+        journal["state"] = json!("failed");
+        journal["started_at"] = Value::Null;
+        journal["finished_at"] = json!(local::now()?);
+        job.write_json("launch.json", &journal)?;
+        return Err(error);
+    }
     journal["state"] = json!("spawning");
     journal["supervisor_pid"] = json!(process::id());
     job.write_json("launch.json", &journal)?;
@@ -1399,8 +1538,8 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
             journal["started_at"] = Value::Null;
         }
     }
-    logs.file("stdout")?.sync_all()?;
-    logs.file("stderr")?.sync_all()?;
+    logs.data_file("stdout")?.sync_all()?;
+    logs.data_file("stderr")?.sync_all()?;
     journal["finished_at"] = json!(local::now()?);
     job.write_json("launch.json", &journal)
 }
@@ -1421,7 +1560,7 @@ fn report(
     let updated = worker
         .request(Method::PUT, &format!("{endpoint}/execution"))?
         .value(&body)?
-        .json(&[200])?;
+        .json_bounded(&[200], data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
     if updated["assignment_id"] != observation["assignment_id"]
         || updated["revision"] != revision
         || updated["run"]["state"] != state
@@ -1437,7 +1576,7 @@ fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir)
     let mut offset = 0u64;
     let skip = required_number(assignment, "next_offset")?;
     for stream in ["stdout", "stderr"] {
-        let mut file = logs.file(stream)?;
+        let mut file = logs.data_file(stream)?;
         let mut bytes = vec![0; 65_536];
         loop {
             let size = file.read(&mut bytes)?;
@@ -1450,7 +1589,7 @@ fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir)
                 continue;
             }
             let response = worker
-                .request(Method::PUT, &format!("{endpoint}/logs"))?
+                .transfer_request(Method::PUT, &format!("{endpoint}/logs"))?
                 .value(&json!({"items": [record], "close": false}))?
                 .json(&[200])?;
             if response["next_offset"] != offset {
@@ -1464,7 +1603,7 @@ fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir)
         return Err(Error::local("Saved logs are behind the service log offset"));
     }
     let response = worker
-        .request(Method::PUT, &format!("{endpoint}/logs"))?
+        .transfer_request(Method::PUT, &format!("{endpoint}/logs"))?
         .value(&json!({"items": [], "close": true}))?
         .json(&[200])?;
     if response["closed"] != true || response["next_offset"] != offset {
@@ -1473,154 +1612,663 @@ fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir)
     Ok(())
 }
 
+fn settle_result(
+    worker: &Worker,
+    release: &Release,
+    job: &Dir,
+    endpoint: &str,
+    assignment: &Value,
+) -> Result<()> {
+    let prepared = "prepared-result.json";
+    let saved = job
+        .stat(prepared)?
+        .map(|_| job.json_bounded(prepared, data_tree::MAX_INVENTORY_JSON_BYTES))
+        .transpose()?;
+    let committed = assignment["run"]
+        .get("result")
+        .ok_or_else(Error::corruption)?;
+    if !committed.is_null() {
+        if !committed["complete"].is_boolean() {
+            return Err(Error::corruption());
+        }
+        data_tree::inventory(&committed["entries"], true)?;
+        if saved.is_some_and(|expected| expected != *committed) {
+            return Err(Error::corruption());
+        }
+        return Ok(());
+    }
+    let (result, _) = publish_outputs(worker, release, job, assignment, saved.as_ref())?;
+    if let Some(expected) = saved {
+        if expected != result {
+            return Err(Error::corruption());
+        }
+    } else {
+        job.write_json(prepared, &result)?;
+    }
+    let finalized = loop {
+        let error = match worker
+            .transfer_request(Method::PUT, &format!("{endpoint}/result"))?
+            .value(&result)?
+            .json_bounded(&[200], data_tree::MAX_INVENTORY_JSON_BYTES)
+        {
+            Ok(finalized) => break finalized,
+            Err(error) if !error.rejects_operation() || error.code == "blob_conflict" => error,
+            Err(error) => return Err(error),
+        };
+        let current = worker.inspect_transfer(endpoint)?;
+        check_same_assignment(assignment, &current)?;
+        let committed = &current["run"]["result"];
+        if !committed.is_null() {
+            break committed.clone();
+        }
+        if error.code != "blob_conflict" {
+            return Err(error);
+        }
+        // A conflict alone does not establish expiry. Only retry if a saved upload
+        // required restoration, and keep the exact prepared manifest and blob IDs.
+        let (recovered, restored) = publish_outputs(worker, release, job, &current, Some(&result))?;
+        if recovered != result {
+            return Err(Error::corruption());
+        }
+        if !restored {
+            return Err(error);
+        }
+    };
+    if finalized != result {
+        return Err(Error::corruption());
+    }
+    Ok(())
+}
+
+fn check_same_assignment(previous: &Value, current: &Value) -> Result<()> {
+    if ["assignment_id", "digest", "submission"]
+        .iter()
+        .any(|field| previous[*field] != current[*field])
+        || previous["run"]["run_id"] != current["run"]["run_id"]
+    {
+        return Err(Error::corruption());
+    }
+    Ok(())
+}
+
+fn output_upload_name(slots: &serde_json::Map<String, Value>, path: &str) -> Result<String> {
+    if path.contains('/') {
+        return Ok(format!("path-{}.json", local::hash(path.as_bytes())));
+    }
+    // The original file-only worker keyed these operations by declaration ordinal.
+    let index = slots
+        .keys()
+        .position(|name| name == path)
+        .ok_or_else(Error::corruption)?;
+    Ok(format!("{index}.json"))
+}
+
+fn freeze_output_snapshot(
+    job: &Dir,
+    capture: impl FnOnce(&Dir) -> Result<Value>,
+) -> Result<(Dir, Value)> {
+    let staged = format!(".output-{}", local::unique());
+    let snapshot = job
+        .mkdir_data_directory(&staged)
+        .map_err(snapshot_pending)?;
+    let result = (|| {
+        let inventory = capture(&snapshot).map_err(snapshot_pending)?;
+        if job.stat(OUTPUT_SNAPSHOT)?.is_some() {
+            return Err(output_snapshot_integrity());
+        }
+        job.open_owned_directory(&staged, &snapshot)?;
+        record_output_snapshot(job, &staged, &snapshot, &inventory).map_err(snapshot_pending)?;
+        let published = install_output_snapshot(job, &staged, &snapshot)?;
+        Ok((published, inventory))
+    })();
+    // Installation may have committed even if it reported a sync error. Once
+    // the ownership record exists, reopening can reconcile either name.
+    if result.is_err() && matches!(job.stat(OUTPUT_SNAPSHOT_OWNER), Ok(None)) {
+        let _ = job.discard_staged_directory(&staged, &snapshot);
+    }
+    result
+}
+
+fn output_snapshot_integrity() -> Error {
+    Error::new(
+        1,
+        "integrity_error",
+        "The saved output snapshot does not match the worker's ownership record",
+    )
+}
+
+fn output_snapshot_owner(staged: &str, snapshot: &Dir, inventory_sha256: &str) -> Result<Value> {
+    let identity = snapshot.identity()?;
+    Ok(json!({
+        "staging": staged,
+        "device": identity.st_dev.to_string(),
+        "inode": identity.st_ino.to_string(),
+        "inventory_sha256": inventory_sha256,
+    }))
+}
+
+fn record_output_snapshot(
+    job: &Dir,
+    staged: &str,
+    snapshot: &Dir,
+    inventory: &Value,
+) -> Result<()> {
+    let bytes = canonical(inventory)?;
+    if bytes.len() > data_tree::MAX_INVENTORY_JSON_BYTES {
+        return Err(output_tree_integrity());
+    }
+    snapshot.write_private_file("inventory.json", &bytes)?;
+    snapshot.write_new(OUTPUT_SNAPSHOT_MARKER, staged.as_bytes(), PRIVATE)?;
+    job.write_private_file(
+        OUTPUT_SNAPSHOT_OWNER,
+        &canonical(&output_snapshot_owner(
+            staged,
+            snapshot,
+            &local::hash(&bytes),
+        )?)?,
+    )
+}
+
+fn install_output_snapshot(job: &Dir, staged: &str, snapshot: &Dir) -> Result<Dir> {
+    job.install_owned_directory(staged, snapshot, job, OUTPUT_SNAPSHOT)
+        .map_err(snapshot_pending)?
+        .ok_or_else(output_snapshot_integrity)
+}
+
+fn open_output_snapshot(
+    job: &Dir,
+    prepared: bool,
+    capture: impl FnOnce(&Dir) -> Result<Value>,
+) -> Result<(Dir, Value)> {
+    let access_error = |error| snapshot_read_error(error, output_snapshot_integrity);
+    let published = job.stat(OUTPUT_SNAPSHOT).map_err(access_error)?.is_some();
+    if job
+        .stat(OUTPUT_SNAPSHOT_OWNER)
+        .map_err(access_error)?
+        .is_none()
+    {
+        if published || prepared {
+            return Err(output_snapshot_integrity());
+        }
+        return freeze_output_snapshot(job, capture);
+    }
+    let owner = job
+        .read_data(OUTPUT_SNAPSHOT_OWNER, 1024)
+        .and_then(|bytes| local::decode(&bytes))
+        .map_err(access_error)?;
+    let staged = owner["staging"]
+        .as_str()
+        .filter(|name| name.strip_prefix(".output-").is_some_and(local::uuid))
+        .ok_or_else(output_snapshot_integrity)?;
+    let inventory_sha256 = owner["inventory_sha256"]
+        .as_str()
+        .filter(|digest| digest.len() == 64 && local::lower_hex(digest))
+        .ok_or_else(output_snapshot_integrity)?;
+    let snapshot = directory_at(job, if published { OUTPUT_SNAPSHOT } else { staged })
+        .map_err(access_error)?;
+    if owner != output_snapshot_owner(staged, &snapshot, inventory_sha256).map_err(access_error)?
+        || snapshot
+            .read_data(OUTPUT_SNAPSHOT_MARKER, 64)
+            .map_err(access_error)?
+            != staged.as_bytes()
+    {
+        return Err(output_snapshot_integrity());
+    }
+    let inventory_error = |error| snapshot_read_error(error, output_tree_integrity);
+    let bytes = snapshot
+        .read_data("inventory.json", data_tree::MAX_INVENTORY_JSON_BYTES)
+        .map_err(inventory_error)?;
+    if local::hash(&bytes) != inventory_sha256 {
+        return Err(output_tree_integrity());
+    }
+    let inventory = local::decode(&bytes).map_err(inventory_error)?;
+    let snapshot = if published {
+        snapshot
+    } else {
+        install_output_snapshot(job, staged, &snapshot)?
+    };
+    Ok((snapshot, inventory))
+}
+
+fn output_tree_integrity() -> Error {
+    Error::new(
+        1,
+        "integrity_error",
+        "The saved output tree does not match the worker's frozen inventory",
+    )
+}
+
+fn result_delivery_error(mut error: Error) -> Error {
+    error.retryable |= error.local_io_failure;
+    error
+}
+
+fn snapshot_read_error(error: Error, integrity: fn() -> Error) -> Error {
+    if error.local_io_failure {
+        return result_delivery_error(error);
+    }
+    integrity()
+}
+
+fn open_frozen_output_tree(snapshot: &Dir, expected: &[data_tree::Entry<'_>]) -> Result<Dir> {
+    let access_error = |error| snapshot_read_error(error, output_tree_integrity);
+    let bytes = directory_at(snapshot, "bytes").map_err(access_error)?;
+    let names = bytes.names().map_err(access_error)?;
+    let observed = SnapshotPlan::inspect(&bytes, &names).map_err(access_error)?;
+    if !observed.matches_inventory(expected) {
+        return Err(output_tree_integrity());
+    }
+    Ok(bytes)
+}
+
 fn publish_outputs(
     worker: &Worker,
     release: &Release,
     job: &Dir,
-    outputs: &Dir,
     assignment: &Value,
-) -> Result<Value> {
-    let declarations = release.manifest["outputs"]
+    prepared: Option<&Value>,
+) -> Result<(Value, bool)> {
+    let (snapshot, mut result) = open_output_snapshot(job, prepared.is_some(), |snapshot| {
+        snapshot_outputs(release, job, snapshot, assignment)
+    })?;
+    let inventory = data_tree::inventory(&result["entries"], false)?;
+    let bytes = open_frozen_output_tree(&snapshot, &inventory)?;
+    if let Some(prepared) = prepared {
+        let expected = data_tree::inventory(&prepared["entries"], true)?;
+        if prepared["complete"] != result["complete"]
+            || expected.len() != inventory.len()
+            || expected.iter().zip(&inventory).any(|(saved, frozen)| {
+                saved.path != frozen.path
+                    || saved.file.as_ref().map(|file| (file.size, file.digest))
+                        != frozen.file.as_ref().map(|file| (file.size, file.digest))
+            })
+        {
+            return Err(Error::corruption());
+        }
+    }
+    let uploads = if prepared.is_some() {
+        directory_at(job, "uploads")?
+    } else {
+        job.ensure_data_directory("uploads")?
+    };
+    let slots = release.manifest["outputs"]
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
-    let mut complete = assignment["run"]["state"] == "succeeded";
-    let cap = required_number(&assignment["run"], "max_output_bytes")?;
-    let mut entries = Vec::new();
-    let mut total = 0u64;
-    let uploads = job.ensure("uploads")?;
-    for (index, (name, declaration)) in declarations.iter().enumerate() {
-        let Some(stat) = outputs.stat(name)? else {
-            if declaration["required"] != false {
-                complete = false;
+    let run = required_id(&assignment["run"], "run_id")?;
+    let assigned = required_id(assignment, "assignment_id")?;
+    let mut pairs = Vec::new();
+    let mut restored = false;
+    for (index, entry) in inventory.iter().enumerate() {
+        let Some(file) = &entry.file else { continue };
+        let (parent, name) = split(entry.path);
+        let reservation = json!({"target": {"kind": "output", "run_id": run, "assignment_id": assigned},
+                                 "size": file.size, "sha256": file.digest});
+        let key_name = output_upload_name(slots, entry.path)?;
+        let expected_blob = prepared
+            .map(|manifest| required_id(&manifest["entries"][index], "blob_id"))
+            .transpose()?;
+        let key = if expected_blob.is_some() {
+            let saved = uploads.json(&key_name)?;
+            if saved["request"] != reservation {
+                return Err(Error::corruption());
             }
-            continue;
+            required_id(&saved, "idempotency_key")?.to_owned()
+        } else {
+            saved_key(&uploads, &key_name, &reservation)?
         };
-        if !local::regular(&stat) || stat.st_dev != outputs.identity()?.st_dev {
-            complete = false;
-            continue;
-        }
-        let maximum = cap.saturating_sub(total).min(167_772_160_000);
-        let Some((snapshot, size, sha256)) =
-            snapshot_output(&uploads, outputs, name, &stat, maximum)?
-        else {
-            complete = false;
-            continue;
-        };
-        let run = required_id(&assignment["run"], "run_id")?;
-        let assigned = required_id(assignment, "assignment_id")?;
-        let reservation = json!({"target": {"kind": "output", "run_id": run, "assignment_id": assigned}, "size": size, "sha256": sha256});
-        let key = saved_key(&uploads, &format!("{index}.json"), &reservation)?;
-        let blob = publish_file(
-            |method, path| worker.request(method, path),
+        let source = directory_at(&bytes, parent)
+            .and_then(|folder| folder.data_file(name))
+            .map_err(|error| snapshot_read_error(error, output_tree_integrity))?;
+        let blob = transfer::upload(
+            |method, path| worker.transfer_request(method, path),
             &key,
             &reservation,
-            snapshot,
+            source,
+            &uploads,
+            expected_blob,
+            transfer::Retry::worker(worker.transfer_authority()),
         )?;
-        total += size;
-        entries.push(
-            json!({"path": name, "kind": "file", "size": size, "sha256": sha256, "blob_id": blob}),
-        );
+        restored |= blob.restored;
+        pairs.push((index, blob.id));
     }
-    Ok(json!({"complete": complete, "entries": entries}))
+    for (index, blob) in pairs {
+        result["entries"][index]["blob_id"] = json!(blob);
+    }
+    Ok((result, restored))
 }
 
-fn snapshot_output(
-    snapshot_dir: &Dir,
-    outputs: &Dir,
-    name: &str,
-    before: &rustix::fs::Stat,
-    cap: u64,
-) -> Result<Option<(File, u64, String)>> {
-    let original_size =
-        u64::try_from(before.st_size).map_err(|_| Error::local("Invalid output size"))?;
-    if original_size > cap {
-        return Ok(None);
+fn snapshot_pending(mut error: Error) -> Error {
+    if error.code == "local_error" {
+        error.retryable = true;
     }
-    let source = outputs.file(name)?;
-    let opened = rustix::fs::fstat(&source)
-        .map_err(|_| Error::local("Could not check the opened output file"))?;
-    if !local::same_file(before, &opened) {
-        return Ok(None);
-    }
-    let mut snapshot = snapshot_dir.private_scratch()?;
-    let (size, sha256) = copy_hashed((&source).take(original_size + 1), &mut snapshot)?;
-    let after = rustix::fs::fstat(&source)
-        .map_err(|_| Error::local("Could not check the frozen output file"))?;
-    if size != original_size
-        || !local::same_file(before, &after)
-        || !outputs
-            .stat(name)?
-            .is_some_and(|visible| local::same_file(before, &visible))
-    {
-        return Ok(None);
-    }
-    snapshot.rewind()?;
-    Ok(Some((snapshot, size, sha256)))
+    error
 }
 
-pub fn publish_file(
-    request: impl Fn(Method, &str) -> Result<net::Request>,
-    key: &str,
-    reservation: &Value,
-    mut source: impl Read,
-) -> Result<String> {
-    let upload = request(Method::POST, "/uploads")?
-        .key(key)
-        .value(reservation)?
-        .json(&[201])?;
-    let upload_id = required_id(&upload, "upload_id")?;
-    let blob_id = required_id(&upload, "blob_id")?;
-    if upload["size"] != reservation["size"]
-        || upload["sha256"] != reservation["sha256"]
-        || upload["part_size"] != PART_SIZE
+fn snapshot_outputs(
+    release: &Release,
+    job: &Dir,
+    snapshot: &Dir,
+    assignment: &Value,
+) -> Result<Value> {
+    let slots = release.manifest["outputs"]
+        .as_object()
+        .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
+    let cap = required_number(&assignment["run"], "max_output_bytes")?;
+    let succeeded = assignment["run"]["state"] == "succeeded";
+    let target = snapshot.mkdir_data_directory("bytes")?;
+    let execution = job.child("execution")?;
+    let mut outputs = None;
+    if job.same_mount_as(&execution)?
+        && let Some(stat) = execution.stat("outputs")?
+        && rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Directory
+        && execution.same_mount_at("outputs", &stat)?
+        && let Some(source) = execution.readable_output_directory("outputs")?
     {
-        return Err(Error::local(
-            "The service reserved a different file fingerprint",
-        ));
-    }
-    let mut remaining = required_number(reservation, "size")?;
-    let mut part = 1u32;
-    while remaining > 0 {
-        let size = remaining.min(PART_SIZE as u64) as usize;
-        let mut bytes = vec![0; size];
-        source.read_exact(&mut bytes)?;
-        let digest = hash(&bytes);
-        let reply = request(Method::PUT, &format!("/uploads/{upload_id}/parts/{part}"))?
-            .part(bytes, &digest)
-            .json(&[200])?;
-        if reply["part"] != part || reply["size"] != size || reply["sha256"] != digest {
-            return Err(Error::local(
-                "The service did not acknowledge the exact file part",
-            ));
+        if !local::same_file(&stat, &source.identity()?) || !execution.same_mount_as(&source)? {
+            return Err(Error::local("The output root changed while opening"));
         }
-        part += 1;
-        remaining -= size as u64;
+        outputs = Some(source);
     }
-    let mut verified =
-        request(Method::POST, &format!("/uploads/{upload_id}/complete"))?.json(&[200, 202])?;
-    for _ in 0..100 {
-        if verified["state"] == "verified" {
-            break;
-        }
-        thread::sleep(Duration::from_millis(200));
-        verified = request(Method::GET, &format!("/uploads/{upload_id}"))?.json(&[200])?;
-    }
-    if verified["state"] != "verified"
-        || verified["size"] != reservation["size"]
-        || verified["sha256"] != reservation["sha256"]
-        || verified["upload_id"] != upload_id
-        || verified["blob_id"] != blob_id
-    {
-        return Err(Error::local(
-            "The service did not verify the exact file object",
-        ));
-    }
-    Ok(blob_id.to_owned())
+    output_tree::freeze(outputs.as_ref(), &target, slots, cap, succeeded)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local::hash;
+
+    #[test]
+    fn result_delivery_retries_temporary_storage_failures() {
+        use rustix::io::Errno;
+        let filesystem_error =
+            |error: Errno| Error::from(std::io::Error::from_raw_os_error(error.raw_os_error()));
+        let temporary = result_delivery_error(filesystem_error(Errno::IO));
+        assert_eq!(temporary.code, "local_error");
+        assert!(temporary.retryable());
+
+        let missing = result_delivery_error(filesystem_error(Errno::NOENT));
+        assert!(!missing.retryable());
+        let corrupt = result_delivery_error(Error::corruption());
+        assert_eq!(corrupt.code, "integrity_error");
+        assert!(!corrupt.retryable());
+
+        let conflict = Error::service(409, &json!({"code": "blob_conflict", "retryable": false}));
+        let conflict = result_delivery_error(conflict);
+        assert_eq!(conflict.code, "blob_conflict");
+        assert!(!conflict.retryable());
+        let unavailable = Error::service(503, &json!({"code": "unavailable", "retryable": true}));
+        let unavailable = result_delivery_error(unavailable);
+        assert_eq!(unavailable.code, "unavailable");
+        assert!(unavailable.retryable());
+    }
+
+    #[test]
+    fn reopened_output_inventory_requires_its_empty_directory() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let root = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let bytes = root.mkdir("bytes").unwrap();
+        bytes.mkdir("empty").unwrap();
+        bytes.write_new("report", b"data", PRIVATE).unwrap();
+        let inventory = json!([
+            {"kind": "directory", "path": "empty"},
+            {"kind": "file", "path": "report", "size": 4, "sha256": hash(b"data")},
+        ]);
+        let expected = data_tree::inventory(&inventory, false).unwrap();
+        assert!(
+            open_frozen_output_tree(&root, &expected)
+                .unwrap()
+                .same_directory(&bytes)
+                .unwrap()
+        );
+        std::fs::remove_dir(bytes.path.join("empty")).unwrap();
+        let missing = open_frozen_output_tree(&root, &expected);
+        bytes.write_new("empty", b"", PRIVATE).unwrap();
+        let wrong_kind = open_frozen_output_tree(&root, &expected);
+        std::fs::remove_dir_all(&root.path).unwrap();
+        assert!(matches!(missing, Err(error) if error.code == "integrity_error"));
+        assert!(matches!(wrong_kind, Err(error) if error.code == "integrity_error"));
+    }
+
+    #[test]
+    fn snapshot_reads_keep_storage_failures_retryable() {
+        use rustix::io::Errno;
+        let filesystem_error =
+            |error: Errno| Error::from(std::io::Error::from_raw_os_error(error.raw_os_error()));
+        for error in [Errno::IO, Errno::STALE] {
+            let pending = snapshot_read_error(filesystem_error(error), output_snapshot_integrity);
+            assert!(pending.retryable());
+            assert_eq!(pending.code, "local_error");
+        }
+        for error in [Errno::NOENT, Errno::NOTDIR, Errno::LOOP] {
+            let invalid = snapshot_read_error(filesystem_error(error), output_snapshot_integrity);
+            assert!(!invalid.retryable());
+            assert_eq!(invalid.code, "integrity_error");
+        }
+    }
+
+    #[test]
+    fn output_snapshot_reentry_requires_a_local_ownership_record() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let inventory = json!({"complete": true, "entries": []});
+        let rejected = ["missing", "stale", "missing-marker"].map(|state| {
+            let job = parent.mkdir(state).unwrap();
+            let snapshot = job.mkdir(OUTPUT_SNAPSHOT).unwrap();
+            snapshot.write_json("inventory.json", &inventory).unwrap();
+            if state == "stale" {
+                let staging = format!(".output-{}", local::unique());
+                let previous = job.mkdir(&staging).unwrap();
+                record_output_snapshot(&job, &staging, &previous, &inventory).unwrap();
+            } else if state == "missing-marker" {
+                let staging = format!(".output-{}", local::unique());
+                let digest = hash(&canonical(&inventory).unwrap());
+                job.write_private_file(
+                    OUTPUT_SNAPSHOT_OWNER,
+                    &canonical(&output_snapshot_owner(&staging, &snapshot, &digest).unwrap())
+                        .unwrap(),
+                )
+                .unwrap();
+            }
+            let result = open_output_snapshot(&job, false, |_| {
+                panic!("a saved snapshot must not be recaptured")
+            });
+            assert!(snapshot.stat("inventory.json").unwrap().is_some());
+            matches!(result, Err(error) if error.code == "integrity_error")
+        });
+        std::fs::remove_dir_all(&parent.path).unwrap();
+        assert_eq!(rejected, [true, true, true]);
+    }
+
+    #[test]
+    fn output_snapshot_reentry_resumes_the_recorded_capture() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let inventory = json!({"complete": true, "entries": []});
+        for state in ["published", "staged"] {
+            let job = parent.mkdir(state).unwrap();
+            let capture = |snapshot: &Dir| -> Result<Value> {
+                snapshot.mkdir("bytes")?;
+                Ok(inventory.clone())
+            };
+            let original = if state == "published" {
+                open_output_snapshot(&job, false, capture).unwrap().0
+            } else {
+                let staging = format!(".output-{}", local::unique());
+                let snapshot = job.mkdir(&staging).unwrap();
+                let captured = capture(&snapshot).unwrap();
+                record_output_snapshot(&job, &staging, &snapshot, &captured).unwrap();
+                snapshot
+            };
+            let reopened_job = Dir::open(&job.path, false).unwrap();
+            let (resumed, saved_inventory) = open_output_snapshot(&reopened_job, false, |_| {
+                panic!("a recorded snapshot must not be recaptured")
+            })
+            .unwrap();
+            assert!(resumed.same_directory(&original).unwrap());
+            assert_eq!(resumed.path, job.path.join(OUTPUT_SNAPSHOT));
+            assert_eq!(saved_inventory, inventory);
+            assert_eq!(
+                job.names().unwrap(),
+                [OUTPUT_SNAPSHOT, OUTPUT_SNAPSHOT_OWNER]
+            );
+        }
+        std::fs::remove_dir_all(&parent.path).unwrap();
+    }
+
+    #[test]
+    fn output_snapshot_reentry_requires_the_recorded_inventory() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let inventory = json!({"complete": true, "entries": []});
+        let (snapshot, _) = open_output_snapshot(&job, false, |snapshot| {
+            snapshot.mkdir("bytes")?;
+            Ok(inventory.clone())
+        })
+        .unwrap();
+        snapshot
+            .write_json("inventory.json", &json!({"complete": false, "entries": []}))
+            .unwrap();
+        let changed = open_output_snapshot(&job, false, |_| {
+            panic!("a recorded snapshot must not be recaptured")
+        });
+        snapshot.write_json("inventory.json", &inventory).unwrap();
+        let corrected = open_output_snapshot(&job, false, |_| {
+            panic!("a recorded snapshot must not be recaptured")
+        });
+        std::fs::remove_dir_all(&job.path).unwrap();
+        assert!(matches!(changed, Err(error) if error.code == "integrity_error"));
+        let (restored, restored_inventory) = corrected.unwrap();
+        assert!(restored.same_directory(&snapshot).unwrap());
+        assert_eq!(restored_inventory, inventory);
+    }
+
+    #[test]
+    fn output_snapshot_rejects_replaced_staging_directory() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let replacement = job.mkdir("replacement").unwrap();
+        replacement
+            .write_new("untouched", b"sentinel", PRIVATE)
+            .unwrap();
+        let result = freeze_output_snapshot(&job, |staging| {
+            let name = staging.path.file_name().unwrap().to_str().unwrap();
+            staging.write_new("owned", b"captured", PRIVATE)?;
+            job.rename(name, &job, "displaced")?;
+            job.rename("replacement", &job, name)?;
+            Ok(json!({"complete": true, "entries": []}))
+        });
+        assert!(result.is_err());
+        assert!(job.stat("output-snapshot").unwrap().is_none());
+        assert_eq!(replacement.names().unwrap(), ["untouched"]);
+        assert_eq!(replacement.read("untouched", 8).unwrap(), b"sentinel");
+        std::fs::remove_dir_all(&job.path).unwrap();
+    }
+
+    #[test]
+    fn output_snapshot_does_not_replace_an_existing_directory() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let mut existing = None;
+        let result = freeze_output_snapshot(&job, |staging| {
+            staging.write_new("owned", b"captured", PRIVATE)?;
+            existing = Some(job.mkdir("output-snapshot")?);
+            Ok(json!({"complete": true, "entries": []}))
+        });
+        assert!(result.is_err());
+        let published = job.child("output-snapshot").unwrap();
+        assert!(published.same_directory(&existing.unwrap()).unwrap());
+        assert!(published.names().unwrap().is_empty());
+        assert_eq!(job.names().unwrap(), ["output-snapshot"]);
+        std::fs::remove_dir_all(&job.path).unwrap();
+    }
+
+    #[test]
+    fn optional_outputs_keep_legacy_declaration_keys() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let uploads = Dir::open(&parent, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let outputs = json!({"absent": {"required": false}, "second": {}, "third": {}});
+        let slots = outputs.as_object().unwrap();
+        let reservation = json!({"size": 1, "sha256": hash(b"x")});
+        let second = saved_key(&uploads, "1.json", &reservation).unwrap();
+        let third = saved_key(&uploads, "2.json", &reservation).unwrap();
+        assert_ne!(second, third);
+        assert_eq!(
+            saved_key(
+                &uploads,
+                &output_upload_name(slots, "second").unwrap(),
+                &reservation
+            )
+            .unwrap(),
+            second
+        );
+        assert_eq!(
+            saved_key(
+                &uploads,
+                &output_upload_name(slots, "third").unwrap(),
+                &reservation
+            )
+            .unwrap(),
+            third
+        );
+        assert_ne!(output_upload_name(slots, "tree/second").unwrap(), "1.json");
+        std::fs::remove_dir_all(&uploads.path).unwrap();
+    }
+
+    #[test]
+    fn reused_worker_inputs_require_exact_paths_kinds_and_bytes() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let inputs = Dir::open(&parent, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let batch = inputs.mkdir("batch").unwrap();
+        batch.mkdir("empty").unwrap();
+        batch.write_new("file", b"old", PRIVATE).unwrap();
+        inputs.write_new("parameters.json", b"{}", PRIVATE).unwrap();
+        let inventory = json!([
+            {"path":"batch", "kind":"directory"},
+            {"path":"batch/empty", "kind":"directory"},
+            {"path":"batch/file", "kind":"file", "size":3, "sha256":hash(b"old"), "blob_id":local::unique()}
+        ]);
+        let expected = assigned_inputs(&json!({"batch":{"kind":"directory"}}), &inventory).unwrap();
+        let verified = verify_staged_inputs(&inputs, &expected, &json!({})).unwrap();
+        batch.write_new("unlisted", b"extra", PRIVATE).unwrap();
+        assert!(verify_staged_inputs(&inputs, &expected, &json!({})).is_err());
+        batch.remove_file("unlisted").unwrap();
+        std::fs::write(batch.path.join("file"), b"new").unwrap();
+        assert_ne!(staged_input_identity(&inputs, &expected).unwrap(), verified);
+        assert!(verify_staged_inputs(&inputs, &expected, &json!({})).is_err());
+        std::fs::write(batch.path.join("file"), b"old").unwrap();
+        let verified = verify_staged_inputs(&inputs, &expected, &json!({})).unwrap();
+        batch.write_new("replacement", b"old", PRIVATE).unwrap();
+        batch.rename("replacement", &batch, "file").unwrap();
+        assert_ne!(staged_input_identity(&inputs, &expected).unwrap(), verified);
+        std::fs::remove_dir(batch.path.join("empty")).unwrap();
+        batch.write_new("empty", b"", PRIVATE).unwrap();
+        assert!(verify_staged_inputs(&inputs, &expected, &json!({})).is_err());
+        std::fs::remove_dir_all(&inputs.path).unwrap();
+    }
 
     #[test]
     fn smoke_pass_requires_a_timely_flush_of_the_positive_proof() {
@@ -1781,6 +2429,101 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn staged_entrypoint_cannot_cross_the_release_root_mount() {
+        let root = Dir::open(Path::new("/"), false).unwrap();
+        let proc = root.child("proc").unwrap();
+        assert!(open_entrypoint(&proc, "version").is_ok());
+        assert!(open_entrypoint(&root, "proc/version").is_err());
+    }
+
+    #[test]
+    fn execution_preparation_preserves_replacement_directories() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let fixture = Dir::open(&parent, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        for name in [".prepare", "inputs"] {
+            let job = fixture
+                .mkdir(if name == "inputs" {
+                    "inputs"
+                } else {
+                    "staging"
+                })
+                .unwrap();
+            let replacement = job.mkdir("replacement").unwrap();
+            replacement
+                .write_new("untouched", b"sentinel", PRIVATE)
+                .unwrap();
+            let result = prepare_execution(&job, &json!({}), |_| {
+                let parent = if name == "inputs" {
+                    job.child(".prepare")?
+                } else {
+                    job.child(".")?
+                };
+                parent.rename(name, &parent, "displaced")?;
+                job.rename("replacement", &parent, name)?;
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert!(job.stat("execution").unwrap().is_none());
+            assert_eq!(replacement.names().unwrap(), ["untouched"]);
+            assert_eq!(replacement.read("untouched", 8).unwrap(), b"sentinel");
+        }
+        std::fs::remove_dir_all(&fixture.path).unwrap();
+    }
+
+    #[test]
+    fn execution_preparation_cleans_stale_input_entries_for_retry() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let fixture = Dir::open(&parent, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let target = fixture.mkdir("target").unwrap();
+        target.write_new("untouched", b"sentinel", PRIVATE).unwrap();
+        for name in ["file", "symlink"] {
+            let job = fixture.mkdir(name).unwrap();
+            let staging = job.mkdir(".prepare").unwrap();
+            if name == "file" {
+                staging.write_new("inputs", b"stale", PRIVATE).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&target.path, staging.path.join("inputs")).unwrap();
+            }
+            let failed = prepare_execution(&job, &json!({}), |_| -> Result<()> {
+                panic!("a stale entry must fail before filling inputs")
+            });
+            assert!(failed.is_err());
+            assert!(job.stat(".prepare").unwrap().is_none());
+            prepare_execution(&job, &json!({}), |_| Ok(())).unwrap();
+            assert!(job.stat("execution").unwrap().is_some());
+        }
+        assert_eq!(target.read("untouched", 8).unwrap(), b"sentinel");
+        std::fs::remove_dir_all(&fixture.path).unwrap();
+    }
+
+    #[test]
+    fn preparation_preserves_an_execution_directory_created_during_fill() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let mut destination = None;
+        let result = prepare_execution(&job, &json!({}), |_| {
+            destination = Some(job.mkdir("execution")?);
+            Ok(())
+        });
+        assert!(result.is_err());
+        let visible = job.child("execution").unwrap();
+        assert!(destination.unwrap().same_directory(&visible).unwrap());
+        assert!(visible.names().unwrap().is_empty());
+        assert!(job.stat(".prepare").unwrap().is_none());
+        std::fs::remove_dir_all(&job.path).unwrap();
+    }
+
+    #[test]
     fn shared_launch_refuses_replaced_execution_directories() {
         let temp = std::env::temp_dir().canonicalize().unwrap();
         let home = Dir::open(&temp, false)
@@ -1807,6 +2550,14 @@ mod tests {
         let outside = home.mkdir("outside").unwrap();
         for name in ["inputs", "outputs", "work"] {
             let mut program = local_program(&release, &job, &tree, &local::unique()).unwrap();
+            assert_eq!(
+                program.inputs.path.as_os_str(),
+                tree.path.join("inputs").as_os_str()
+            );
+            assert_eq!(
+                program.outputs.path.as_os_str(),
+                tree.path.join("outputs").as_os_str()
+            );
             tree.rename(name, &tree, "original").unwrap();
             std::os::unix::fs::symlink(&outside.path, tree.path.join(name)).unwrap();
             assert!(local_program(&release, &job, &tree, &local::unique()).is_err());
@@ -2019,21 +2770,17 @@ mod tests {
         outputs
             .write_new("result", b"verified bytes", PRIVATE)
             .unwrap();
-        let initial = outputs.stat("result").unwrap().unwrap();
-        let (mut frozen, size, sha256) =
-            snapshot_output(&uploads, &outputs, "result", &initial, 100)
-                .unwrap()
-                .unwrap();
+        let roots = ["result".to_owned()];
+        let initial = SnapshotPlan::inspect(&outputs, &roots).unwrap();
+        let entries = initial.freeze(&outputs, &uploads, &roots).unwrap();
         outputs.remove_file("result").unwrap();
         outputs
             .write_new("result", b"replacement", PRIVATE)
             .unwrap();
-        assert!(uploads.names().unwrap().is_empty());
-        let mut bytes = Vec::new();
-        frozen.read_to_end(&mut bytes).unwrap();
-        assert_eq!(size, 14);
+        let bytes = uploads.read("result", 100).unwrap();
+        assert_eq!(entries[0]["size"], 14);
         assert_eq!(bytes, b"verified bytes");
-        assert_eq!(sha256, hash(&bytes));
+        assert_eq!(entries[0]["sha256"], hash(&bytes));
         std::fs::remove_dir_all(test_dir.path).unwrap();
     }
 

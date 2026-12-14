@@ -1,3 +1,4 @@
+use crate::data_tree::{self, SnapshotPlan};
 use crate::local::{self, Dir, canonical, decode, hash, portable, required_string, same_file};
 use crate::submission::copy_hashed;
 use crate::{Error, Result};
@@ -29,7 +30,7 @@ impl Release {
                 "The saved staged release has an invalid digest",
             ));
         }
-        let dir = releases.child(digest)?;
+        let dir = data_tree::directory_at(releases, digest)?;
         let prepared = load_release(&dir, None)?;
         if prepared.digest != digest {
             return Err(Error::local(
@@ -70,20 +71,21 @@ impl Release {
 
 pub fn stage(project: &Dir, releases: &Dir) -> Result<Release> {
     let name = format!(".stage-{}", local::unique());
-    let staging = releases.mkdir(&name)?;
+    let staging = releases.mkdir_data_directory(&name)?;
     let result = (|| {
         let prepared = load_release(project, Some(&staging))?;
-        let installed = if releases.stat(&prepared.digest)?.is_some() {
-            let existing = releases.child(&prepared.digest)?;
-            let saved = load_release(&existing, None)?;
-            if saved.digest != prepared.digest || saved.runtime != prepared.runtime {
-                return Err(Error::local("An existing release failed verification"));
-            }
-            existing
-        } else {
-            releases.rename(&name, releases, &prepared.digest)?;
-            releases.child(&prepared.digest)?
-        };
+        let installed =
+            match releases.install_owned_directory(&name, &staging, releases, &prepared.digest)? {
+                Some(installed) => installed,
+                None => {
+                    let existing = data_tree::directory_at(releases, &prepared.digest)?;
+                    let saved = load_release(&existing, None)?;
+                    if saved.digest != prepared.digest || saved.runtime != prepared.runtime {
+                        return Err(Error::local("An existing release failed verification"));
+                    }
+                    releases.open_owned_directory(&prepared.digest, &existing)?
+                }
+            };
         Ok(Release {
             dir: installed,
             digest: prepared.digest,
@@ -93,10 +95,7 @@ pub fn stage(project: &Dir, releases: &Dir) -> Result<Release> {
             runtime: prepared.runtime,
         })
     })();
-    if releases.stat(&name)?.is_some() {
-        std::fs::remove_dir_all(staging.path)?;
-        releases.sync()?;
-    }
+    releases.discard_staged_directory(&name, &staging)?;
     result
 }
 
@@ -112,7 +111,7 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
     let before = root
         .stat("publication.json")?
         .ok_or_else(|| Error::invalid("Missing publication.json"))?;
-    let original = root.read("publication.json", local::JSON_LIMIT)?;
+    let original = root.read_data("publication.json", local::JSON_LIMIT)?;
     let manifest = decode(&original)?;
     let (source, entrypoint) = validate(&manifest)?;
     let runtime = Runtime::load(root, target, &manifest)?;
@@ -131,7 +130,8 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
     let after = root
         .stat("publication.json")?
         .ok_or_else(|| Error::local("The publication changed during staging"))?;
-    if !same_file(&before, &after) || root.read("publication.json", local::JSON_LIMIT)? != original
+    if !same_file(&before, &after)
+        || root.read_data("publication.json", local::JSON_LIMIT)? != original
     {
         return Err(Error::local("The publication changed during staging"));
     }
@@ -148,6 +148,7 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
     if let Some(target) = target {
         target.write_new("publication.json", &original, Mode::RUSR)?;
     }
+    walk.verify_staged_membership(target.unwrap_or(root), &runtime)?;
     let entries: Vec<_> = walk.entries.into_values().collect();
     let digest = hash(&canonical(
         &json!({"manifest": manifest, "entries": entries, "runtime": runtime.identity()}),
@@ -213,7 +214,9 @@ fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
                 item.keys()
                     .all(|key| matches!(key.as_str(), "kind" | "required" | "label" | "media_type"))
             })
-            || slot.get("kind").is_some_and(|kind| kind != "file")
+            || slot
+                .get("kind")
+                .is_some_and(|kind| kind != "file" && kind != "directory")
             || slot
                 .get("required")
                 .is_some_and(|required| !required.is_boolean())
@@ -228,6 +231,9 @@ fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
             )?;
         }
         if let Some(media) = slot.get("media_type") {
+            if slot["kind"] == "directory" {
+                return Err(Error::invalid("Only file outputs have a media type"));
+            }
             let valid = media
                 .as_str()
                 .and_then(|value| value.split_once('/'))
@@ -307,15 +313,49 @@ struct Inventory {
 }
 
 impl Inventory {
+    fn verify_staged_membership(&self, root: &Dir, runtime: &Runtime) -> Result<()> {
+        let mut children = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let top = children.entry("").or_default();
+        top.insert("publication.json");
+        if matches!(runtime, Runtime::Python { .. }) {
+            top.insert(".enumeray");
+            children
+                .entry(".enumeray")
+                .or_default()
+                .insert("runtime.json");
+        }
+        for (path, entry) in &self.entries {
+            let (parent, name) = data_tree::split(path);
+            children.entry(parent).or_default().insert(name);
+            if entry["kind"] == "directory" {
+                children.entry(path).or_default();
+            }
+        }
+        for (path, expected) in children {
+            let names = data_tree::directory_at(root, path)?.names()?;
+            if names.len() != expected.len()
+                || names.iter().any(|name| !expected.contains(name.as_str()))
+            {
+                let directory = if path.is_empty() { "." } else { path };
+                return Err(
+                    Error::local("The staged release directory has unexpected entries")
+                        .with_details(json!({"path": directory})),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn select(&mut self, root: &Dir, target: Option<&Dir>, prefix: &str, path: &str) -> Result<()> {
         let (name, rest) = path
             .split_once('/')
             .map_or((path, None), |(name, rest)| (name, Some(rest)));
         let full = format!("{prefix}{name}");
+        portable(&full)?;
         let stat = root
             .stat(name)?
             .ok_or_else(|| Error::invalid("Declared source path does not exist"))?;
-        if stat.st_dev != self.root_identity.st_dev {
+        if stat.st_dev != self.root_identity.st_dev || !root.same_mount_at(name, &stat)? {
             return Err(Error::invalid("A source path crosses a mount"));
         }
         match (FileType::from_raw_mode(stat.st_mode), rest) {
@@ -324,10 +364,12 @@ impl Inventory {
                     self.add(&full, json!({"path": full, "kind": "directory"}))?;
                 }
                 let selected = root.child(name)?;
-                if !same_file(&stat, &selected.identity()?) {
+                if !same_file(&stat, &selected.identity()?) || !root.same_mount_as(&selected)? {
                     return Err(Error::local("A source directory changed while staging"));
                 }
-                let copy = target.map(|dir| dir.ensure(name)).transpose()?;
+                let copy = target
+                    .map(|dir| dir.ensure_data_directory(name))
+                    .transpose()?;
                 let nested = format!("{full}/");
                 if let Some(rest) = rest {
                     self.select(&selected, copy.as_ref(), &nested, rest)?;
@@ -366,13 +408,21 @@ impl Inventory {
         before: &Stat,
     ) -> Result<()> {
         portable(path)?;
-        let source = root.file(name)?;
+        let source = root.data_file(name)?;
         let opened = rustix::fs::fstat(&source)
             .map_err(|_| Error::local("Could not check the opened source file"))?;
         if !same_file(before, &opened) {
             return Err(Error::local("A source file changed while staging"));
         }
         let executable = before.st_mode & 0o111 != 0;
+        if target.is_none()
+            && (before.st_mode & 0o7000 != 0 || (executable && before.st_mode & 0o100 == 0))
+        {
+            return Err(
+                Error::local("A staged source file has invalid execution permissions")
+                    .with_details(json!({"path": path})),
+            );
+        }
         let mode = if executable {
             Mode::RUSR | Mode::XUSR
         } else {
@@ -386,7 +436,7 @@ impl Inventory {
             let evidence = copy_hashed(&mut reader, &mut file)?;
             file.sync_all()?;
             target.sync()?;
-            if copy_hashed(target.file(name)?, io::sink())? != evidence {
+            if copy_hashed(target.data_file(name)?, io::sink())? != evidence {
                 return Err(Error::local("Staged bytes failed verification"));
             }
             evidence
@@ -444,7 +494,7 @@ impl Runtime {
         let name = format!("python{requested}");
         let runtime = if let Some(target) = target {
             let path = python_path(&name)?;
-            let private = target.mkdir(".enumeray")?;
+            let private = target.mkdir_data_directory(".enumeray")?;
             let image = PythonImage::open(&path, &private)?;
             let version = python_version(&image, &path, requested, &private)?;
             let identity =
@@ -458,7 +508,8 @@ impl Runtime {
             )?;
             Self::Python { path, identity }
         } else {
-            let saved = root.child(".enumeray")?.json("runtime.json")?;
+            let private = data_tree::directory_at(root, ".enumeray")?;
+            let saved = decode(&private.read_data("runtime.json", local::JSON_LIMIT)?)?;
             let path = PathBuf::from(required_string(&saved, "path")?);
             let identity = saved["identity"].clone();
             let portable = &identity;
@@ -774,21 +825,19 @@ pub fn smoke_fixture(root: &Dir, manifest: &Value) -> Result<Option<SmokeFixture
     let Some(path) = manifest["smoke_test"].as_str() else {
         return Ok(None);
     };
-    let mut fixture = root.child(path.split('/').next().unwrap_or_default())?;
-    for part in path.split('/').skip(1) {
-        fixture = fixture.child(part)?;
-    }
+    portable(path)?;
+    let fixture = data_tree::directory_at(root, path)?;
     if fixture.names()? != ["expected", "inputs"] {
         return Err(Error::invalid(
             "The smoke fixture must contain exactly inputs and expected directories",
         ));
     }
-    let inputs = fixture.child("inputs")?;
-    let expected = fixture.child("expected")?;
+    let inputs = data_tree::directory_at(&fixture, "inputs")?;
+    let expected = data_tree::directory_at(&fixture, "expected")?;
     file_tree(&inputs, &manifest["inputs"]["files"], true)?;
     file_tree(&expected, &manifest["outputs"], false)?;
     let raw = if inputs.stat("parameters.json")?.is_some() {
-        inputs.json("parameters.json")?
+        local::decode(&inputs.read_data("parameters.json", local::JSON_LIMIT)?)?
     } else {
         json!({})
     };
@@ -808,39 +857,105 @@ pub fn smoke_fixture(root: &Dir, manifest: &Value) -> Result<Option<SmokeFixture
     }))
 }
 
-pub fn file_tree(root: &Dir, slots: &Value, parameters: bool) -> Result<Vec<String>> {
-    let names = root.names()?;
-    let root_device = root.identity()?.st_dev;
+pub fn file_tree(root: &Dir, slots: &Value, parameters: bool) -> Result<SnapshotPlan> {
+    let mut names = root.names()?;
+    if parameters {
+        names.retain(|name| name != "parameters.json");
+    }
     let slots = slots
         .as_object()
         .ok_or_else(|| Error::invalid("Expected declared file slots"))?;
-    let declared = names
-        .iter()
-        .all(|name| slots.contains_key(name) || parameters && name == "parameters.json");
     let required = slots
         .iter()
         .all(|(name, slot)| slot["required"] == false || names.contains(name));
-    if !declared || !required {
+    let plan = SnapshotPlan::inspect(root, &names)?;
+    if !required
+        || names.iter().any(|name| {
+            slots
+                .get(name)
+                .is_none_or(|slot| plan.kind(name) != Some(data_tree::declared_kind(slot)))
+        })
+        || plan.bytes > data_tree::MAX_TOTAL
+    {
         return Err(Error::invalid(
-            "A fixture has an undeclared file or is missing a required file",
+            "The fixture tree differs from its declared inputs or outputs",
         ));
     }
-    for name in &names {
-        let stat = root
-            .stat(name)?
-            .ok_or_else(|| Error::invalid("A fixture file is missing"))?;
-        if !local::regular(&stat) || stat.st_dev != root_device {
-            return Err(Error::invalid(
-                "Fixture entries must be regular files on the same filesystem",
-            ));
-        }
-    }
-    Ok(names)
+    Ok(plan)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn stage_reuses_only_a_verified_existing_digest() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let home = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let project = home.mkdir("project").unwrap();
+        let releases = home.mkdir("releases").unwrap();
+        let mut manifest = decode(include_bytes!(
+            "../../../spec/examples/hello-world/author/publication.json"
+        ))
+        .unwrap();
+        manifest["source"] = json!(["source/run"]);
+        manifest["entrypoint"] = json!("source/run");
+        project.write_json("publication.json", &manifest).unwrap();
+        let source = project.mkdir("source").unwrap();
+        source
+            .write_new("run", b"#!/bin/sh\n", Mode::RUSR | Mode::XUSR)
+            .unwrap();
+        source
+            .write_new("notes.txt", b"author notes", Mode::RUSR)
+            .unwrap();
+        let original = stage(&project, &releases).unwrap();
+        let reused = stage(&project, &releases).unwrap();
+        assert!(original.dir.same_directory(&reused.dir).unwrap());
+
+        let installed_source = original.dir.child("source").unwrap();
+        assert!(installed_source.stat("notes.txt").unwrap().is_none());
+        for directory in [&original.dir, &installed_source] {
+            directory
+                .write_new("notes.txt", b"local notes", Mode::RUSR)
+                .unwrap();
+            assert!(stage(&project, &releases).is_err());
+            assert!(Release::open(&releases, &original.digest).is_err());
+            assert!(original.revalidate().is_err());
+            assert_eq!(
+                directory.read_data("notes.txt", 32).unwrap(),
+                b"local notes"
+            );
+            directory.remove_file("notes.txt").unwrap();
+        }
+        Release::open(&releases, &original.digest).unwrap();
+
+        let entrypoint = installed_source.path.join("run");
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o410)).unwrap();
+        assert!(stage(&project, &releases).is_err());
+        assert!(Release::open(&releases, &original.digest).is_err());
+        assert!(original.revalidate().is_err());
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o500)).unwrap();
+        Release::open(&releases, &original.digest).unwrap();
+
+        installed_source.remove_file("run").unwrap();
+        assert!(stage(&project, &releases).is_err());
+        let retained = releases.child(&original.digest).unwrap();
+        assert!(retained.same_directory(&original.dir).unwrap());
+        assert!(
+            retained
+                .child("source")
+                .unwrap()
+                .stat("run")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(releases.names().unwrap(), [original.digest]);
+        std::fs::remove_dir_all(&home.path).unwrap();
+    }
 
     #[test]
     fn smoke_fixture_rejects_effective_parameters_one_byte_over_the_limit() {
