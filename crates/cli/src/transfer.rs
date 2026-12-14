@@ -284,7 +284,7 @@ fn open_upload(
         })
     };
     let reserved: Progress = read_as(match reserve(&journal.key) {
-        Err(error) if error.code == "key_expired" && journal.restore_blob_id.is_none() => {
+        Err(error) if error.code == "key_expired" => {
             journal.key = local::unique();
             directory.write_json(record, &json!(journal))?;
             reserve(&journal.key)?
@@ -343,11 +343,12 @@ struct DownloadJournal {
 impl DownloadJournal {
     fn open(
         scratch: &Dir,
+        scope: &Dir,
         record: &str,
         blob: &Blob<'_>,
         target: std::path::PathBuf,
     ) -> Result<(Self, File)> {
-        let root = identity(&scratch.identity()?);
+        let root = identity(&scope.identity()?);
         let count = blob.size.div_ceil(PART_BYTES).max(1);
         let journal = if scratch.stat(record)?.is_some() {
             let journal: Self = read_as(scratch.json(record)?)?;
@@ -437,7 +438,22 @@ pub(crate) fn download(
 
     let record = format!("{}.json", blob.id);
     let target = destination.path.join(name);
-    let (mut journal, mut pending) = DownloadJournal::open(scratch, &record, &blob, target)?;
+    let scope = scratch
+        .path
+        .parent()
+        .filter(|root| target.starts_with(root))
+        .ok_or_else(Error::corruption)?;
+    let scope = Dir::open(scope, false)?;
+    let scratch_name = scratch
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(Error::corruption)?;
+    if !scratch.is_bound_to(&scope, scratch_name)? {
+        return Err(Error::corruption());
+    }
+    let (mut journal, mut pending) =
+        DownloadJournal::open(scratch, &scope, &record, &blob, target)?;
     if journal.recheck_ranges(&mut pending, deadline)? {
         scratch.write_json(&record, &json!(journal))?;
     }
@@ -487,6 +503,9 @@ pub(crate) fn download(
     }
     remaining(deadline)?;
     recheck_parent()?;
+    if !scratch.is_bound_to(&scope, scratch_name)? {
+        return Err(Error::corruption());
+    }
     match scratch.install_file(&journal.temporary, destination, name) {
         Ok(()) => {}
         Err(_) if destination.stat(name)?.is_some() => {
@@ -572,7 +591,16 @@ fn fetch(
 }
 
 pub(crate) fn check_local(root: &Dir, name: &str, blob: &Blob<'_>) -> Result<bool> {
-    matches_local(root, name, blob, None)
+    check_local_until(root, name, blob, None)
+}
+
+pub(crate) fn check_local_until(
+    root: &Dir,
+    name: &str,
+    blob: &Blob<'_>,
+    deadline: Option<Instant>,
+) -> Result<bool> {
+    matches_local(root, name, blob, deadline)
 }
 
 fn matches_local(
