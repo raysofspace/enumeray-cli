@@ -404,6 +404,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn directory_only_preflight_respects_the_collection_deadline() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let outputs = parent.mkdir(&local::unique()).unwrap();
+        outputs.mkdir("empty").unwrap();
+        let directory = Entry {
+            path: "empty",
+            file: None,
+        };
+        let result = preflight(Some(&outputs), &[&directory], Some(Instant::now()));
+        std::fs::remove_dir_all(&outputs.path).unwrap();
+        assert!(transfer::deadline_reached(&result.unwrap_err()));
+    }
+
+    #[test]
     fn export_distinguishes_workspace_roots_from_an_independent_destination() {
         let parent = std::env::temp_dir().canonicalize().unwrap();
         let parent = Dir::open(&parent, false).unwrap();
