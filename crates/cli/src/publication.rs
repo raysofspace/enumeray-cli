@@ -95,8 +95,7 @@ pub fn stage(project: &Dir, releases: &Dir) -> Result<Release> {
         })
     })();
     if releases.stat(&name)?.is_some() {
-        std::fs::remove_dir_all(staging.path)?;
-        releases.sync()?;
+        releases.discard_tree(&name, &staging)?;
     }
     result
 }

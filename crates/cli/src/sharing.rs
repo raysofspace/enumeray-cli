@@ -935,8 +935,7 @@ fn prepare_execution<T>(
         Ok(captured)
     })();
     if result.as_ref().is_err_and(|error| !error.retryable()) && job.stat(".prepare")?.is_some() {
-        std::fs::remove_dir_all(&staging.path)?;
-        job.sync()?;
+        job.discard_tree(".prepare", &staging)?;
     }
     result
 }
@@ -1683,9 +1682,7 @@ fn publish_outputs(
         let snapshot = job.mkdir(&staged).map_err(snapshot_pending)?;
         let captured = snapshot_outputs(release, job, &snapshot, assignment);
         if let Err(error) = captured {
-            if snapshot.is_bound_to(job, &staged).unwrap_or(false) {
-                let _ = std::fs::remove_dir_all(&snapshot.path);
-            }
+            let _ = job.discard_tree(&staged, &snapshot);
             return Err(snapshot_pending(error));
         }
         job.rename(&staged, job, "output-snapshot")

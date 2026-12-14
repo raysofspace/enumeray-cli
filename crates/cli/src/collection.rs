@@ -263,7 +263,7 @@ pub fn export(
         }
         destination.sync()
     })();
-    let cleanup = std::fs::remove_dir_all(&scratch.path).map_err(Error::from);
+    let cleanup = destination.discard_tree(&temporary, &scratch);
     copied.and(cleanup)
 }
 

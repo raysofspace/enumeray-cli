@@ -560,7 +560,7 @@ impl Dir {
         result
     }
 
-    pub fn is_bound_to(&self, parent: &Self, name: &str) -> Result<bool> {
+    pub fn is_bound_to(&self, parent: &Self, name: impl AsRef<OsStr>) -> Result<bool> {
         let expected = self.identity()?;
         Ok(parent.stat(name)?.is_some_and(|current| {
             expected.st_dev == current.st_dev && expected.st_ino == current.st_ino
@@ -588,6 +588,38 @@ impl Dir {
 
     pub fn remove_file(&self, name: &str) -> Result<()> {
         map_fs(fs::unlinkat(&self.file, name, AtFlags::empty()))
+    }
+
+    pub fn discard_tree(&self, name: impl AsRef<OsStr>, owned: &Self) -> Result<()> {
+        let name = name.as_ref();
+        if !owned.is_bound_to(self, name)? || !self.same_mount_as(owned)? {
+            return Err(Error::local(
+                "The private staging directory changed before cleanup",
+            ));
+        }
+        for entry in owned.raw_names()? {
+            let Some(stat) = owned.stat(&entry)? else {
+                continue;
+            };
+            if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory {
+                let child = owned.child(&entry)?;
+                if !same_file(&stat, &child.identity()?) {
+                    return Err(Error::local(
+                        "A private staging entry changed before cleanup",
+                    ));
+                }
+                owned.discard_tree(&entry, &child)?;
+            } else {
+                map_fs(fs::unlinkat(&owned.file, &entry, AtFlags::empty()))?;
+            }
+        }
+        if !owned.is_bound_to(self, name)? {
+            return Err(Error::local(
+                "The private staging directory changed during cleanup",
+            ));
+        }
+        map_fs(fs::unlinkat(&self.file, name, AtFlags::REMOVEDIR))?;
+        self.sync()
     }
 }
 

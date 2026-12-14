@@ -125,7 +125,7 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
             Ok(())
         })();
         if result.is_err() && meta.stat(&staged_name)?.is_some() {
-            let _ = std::fs::remove_dir_all(&build.path);
+            let _ = meta.discard_tree(&staged_name, &build);
         }
         result?;
     }
