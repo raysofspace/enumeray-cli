@@ -4,10 +4,11 @@ use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use unicode_casefold::UnicodeCaseFold;
@@ -299,15 +300,22 @@ impl Dir {
     }
 
     pub fn names(&self) -> Result<Vec<String>> {
+        self.raw_names()?
+            .into_iter()
+            .map(|name| {
+                name.into_string()
+                    .map_err(|_| Error::invalid("File name is not UTF-8"))
+            })
+            .collect()
+    }
+
+    pub(crate) fn raw_names(&self) -> Result<Vec<OsString>> {
         let mut names = Vec::new();
         for entry in map_fs(fs::Dir::read_from(&self.file))? {
             let entry = map_fs(entry)?;
-            let name = entry
-                .file_name()
-                .to_str()
-                .map_err(|_| Error::invalid("File name is not UTF-8"))?;
-            if name != "." && name != ".." {
-                names.push(name.to_owned());
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(OsString::from_vec(name.to_vec()));
             }
         }
         names.sort();
@@ -357,6 +365,33 @@ impl Dir {
 
     pub fn same_mount_as(&self, child: &Dir) -> Result<bool> {
         self.same_data_mount(&child.file)
+    }
+
+    pub(crate) fn readable_output_directory(&self, name: &str) -> Result<Option<Self>> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(
+            readable(fs::openat(&self.file, name, flags, Mode::empty()))?.map(|file| Self {
+                file: file.into(),
+                path: self.path.join(name),
+            }),
+        )
+    }
+
+    pub(crate) fn readable_output_file(
+        &self,
+        name: &str,
+        before: &fs::Stat,
+    ) -> Result<Option<File>> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let Some(file) = readable(fs::openat(&self.file, name, flags, Mode::empty()))? else {
+            return Ok(None);
+        };
+        let opened = map_fs(fs::fstat(&file))?;
+        let file = File::from(file);
+        if !regular(&opened) || !same_file(before, &opened) || !self.same_data_mount(&file)? {
+            return Err(Error::local("Output file changed before freezing"));
+        }
+        Ok(Some(file))
     }
 
     pub fn data_file(&self, name: &str) -> Result<File> {
@@ -553,6 +588,13 @@ impl Dir {
 
     pub fn remove_file(&self, name: &str) -> Result<()> {
         map_fs(fs::unlinkat(&self.file, name, AtFlags::empty()))
+    }
+}
+
+fn readable<T>(file: rustix::io::Result<T>) -> Result<Option<T>> {
+    match file {
+        Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => Ok(None),
+        outcome => map_fs(outcome).map(Some),
     }
 }
 
