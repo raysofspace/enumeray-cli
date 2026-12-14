@@ -279,7 +279,11 @@ impl Dir {
         let file = map_fs(fs::openat(&self.file, name, flags, Mode::empty()))?;
         Ok(Self {
             file: file.into(),
-            path: self.path.join(name),
+            path: if name == "." {
+                self.path.clone()
+            } else {
+                self.path.join(name)
+            },
         })
     }
 

@@ -64,7 +64,7 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
     if let Some(path) = &options.invite_file {
         crate::access::accept(session, workspace, path, Some(share))?;
     } else {
-        session.verify()?;
+        transfer::Retry::default().run(|| session.verify())?;
     }
     let description = crate::access::describe(session, share)?;
     let version = preflight(&description, &options)?;
@@ -229,9 +229,13 @@ fn resume(
     let deadline = accepted
         .zip(wait.timeout)
         .map(|(loaded, timeout)| loaded + timeout);
-    let verified = verify_saved(&run, &record, session, deadline).and_then(|_| match deadline {
-        Some(deadline) => session.verify_collection(deadline),
-        None => session.verify(),
+    let verified = verify_saved(&run, &record, session, deadline).and_then(|_| {
+        transfer::Retry::collection(deadline)
+            .run(|| match deadline {
+                Some(deadline) => session.verify_collection(deadline),
+                None => session.verify(),
+            })
+            .map_err(|error| submission_error(error, &run, &record))
     });
     match verified {
         Err(error) if transfer::deadline_reached(&error) => {
@@ -529,7 +533,7 @@ fn submit_prepared(session: &Session, run: &Dir, record: &mut Value, key: &str) 
                 .request(Method::POST, "/runs")
                 .key(key)
                 .value(&record["request"])?
-                .json(&[201])
+                .transfer_json(&[201])
         },
         |error| !matches!(error.code.as_str(), "share_offline" | "queue_full"),
     )?;
