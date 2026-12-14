@@ -29,6 +29,9 @@ use uuid::Uuid;
 
 pub const SUPERVISOR: &str = "enumeray-local-supervisor";
 const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
+const OUTPUT_SNAPSHOT: &str = "output-snapshot";
+const OUTPUT_SNAPSHOT_OWNER: &str = "output-snapshot-owner.json";
+const OUTPUT_SNAPSHOT_MARKER: &str = "owner";
 
 pub fn serve(
     session: &Session,
@@ -1715,14 +1718,87 @@ fn freeze_output_snapshot(job: &Dir, capture: impl FnOnce(&Dir) -> Result<()>) -
         .map_err(snapshot_pending)?;
     let result = (|| {
         capture(&snapshot).map_err(snapshot_pending)?;
-        job.install_owned_directory(&staged, &snapshot, job, "output-snapshot")
-            .map_err(snapshot_pending)?
-            .ok_or_else(|| Error::local("An output snapshot appeared while staging results"))
+        if job.stat(OUTPUT_SNAPSHOT)?.is_some() {
+            return Err(output_snapshot_integrity());
+        }
+        job.open_owned_directory(&staged, &snapshot)?;
+        record_output_snapshot_owner(job, &staged, &snapshot).map_err(snapshot_pending)?;
+        install_output_snapshot(job, &staged, &snapshot)
     })();
-    if result.is_err() {
+    // Installation may have committed even if it reported a sync error. Once
+    // the ownership record exists, reopening can reconcile either name.
+    if result.is_err() && matches!(job.stat(OUTPUT_SNAPSHOT_OWNER), Ok(None)) {
         let _ = job.discard_staged_directory(&staged, &snapshot);
     }
     result
+}
+
+fn output_snapshot_integrity() -> Error {
+    Error::new(
+        1,
+        "integrity_error",
+        "The saved output snapshot does not match the worker's ownership record",
+    )
+}
+
+fn output_snapshot_owner(staged: &str, snapshot: &Dir) -> Result<Value> {
+    let identity = snapshot.identity()?;
+    Ok(json!({
+        "staging": staged,
+        "device": identity.st_dev.to_string(),
+        "inode": identity.st_ino.to_string(),
+    }))
+}
+
+fn record_output_snapshot_owner(job: &Dir, staged: &str, snapshot: &Dir) -> Result<()> {
+    snapshot.write_new(OUTPUT_SNAPSHOT_MARKER, staged.as_bytes(), PRIVATE)?;
+    job.write_private_file(
+        OUTPUT_SNAPSHOT_OWNER,
+        &canonical(&output_snapshot_owner(staged, snapshot)?)?,
+    )
+}
+
+fn install_output_snapshot(job: &Dir, staged: &str, snapshot: &Dir) -> Result<Dir> {
+    job.install_owned_directory(staged, snapshot, job, OUTPUT_SNAPSHOT)
+        .map_err(snapshot_pending)?
+        .ok_or_else(output_snapshot_integrity)
+}
+
+fn open_output_snapshot(
+    job: &Dir,
+    prepared: bool,
+    capture: impl FnOnce(&Dir) -> Result<()>,
+) -> Result<Dir> {
+    let published = job.stat(OUTPUT_SNAPSHOT)?.is_some();
+    if job.stat(OUTPUT_SNAPSHOT_OWNER)?.is_none() {
+        if published || prepared {
+            return Err(output_snapshot_integrity());
+        }
+        return freeze_output_snapshot(job, capture);
+    }
+    let owner = job
+        .read_data(OUTPUT_SNAPSHOT_OWNER, 1024)
+        .and_then(|bytes| local::decode(&bytes))
+        .map_err(|_| output_snapshot_integrity())?;
+    let staged = owner["staging"]
+        .as_str()
+        .filter(|name| name.strip_prefix(".output-").is_some_and(local::uuid))
+        .ok_or_else(output_snapshot_integrity)?;
+    let snapshot = directory_at(job, if published { OUTPUT_SNAPSHOT } else { staged })
+        .map_err(|_| output_snapshot_integrity())?;
+    if owner != output_snapshot_owner(staged, &snapshot)?
+        || snapshot
+            .read_data(OUTPUT_SNAPSHOT_MARKER, 64)
+            .map_err(|_| output_snapshot_integrity())?
+            != staged.as_bytes()
+    {
+        return Err(output_snapshot_integrity());
+    }
+    if published {
+        Ok(snapshot)
+    } else {
+        install_output_snapshot(job, staged, &snapshot)
+    }
 }
 
 fn publish_outputs(
@@ -1732,16 +1808,9 @@ fn publish_outputs(
     assignment: &Value,
     prepared: Option<&Value>,
 ) -> Result<(Value, bool)> {
-    let snapshot = if job.stat("output-snapshot")?.is_none() {
-        if prepared.is_some() {
-            return Err(Error::corruption());
-        }
-        freeze_output_snapshot(job, |snapshot| {
-            snapshot_outputs(release, job, snapshot, assignment)
-        })?
-    } else {
-        directory_at(job, "output-snapshot")?
-    };
+    let snapshot = open_output_snapshot(job, prepared.is_some(), |snapshot| {
+        snapshot_outputs(release, job, snapshot, assignment)
+    })?;
     let bytes = directory_at(&snapshot, "bytes")?;
     let mut result =
         local::decode(&snapshot.read_data("inventory.json", data_tree::MAX_INVENTORY_JSON_BYTES)?)?;
@@ -1848,6 +1917,80 @@ fn snapshot_outputs(
 mod tests {
     use super::*;
     use crate::local::hash;
+
+    #[test]
+    fn output_snapshot_reentry_requires_a_local_ownership_record() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let rejected = ["missing", "stale", "missing-marker"].map(|state| {
+            let job = parent.mkdir(state).unwrap();
+            let snapshot = job.mkdir(OUTPUT_SNAPSHOT).unwrap();
+            snapshot
+                .write_json("inventory.json", &json!({"complete": true, "entries": []}))
+                .unwrap();
+            if state == "stale" {
+                let staging = format!(".output-{}", local::unique());
+                let previous = job.mkdir(&staging).unwrap();
+                record_output_snapshot_owner(&job, &staging, &previous).unwrap();
+            } else if state == "missing-marker" {
+                let staging = format!(".output-{}", local::unique());
+                job.write_private_file(
+                    OUTPUT_SNAPSHOT_OWNER,
+                    &canonical(&output_snapshot_owner(&staging, &snapshot).unwrap()).unwrap(),
+                )
+                .unwrap();
+            }
+            let result = open_output_snapshot(&job, false, |_| {
+                panic!("a saved snapshot must not be recaptured")
+            });
+            assert!(snapshot.stat("inventory.json").unwrap().is_some());
+            matches!(result, Err(error) if error.code == "integrity_error")
+        });
+        std::fs::remove_dir_all(&parent.path).unwrap();
+        assert_eq!(rejected, [true, true, true]);
+    }
+
+    #[test]
+    fn output_snapshot_reentry_resumes_the_recorded_capture() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let inventory = json!({"complete": true, "entries": []});
+        for state in ["published", "staged"] {
+            let job = parent.mkdir(state).unwrap();
+            let capture = |snapshot: &Dir| -> Result<()> {
+                snapshot.mkdir("bytes")?;
+                snapshot.write_json("inventory.json", &inventory)
+            };
+            let original = if state == "published" {
+                open_output_snapshot(&job, false, capture).unwrap()
+            } else {
+                let staging = format!(".output-{}", local::unique());
+                let snapshot = job.mkdir(&staging).unwrap();
+                capture(&snapshot).unwrap();
+                record_output_snapshot_owner(&job, &staging, &snapshot).unwrap();
+                snapshot
+            };
+            let reopened_job = Dir::open(&job.path, false).unwrap();
+            let resumed = open_output_snapshot(&reopened_job, false, |_| {
+                panic!("a recorded snapshot must not be recaptured")
+            })
+            .unwrap();
+            assert!(resumed.same_directory(&original).unwrap());
+            assert_eq!(resumed.path, job.path.join(OUTPUT_SNAPSHOT));
+            assert_eq!(resumed.json("inventory.json").unwrap(), inventory);
+            assert_eq!(
+                job.names().unwrap(),
+                [OUTPUT_SNAPSHOT, OUTPUT_SNAPSHOT_OWNER]
+            );
+        }
+        std::fs::remove_dir_all(&parent.path).unwrap();
+    }
 
     #[test]
     fn output_snapshot_rejects_replaced_staging_directory() {
