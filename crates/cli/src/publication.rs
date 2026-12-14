@@ -148,6 +148,7 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
     if let Some(target) = target {
         target.write_new("publication.json", &original, Mode::RUSR)?;
     }
+    walk.verify_staged_membership(target.unwrap_or(root), &runtime)?;
     let entries: Vec<_> = walk.entries.into_values().collect();
     let digest = hash(&canonical(
         &json!({"manifest": manifest, "entries": entries, "runtime": runtime.identity()}),
@@ -312,6 +313,39 @@ struct Inventory {
 }
 
 impl Inventory {
+    fn verify_staged_membership(&self, root: &Dir, runtime: &Runtime) -> Result<()> {
+        let mut children = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let top = children.entry("").or_default();
+        top.insert("publication.json");
+        if matches!(runtime, Runtime::Python { .. }) {
+            top.insert(".enumeray");
+            children
+                .entry(".enumeray")
+                .or_default()
+                .insert("runtime.json");
+        }
+        for (path, entry) in &self.entries {
+            let (parent, name) = data_tree::split(path);
+            children.entry(parent).or_default().insert(name);
+            if entry["kind"] == "directory" {
+                children.entry(path).or_default();
+            }
+        }
+        for (path, expected) in children {
+            let names = data_tree::directory_at(root, path)?.names()?;
+            if names.len() != expected.len()
+                || names.iter().any(|name| !expected.contains(name.as_str()))
+            {
+                let directory = if path.is_empty() { "." } else { path };
+                return Err(
+                    Error::local("The staged release directory has unexpected entries")
+                        .with_details(json!({"path": directory})),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn select(&mut self, root: &Dir, target: Option<&Dir>, prefix: &str, path: &str) -> Result<()> {
         let (name, rest) = path
             .split_once('/')
@@ -855,25 +889,53 @@ mod tests {
             .unwrap();
         let project = home.mkdir("project").unwrap();
         let releases = home.mkdir("releases").unwrap();
-        project
-            .write_new(
-                "publication.json",
-                include_bytes!("../../../spec/examples/hello-world/author/publication.json"),
-                Mode::RUSR,
-            )
-            .unwrap();
-        project
+        let mut manifest = decode(include_bytes!(
+            "../../../spec/examples/hello-world/author/publication.json"
+        ))
+        .unwrap();
+        manifest["source"] = json!(["source/run"]);
+        manifest["entrypoint"] = json!("source/run");
+        project.write_json("publication.json", &manifest).unwrap();
+        let source = project.mkdir("source").unwrap();
+        source
             .write_new("run", b"#!/bin/sh\n", Mode::RUSR | Mode::XUSR)
+            .unwrap();
+        source
+            .write_new("notes.txt", b"author notes", Mode::RUSR)
             .unwrap();
         let original = stage(&project, &releases).unwrap();
         let reused = stage(&project, &releases).unwrap();
         assert!(original.dir.same_directory(&reused.dir).unwrap());
 
-        original.dir.remove_file("run").unwrap();
+        let installed_source = original.dir.child("source").unwrap();
+        assert!(installed_source.stat("notes.txt").unwrap().is_none());
+        for directory in [&original.dir, &installed_source] {
+            directory
+                .write_new("notes.txt", b"local notes", Mode::RUSR)
+                .unwrap();
+            assert!(stage(&project, &releases).is_err());
+            assert!(Release::open(&releases, &original.digest).is_err());
+            assert!(original.revalidate().is_err());
+            assert_eq!(
+                directory.read_data("notes.txt", 32).unwrap(),
+                b"local notes"
+            );
+            directory.remove_file("notes.txt").unwrap();
+        }
+        Release::open(&releases, &original.digest).unwrap();
+
+        installed_source.remove_file("run").unwrap();
         assert!(stage(&project, &releases).is_err());
         let retained = releases.child(&original.digest).unwrap();
         assert!(retained.same_directory(&original.dir).unwrap());
-        assert!(retained.stat("run").unwrap().is_none());
+        assert!(
+            retained
+                .child("source")
+                .unwrap()
+                .stat("run")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(releases.names().unwrap(), [original.digest]);
         std::fs::remove_dir_all(&home.path).unwrap();
     }
