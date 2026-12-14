@@ -133,7 +133,7 @@ pub(crate) fn upload(
     request: impl Fn(Method, &str) -> Result<Request>,
     key: &str,
     reservation: &Value,
-    mut source: impl Read,
+    mut source: File,
     journal_dir: &Dir,
     expected_blob: Option<&str>,
 ) -> Result<UploadedBlob> {
@@ -141,6 +141,20 @@ pub(crate) fn upload(
     let digest = required_string(reservation, "sha256")?;
     if !local::uuid(key) || size > MAX_FILE_BYTES || !valid_digest(digest) {
         return Err(Error::corruption());
+    }
+    if expected_blob.is_some() {
+        let before = file_stat(&source)?;
+        if source.metadata()?.len() != size
+            || hash_exact(&mut source, size, None)?.as_deref() != Some(digest)
+            || !local::same_file(&before, &file_stat(&source)?)
+        {
+            return Err(Error::new(
+                1,
+                "integrity_error",
+                "The prepared upload bytes do not match the saved fingerprint",
+            ));
+        }
+        source.rewind()?;
     }
     let record = format!("transfer-{key}.json");
     let mut journal = if journal_dir.stat(&record)?.is_some() {
@@ -752,5 +766,36 @@ fn retry<T>(deadline: Option<Instant>, mut operation: impl FnMut() -> Result<T>)
             }
             outcome => return outcome,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_upload_checks_the_file_before_reserving() {
+        let temporary = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&temporary, false).unwrap();
+        let name = local::unique();
+        let scratch = parent.mkdir(&name).unwrap();
+        std::fs::write(scratch.path.join("frozen"), b"edited").unwrap();
+        let key = local::unique();
+        let result = upload(
+            |_, _| panic!("a modified prepared file must not start a transfer"),
+            &key,
+            &json!({"size": 6, "sha256": local::hash(b"frozen")}),
+            scratch.data_file("frozen").unwrap(),
+            &scratch,
+            Some(&local::unique()),
+        );
+        assert_eq!(result.err().unwrap().code, "integrity_error");
+        assert!(
+            scratch
+                .stat(format!("transfer-{key}.json"))
+                .unwrap()
+                .is_none()
+        );
+        parent.discard_tree(&name, &scratch).unwrap();
     }
 }
