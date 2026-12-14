@@ -56,6 +56,7 @@ pub struct Error {
     status: u8,
     code: String,
     message: Cow<'static, str>,
+    local_io_failure: bool,
     retryable: bool,
     retry_after: Option<Duration>,
     request_id: Option<String>,
@@ -69,6 +70,7 @@ impl Error {
             status,
             code: code.to_owned(),
             message: Cow::Borrowed(message),
+            local_io_failure: false,
             retryable: false,
             retry_after: None,
             request_id: None,
@@ -83,6 +85,15 @@ impl Error {
 
     pub fn local(message: &'static str) -> Self {
         Self::new(1, "local_error", message)
+    }
+
+    fn with_local_io(mut self, cause: &io::Error) -> Self {
+        self.local_io_failure = !matches!(
+            cause.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ) && cause.raw_os_error()
+            != Some(rustix::io::Errno::LOOP.raw_os_error());
+        self
     }
 
     pub fn corruption() -> Self {
@@ -315,8 +326,8 @@ impl fmt::Display for Error {
 }
 
 impl From<io::Error> for Error {
-    fn from(_: io::Error) -> Self {
-        Self::local("Could not complete local filesystem or process I/O")
+    fn from(error: io::Error) -> Self {
+        Self::local("Could not complete local filesystem or process I/O").with_local_io(&error)
     }
 }
 

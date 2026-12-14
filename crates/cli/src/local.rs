@@ -212,7 +212,9 @@ pub fn resolve(base: &Path, path: &Path) -> PathBuf {
 }
 
 fn map_fs<T>(result: rustix::io::Result<T>) -> Result<T> {
-    result.map_err(|_| Error::local("Could not access a safe local path"))
+    result.map_err(|error| {
+        Error::local("Could not access a safe local path").with_local_io(&error.into())
+    })
 }
 
 pub struct Dir {

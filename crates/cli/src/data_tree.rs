@@ -153,6 +153,18 @@ impl SnapshotPlan {
         self.entries.get(path).and_then(entry_kind)
     }
 
+    pub(crate) fn matches_inventory(&self, expected: &[Entry<'_>]) -> bool {
+        self.len() == expected.len()
+            && expected.iter().all(|entry| {
+                self.kind(entry.path)
+                    == Some(if entry.file.is_some() {
+                        Kind::File
+                    } else {
+                        Kind::Directory
+                    })
+            })
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

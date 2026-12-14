@@ -854,16 +854,7 @@ fn staged_input_identity(inputs: &Dir, expected: &[data_tree::Entry<'_>]) -> Res
         .filter(|name| name != "parameters.json")
         .collect::<Vec<_>>();
     let actual = SnapshotPlan::inspect(inputs, &roots)?;
-    if actual.len() != expected.len()
-        || expected.iter().any(|entry| {
-            actual.kind(entry.path)
-                != Some(if entry.file.is_some() {
-                    Kind::File
-                } else {
-                    Kind::Directory
-                })
-        })
-    {
+    if !actual.matches_inventory(expected) {
         return Err(Error::corruption());
     }
     let parameters = inputs
@@ -1711,19 +1702,23 @@ fn output_upload_name(slots: &serde_json::Map<String, Value>, path: &str) -> Res
     Ok(format!("{index}.json"))
 }
 
-fn freeze_output_snapshot(job: &Dir, capture: impl FnOnce(&Dir) -> Result<()>) -> Result<Dir> {
+fn freeze_output_snapshot(
+    job: &Dir,
+    capture: impl FnOnce(&Dir) -> Result<Value>,
+) -> Result<(Dir, Value)> {
     let staged = format!(".output-{}", local::unique());
     let snapshot = job
         .mkdir_data_directory(&staged)
         .map_err(snapshot_pending)?;
     let result = (|| {
-        capture(&snapshot).map_err(snapshot_pending)?;
+        let inventory = capture(&snapshot).map_err(snapshot_pending)?;
         if job.stat(OUTPUT_SNAPSHOT)?.is_some() {
             return Err(output_snapshot_integrity());
         }
         job.open_owned_directory(&staged, &snapshot)?;
-        record_output_snapshot_owner(job, &staged, &snapshot).map_err(snapshot_pending)?;
-        install_output_snapshot(job, &staged, &snapshot)
+        record_output_snapshot(job, &staged, &snapshot, &inventory).map_err(snapshot_pending)?;
+        let published = install_output_snapshot(job, &staged, &snapshot)?;
+        Ok((published, inventory))
     })();
     // Installation may have committed even if it reported a sync error. Once
     // the ownership record exists, reopening can reconcile either name.
@@ -1741,20 +1736,35 @@ fn output_snapshot_integrity() -> Error {
     )
 }
 
-fn output_snapshot_owner(staged: &str, snapshot: &Dir) -> Result<Value> {
+fn output_snapshot_owner(staged: &str, snapshot: &Dir, inventory_sha256: &str) -> Result<Value> {
     let identity = snapshot.identity()?;
     Ok(json!({
         "staging": staged,
         "device": identity.st_dev.to_string(),
         "inode": identity.st_ino.to_string(),
+        "inventory_sha256": inventory_sha256,
     }))
 }
 
-fn record_output_snapshot_owner(job: &Dir, staged: &str, snapshot: &Dir) -> Result<()> {
+fn record_output_snapshot(
+    job: &Dir,
+    staged: &str,
+    snapshot: &Dir,
+    inventory: &Value,
+) -> Result<()> {
+    let bytes = canonical(inventory)?;
+    if bytes.len() > data_tree::MAX_INVENTORY_JSON_BYTES {
+        return Err(output_tree_integrity());
+    }
+    snapshot.write_private_file("inventory.json", &bytes)?;
     snapshot.write_new(OUTPUT_SNAPSHOT_MARKER, staged.as_bytes(), PRIVATE)?;
     job.write_private_file(
         OUTPUT_SNAPSHOT_OWNER,
-        &canonical(&output_snapshot_owner(staged, snapshot)?)?,
+        &canonical(&output_snapshot_owner(
+            staged,
+            snapshot,
+            &local::hash(&bytes),
+        )?)?,
     )
 }
 
@@ -1767,10 +1777,15 @@ fn install_output_snapshot(job: &Dir, staged: &str, snapshot: &Dir) -> Result<Di
 fn open_output_snapshot(
     job: &Dir,
     prepared: bool,
-    capture: impl FnOnce(&Dir) -> Result<()>,
-) -> Result<Dir> {
-    let published = job.stat(OUTPUT_SNAPSHOT)?.is_some();
-    if job.stat(OUTPUT_SNAPSHOT_OWNER)?.is_none() {
+    capture: impl FnOnce(&Dir) -> Result<Value>,
+) -> Result<(Dir, Value)> {
+    let access_error = |error| snapshot_read_error(error, output_snapshot_integrity);
+    let published = job.stat(OUTPUT_SNAPSHOT).map_err(access_error)?.is_some();
+    if job
+        .stat(OUTPUT_SNAPSHOT_OWNER)
+        .map_err(access_error)?
+        .is_none()
+    {
         if published || prepared {
             return Err(output_snapshot_integrity());
         }
@@ -1779,26 +1794,66 @@ fn open_output_snapshot(
     let owner = job
         .read_data(OUTPUT_SNAPSHOT_OWNER, 1024)
         .and_then(|bytes| local::decode(&bytes))
-        .map_err(|_| output_snapshot_integrity())?;
+        .map_err(access_error)?;
     let staged = owner["staging"]
         .as_str()
         .filter(|name| name.strip_prefix(".output-").is_some_and(local::uuid))
         .ok_or_else(output_snapshot_integrity)?;
+    let inventory_sha256 = owner["inventory_sha256"]
+        .as_str()
+        .filter(|digest| digest.len() == 64 && local::lower_hex(digest))
+        .ok_or_else(output_snapshot_integrity)?;
     let snapshot = directory_at(job, if published { OUTPUT_SNAPSHOT } else { staged })
-        .map_err(|_| output_snapshot_integrity())?;
-    if owner != output_snapshot_owner(staged, &snapshot)?
+        .map_err(access_error)?;
+    if owner != output_snapshot_owner(staged, &snapshot, inventory_sha256).map_err(access_error)?
         || snapshot
             .read_data(OUTPUT_SNAPSHOT_MARKER, 64)
-            .map_err(|_| output_snapshot_integrity())?
+            .map_err(access_error)?
             != staged.as_bytes()
     {
         return Err(output_snapshot_integrity());
     }
-    if published {
-        Ok(snapshot)
-    } else {
-        install_output_snapshot(job, staged, &snapshot)
+    let inventory_error = |error| snapshot_read_error(error, output_tree_integrity);
+    let bytes = snapshot
+        .read_data("inventory.json", data_tree::MAX_INVENTORY_JSON_BYTES)
+        .map_err(inventory_error)?;
+    if local::hash(&bytes) != inventory_sha256 {
+        return Err(output_tree_integrity());
     }
+    let inventory = local::decode(&bytes).map_err(inventory_error)?;
+    let snapshot = if published {
+        snapshot
+    } else {
+        install_output_snapshot(job, staged, &snapshot)?
+    };
+    Ok((snapshot, inventory))
+}
+
+fn output_tree_integrity() -> Error {
+    Error::new(
+        1,
+        "integrity_error",
+        "The saved output tree does not match the worker's frozen inventory",
+    )
+}
+
+fn snapshot_read_error(mut error: Error, integrity: fn() -> Error) -> Error {
+    if error.local_io_failure {
+        error.retryable = true;
+        return error;
+    }
+    integrity()
+}
+
+fn open_frozen_output_tree(snapshot: &Dir, expected: &[data_tree::Entry<'_>]) -> Result<Dir> {
+    let access_error = |error| snapshot_read_error(error, output_tree_integrity);
+    let bytes = directory_at(snapshot, "bytes").map_err(access_error)?;
+    let names = bytes.names().map_err(access_error)?;
+    let observed = SnapshotPlan::inspect(&bytes, &names).map_err(access_error)?;
+    if !observed.matches_inventory(expected) {
+        return Err(output_tree_integrity());
+    }
+    Ok(bytes)
 }
 
 fn publish_outputs(
@@ -1808,13 +1863,11 @@ fn publish_outputs(
     assignment: &Value,
     prepared: Option<&Value>,
 ) -> Result<(Value, bool)> {
-    let snapshot = open_output_snapshot(job, prepared.is_some(), |snapshot| {
+    let (snapshot, mut result) = open_output_snapshot(job, prepared.is_some(), |snapshot| {
         snapshot_outputs(release, job, snapshot, assignment)
     })?;
-    let bytes = directory_at(&snapshot, "bytes")?;
-    let mut result =
-        local::decode(&snapshot.read_data("inventory.json", data_tree::MAX_INVENTORY_JSON_BYTES)?)?;
     let inventory = data_tree::inventory(&result["entries"], false)?;
+    let bytes = open_frozen_output_tree(&snapshot, &inventory)?;
     if let Some(prepared) = prepared {
         let expected = data_tree::inventory(&prepared["entries"], true)?;
         if prepared["complete"] != result["complete"]
@@ -1889,7 +1942,7 @@ fn snapshot_outputs(
     job: &Dir,
     snapshot: &Dir,
     assignment: &Value,
-) -> Result<()> {
+) -> Result<Value> {
     let slots = release.manifest["outputs"]
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
@@ -1909,8 +1962,7 @@ fn snapshot_outputs(
         }
         outputs = Some(source);
     }
-    let inventory = output_tree::freeze(outputs.as_ref(), &target, slots, cap, succeeded)?;
-    snapshot.write_json("inventory.json", &inventory)
+    output_tree::freeze(outputs.as_ref(), &target, slots, cap, succeeded)
 }
 
 #[cfg(test)]
@@ -1919,27 +1971,75 @@ mod tests {
     use crate::local::hash;
 
     #[test]
+    fn reopened_output_inventory_requires_its_empty_directory() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let root = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let bytes = root.mkdir("bytes").unwrap();
+        bytes.mkdir("empty").unwrap();
+        bytes.write_new("report", b"data", PRIVATE).unwrap();
+        let inventory = json!([
+            {"kind": "directory", "path": "empty"},
+            {"kind": "file", "path": "report", "size": 4, "sha256": hash(b"data")},
+        ]);
+        let expected = data_tree::inventory(&inventory, false).unwrap();
+        assert!(
+            open_frozen_output_tree(&root, &expected)
+                .unwrap()
+                .same_directory(&bytes)
+                .unwrap()
+        );
+        std::fs::remove_dir(bytes.path.join("empty")).unwrap();
+        let missing = open_frozen_output_tree(&root, &expected);
+        bytes.write_new("empty", b"", PRIVATE).unwrap();
+        let wrong_kind = open_frozen_output_tree(&root, &expected);
+        std::fs::remove_dir_all(&root.path).unwrap();
+        assert!(matches!(missing, Err(error) if error.code == "integrity_error"));
+        assert!(matches!(wrong_kind, Err(error) if error.code == "integrity_error"));
+    }
+
+    #[test]
+    fn snapshot_reads_keep_storage_failures_retryable() {
+        use rustix::io::Errno;
+        let filesystem_error =
+            |error: Errno| Error::from(std::io::Error::from_raw_os_error(error.raw_os_error()));
+        for error in [Errno::IO, Errno::STALE] {
+            let pending = snapshot_read_error(filesystem_error(error), output_snapshot_integrity);
+            assert!(pending.retryable());
+            assert_eq!(pending.code, "local_error");
+        }
+        for error in [Errno::NOENT, Errno::NOTDIR, Errno::LOOP] {
+            let invalid = snapshot_read_error(filesystem_error(error), output_snapshot_integrity);
+            assert!(!invalid.retryable());
+            assert_eq!(invalid.code, "integrity_error");
+        }
+    }
+
+    #[test]
     fn output_snapshot_reentry_requires_a_local_ownership_record() {
         let temp = std::env::temp_dir().canonicalize().unwrap();
         let parent = Dir::open(&temp, false)
             .unwrap()
             .mkdir(&local::unique())
             .unwrap();
+        let inventory = json!({"complete": true, "entries": []});
         let rejected = ["missing", "stale", "missing-marker"].map(|state| {
             let job = parent.mkdir(state).unwrap();
             let snapshot = job.mkdir(OUTPUT_SNAPSHOT).unwrap();
-            snapshot
-                .write_json("inventory.json", &json!({"complete": true, "entries": []}))
-                .unwrap();
+            snapshot.write_json("inventory.json", &inventory).unwrap();
             if state == "stale" {
                 let staging = format!(".output-{}", local::unique());
                 let previous = job.mkdir(&staging).unwrap();
-                record_output_snapshot_owner(&job, &staging, &previous).unwrap();
+                record_output_snapshot(&job, &staging, &previous, &inventory).unwrap();
             } else if state == "missing-marker" {
                 let staging = format!(".output-{}", local::unique());
+                let digest = hash(&canonical(&inventory).unwrap());
                 job.write_private_file(
                     OUTPUT_SNAPSHOT_OWNER,
-                    &canonical(&output_snapshot_owner(&staging, &snapshot).unwrap()).unwrap(),
+                    &canonical(&output_snapshot_owner(&staging, &snapshot, &digest).unwrap())
+                        .unwrap(),
                 )
                 .unwrap();
             }
@@ -1963,33 +2063,63 @@ mod tests {
         let inventory = json!({"complete": true, "entries": []});
         for state in ["published", "staged"] {
             let job = parent.mkdir(state).unwrap();
-            let capture = |snapshot: &Dir| -> Result<()> {
+            let capture = |snapshot: &Dir| -> Result<Value> {
                 snapshot.mkdir("bytes")?;
-                snapshot.write_json("inventory.json", &inventory)
+                Ok(inventory.clone())
             };
             let original = if state == "published" {
-                open_output_snapshot(&job, false, capture).unwrap()
+                open_output_snapshot(&job, false, capture).unwrap().0
             } else {
                 let staging = format!(".output-{}", local::unique());
                 let snapshot = job.mkdir(&staging).unwrap();
-                capture(&snapshot).unwrap();
-                record_output_snapshot_owner(&job, &staging, &snapshot).unwrap();
+                let captured = capture(&snapshot).unwrap();
+                record_output_snapshot(&job, &staging, &snapshot, &captured).unwrap();
                 snapshot
             };
             let reopened_job = Dir::open(&job.path, false).unwrap();
-            let resumed = open_output_snapshot(&reopened_job, false, |_| {
+            let (resumed, saved_inventory) = open_output_snapshot(&reopened_job, false, |_| {
                 panic!("a recorded snapshot must not be recaptured")
             })
             .unwrap();
             assert!(resumed.same_directory(&original).unwrap());
             assert_eq!(resumed.path, job.path.join(OUTPUT_SNAPSHOT));
-            assert_eq!(resumed.json("inventory.json").unwrap(), inventory);
+            assert_eq!(saved_inventory, inventory);
             assert_eq!(
                 job.names().unwrap(),
                 [OUTPUT_SNAPSHOT, OUTPUT_SNAPSHOT_OWNER]
             );
         }
         std::fs::remove_dir_all(&parent.path).unwrap();
+    }
+
+    #[test]
+    fn output_snapshot_reentry_requires_the_recorded_inventory() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let inventory = json!({"complete": true, "entries": []});
+        let (snapshot, _) = open_output_snapshot(&job, false, |snapshot| {
+            snapshot.mkdir("bytes")?;
+            Ok(inventory.clone())
+        })
+        .unwrap();
+        snapshot
+            .write_json("inventory.json", &json!({"complete": false, "entries": []}))
+            .unwrap();
+        let changed = open_output_snapshot(&job, false, |_| {
+            panic!("a recorded snapshot must not be recaptured")
+        });
+        snapshot.write_json("inventory.json", &inventory).unwrap();
+        let corrected = open_output_snapshot(&job, false, |_| {
+            panic!("a recorded snapshot must not be recaptured")
+        });
+        std::fs::remove_dir_all(&job.path).unwrap();
+        assert!(matches!(changed, Err(error) if error.code == "integrity_error"));
+        let (restored, restored_inventory) = corrected.unwrap();
+        assert!(restored.same_directory(&snapshot).unwrap());
+        assert_eq!(restored_inventory, inventory);
     }
 
     #[test]
@@ -2007,7 +2137,8 @@ mod tests {
             let name = staging.path.file_name().unwrap().to_str().unwrap();
             staging.write_new("owned", b"captured", PRIVATE)?;
             job.rename(name, &job, "displaced")?;
-            job.rename("replacement", &job, name)
+            job.rename("replacement", &job, name)?;
+            Ok(json!({"complete": true, "entries": []}))
         });
         assert!(result.is_err());
         assert!(job.stat("output-snapshot").unwrap().is_none());
@@ -2027,7 +2158,7 @@ mod tests {
         let result = freeze_output_snapshot(&job, |staging| {
             staging.write_new("owned", b"captured", PRIVATE)?;
             existing = Some(job.mkdir("output-snapshot")?);
-            Ok(())
+            Ok(json!({"complete": true, "entries": []}))
         });
         assert!(result.is_err());
         let published = job.child("output-snapshot").unwrap();
