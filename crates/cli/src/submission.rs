@@ -2,7 +2,7 @@ use crate::collection;
 use crate::data_tree::{self, Kind, SnapshotPlan, directory_at, split};
 use crate::input;
 use crate::local::{self, Dir, canonical, required_id, required_number, required_string};
-use crate::net::{Session, collection_remaining};
+use crate::net::{Session, check_collection_deadline, collection_remaining};
 use crate::transfer::{self, Blob};
 use crate::{Error, Output, Result};
 use reqwest::Method;
@@ -185,11 +185,13 @@ fn resume(
     let _lock = run.lock("record.lock")?;
     let mut record = run.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
     let accepted = (record["phase"] == "accepted").then(Instant::now);
-    verify_saved(&run, &record, session)?;
-    let verified = match accepted.zip(wait.timeout) {
-        Some((loaded, timeout)) => session.verify_collection(loaded + timeout),
+    let deadline = accepted
+        .zip(wait.timeout)
+        .map(|(loaded, timeout)| loaded + timeout);
+    let verified = verify_saved(&run, &record, session, deadline).and_then(|_| match deadline {
+        Some(deadline) => session.verify_collection(deadline),
         None => session.verify(),
-    };
+    });
     match verified {
         Err(error) if transfer::deadline_reached(&error) => {
             return finish(Ok(false), &run, &record, true, wait.require_success, output);
@@ -538,7 +540,7 @@ pub fn collect(
     let run = select(&runs, &options.selector)?;
     let _lock = run.lock("record.lock")?;
     let mut record = run.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
-    verify_saved(&run, &record, session)?;
+    verify_saved(&run, &record, session, None)?;
     if record["phase"] != "accepted" {
         return Err(Error::invalid("Collect requires an accepted run"));
     }
@@ -653,7 +655,12 @@ fn select(runs: &Dir, selector: &str) -> Result<Dir> {
     found.ok_or_else(|| Error::invalid("No matching run in this workspace"))
 }
 
-fn verify_saved(run: &Dir, record: &Value, session: &Session) -> Result<()> {
+fn verify_saved(
+    run: &Dir,
+    record: &Value,
+    session: &Session,
+    deadline: Option<Instant>,
+) -> Result<()> {
     required_id(record, "version_id")?;
     required_id(record, "idempotency_key")?;
     let id = resolve_local_id(record)?;
@@ -711,7 +718,14 @@ fn verify_saved(run: &Dir, record: &Value, session: &Session) -> Result<()> {
         }
         _ => return Err(Error::corruption()),
     }
+    verify_frozen_inputs(run, record, deadline)
+}
+
+fn verify_frozen_inputs(run: &Dir, record: &Value, deadline: Option<Instant>) -> Result<()> {
+    let check = || check_collection_deadline(deadline);
+    check()?;
     let inputs = run.child("inputs")?;
+    check()?;
     if inputs.read_data("parameters.json", crate::parameters::MAX_BYTES)?
         != canonical(&record["parameters"])?
     {
@@ -719,19 +733,20 @@ fn verify_saved(run: &Dir, record: &Value, session: &Session) -> Result<()> {
     }
     let entries = data_tree::inventory(&record["inputs"], false)?;
     let names: Vec<_> = inputs
-        .names()?
+        .names_checked(check)?
         .into_iter()
         .filter(|name| name != "parameters.json")
         .collect();
-    let disk = SnapshotPlan::inspect(&inputs, &names)?;
+    let disk = SnapshotPlan::inspect_checked(&inputs, &names, check)?;
     if disk.len() != entries.len() {
         return Err(Error::corruption());
     }
     for entry in entries {
+        check()?;
         if let Some(file) = entry.file {
             let (parent, name) = split(entry.path);
             let folder = directory_at(&inputs, parent)?;
-            if !transfer::check_local(
+            if !transfer::check_local_until(
                 &folder,
                 name,
                 &Blob {
@@ -739,6 +754,7 @@ fn verify_saved(run: &Dir, record: &Value, session: &Session) -> Result<()> {
                     size: file.size,
                     digest: file.digest,
                 },
+                deadline,
             )? {
                 return Err(Error::corruption());
             }
@@ -746,7 +762,7 @@ fn verify_saved(run: &Dir, record: &Value, session: &Session) -> Result<()> {
             return Err(Error::corruption());
         }
     }
-    Ok(())
+    check()
 }
 
 fn terminal(state: &Value) -> bool {
@@ -940,6 +956,26 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_resume_bounds_frozen_input_verification() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let run = parent.mkdir(&local::unique()).unwrap();
+        let inputs = run.mkdir("inputs").unwrap();
+        inputs.write_json("parameters.json", &json!({})).unwrap();
+        inputs.write_private_file("sample", b"verified").unwrap();
+        let record = json!({
+            "phase": "accepted",
+            "parameters": {},
+            "inputs": [{"path": "sample", "kind": "file", "size": 8, "sha256": local::hash(b"verified")}],
+        });
+        let expired = verify_frozen_inputs(&run, &record, Some(Instant::now()));
+        let verified = verify_frozen_inputs(&run, &record, None);
+        std::fs::remove_dir_all(&run.path).unwrap();
+        assert!(transfer::deadline_reached(&expired.unwrap_err()));
+        assert!(verified.is_ok());
+    }
 
     #[test]
     fn offline_description_yields_retryable_error_before_contract_input_checks() {

@@ -1,6 +1,6 @@
 use crate::data_tree::{self, Entry, Fingerprint, directory_at, split};
 use crate::local::{self, Dir, canonical, required_number};
-use crate::net::Session;
+use crate::net::{Session, check_collection_deadline};
 use crate::submission::copy_hashed;
 use crate::transfer::{self, Blob};
 use crate::{Error, Result};
@@ -59,12 +59,15 @@ pub fn install(
             })
         })
         .collect();
-    let existing = open_outputs(run)?;
+    let existing = open_outputs(run, deadline)?;
     let present = preflight(existing.as_ref(), &entries, deadline)?;
+    check_collection_deadline(deadline)?;
     let outputs = run.ensure("outputs")?;
     bound(run, &outputs, "", &outputs)?;
+    check_collection_deadline(deadline)?;
     let scratch = run.ensure(".download")?;
     for entry in &entries {
+        check_collection_deadline(deadline)?;
         let (parent, name) = split(entry.path);
         let folder = directory_at(&outputs, parent)?;
         if let Some(file) = &entry.file {
@@ -79,6 +82,7 @@ pub fn install(
             )?;
         } else {
             bound(run, &outputs, parent, &folder)?;
+            check_collection_deadline(deadline)?;
             folder.ensure(name)?;
         }
     }
@@ -86,8 +90,8 @@ pub fn install(
     Ok(selected.is_some_and(|path| present.contains(path)))
 }
 
-fn open_outputs(root: &Dir) -> Result<Option<Dir>> {
-    let names = root.names()?;
+fn open_outputs(root: &Dir, deadline: Option<Instant>) -> Result<Option<Dir>> {
+    let names = root.names_checked(|| check_collection_deadline(deadline))?;
     if names
         .iter()
         .any(|name| name != "outputs" && local::folded(name) == "outputs")
@@ -111,6 +115,7 @@ fn preflight<'a>(
     if let Some(outputs) = outputs {
         let mut existing = BTreeMap::new();
         for entry in entries {
+            check_collection_deadline(deadline)?;
             let (parent, name) = split(entry.path);
             if !parent.is_empty() && !present.contains(parent) {
                 continue;
@@ -118,7 +123,7 @@ fn preflight<'a>(
             let folder = directory_at(outputs, parent).map_err(|_| conflict())?;
             if !existing.contains_key(parent) {
                 let mut names = BTreeMap::new();
-                for name in folder.names()? {
+                for name in folder.names_checked(|| check_collection_deadline(deadline))? {
                     if names.insert(local::folded(&name), name).is_some() {
                         return Err(conflict());
                     }
@@ -161,10 +166,12 @@ fn verify_tree(
     entries: &[&Entry<'_>],
     deadline: Option<Instant>,
 ) -> Result<()> {
+    check_collection_deadline(deadline)?;
     bound(root, outputs, "", outputs)?;
     if preflight(Some(outputs), entries, deadline)?.len() != entries.len() {
         return Err(conflict());
     }
+    check_collection_deadline(deadline)?;
     bound(root, outputs, "", outputs)
 }
 
@@ -198,7 +205,7 @@ pub fn export(
     let locks = state.ensure("export-locks")?;
     let _lock = locks.lock(&format!("{}-{}", identity.st_dev, identity.st_ino))?;
     let record_exists = existing_record(&destination, record)?;
-    let existing = open_outputs(&destination)?;
+    let existing = open_outputs(&destination, None)?;
     preflight(existing.as_ref(), &entries, None)?;
     let outputs = destination.ensure("outputs")?;
     bound(&destination, &outputs, "", &outputs)?;

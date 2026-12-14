@@ -310,7 +310,11 @@ impl Dir {
     }
 
     pub fn names(&self) -> Result<Vec<String>> {
-        self.raw_names()?
+        self.names_checked(|| Ok(()))
+    }
+
+    pub(crate) fn names_checked(&self, check: impl FnMut() -> Result<()>) -> Result<Vec<String>> {
+        self.raw_names_checked(check)?
             .into_iter()
             .map(|name| {
                 name.into_string()
@@ -320,6 +324,11 @@ impl Dir {
     }
 
     pub(crate) fn raw_names(&self) -> Result<Vec<OsString>> {
+        self.raw_names_checked(|| Ok(()))
+    }
+
+    fn raw_names_checked(&self, mut check: impl FnMut() -> Result<()>) -> Result<Vec<OsString>> {
+        check()?;
         let mut names = Vec::new();
         for entry in map_fs(fs::Dir::read_from(&self.file))? {
             let entry = map_fs(entry)?;
@@ -327,8 +336,10 @@ impl Dir {
             if name != b"." && name != b".." {
                 names.push(OsString::from_vec(name.to_vec()));
             }
+            check()?;
         }
         names.sort();
+        check()?;
         Ok(names)
     }
 

@@ -69,6 +69,15 @@ pub struct SnapshotPlan {
 
 impl SnapshotPlan {
     pub fn inspect(root: &Dir, names: &[String]) -> Result<Self> {
+        Self::inspect_checked(root, names, || Ok(()))
+    }
+
+    pub(crate) fn inspect_checked(
+        root: &Dir,
+        names: &[String],
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        check()?;
         let mut plan = Self {
             root: root.identity()?,
             entries: BTreeMap::new(),
@@ -76,12 +85,19 @@ impl SnapshotPlan {
             bytes: 0,
         };
         for name in names {
-            plan.visit(root, name, name)?;
+            plan.visit(root, name, name, &mut check)?;
         }
         Ok(plan)
     }
 
-    fn visit(&mut self, parent: &Dir, name: &str, path: &str) -> Result<()> {
+    fn visit(
+        &mut self,
+        parent: &Dir,
+        name: &str,
+        path: &str,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
         local::portable(path).map_err(|_| path_error("Unsafe data path", path))?;
         if !self.folded_paths.insert(local::folded(path)) {
             return Err(path_error("Data paths collide under case folding", path));
@@ -119,8 +135,8 @@ impl SnapshotPlan {
                 if !same_file(&stat, &dir.identity()?) || !parent.same_mount_as(&dir)? {
                     return Err(path_error("Directory changed during inspection", path));
                 }
-                for name in dir.names()? {
-                    self.visit(&dir, &name, &format!("{path}/{name}"))?;
+                for name in dir.names_checked(&mut *check)? {
+                    self.visit(&dir, &name, &format!("{path}/{name}"), check)?;
                 }
             }
             None => {

@@ -684,12 +684,14 @@ fn matches_local(
     blob: &Blob<'_>,
     deadline: Option<Instant>,
 ) -> Result<bool> {
+    remaining(deadline)?;
     let mut file = root.data_file(name).map_err(|_| file_conflict())?;
     let before = file_stat(&file)?;
     if file.metadata()?.len() != blob.size {
         return Ok(false);
     }
     let checksum = hash_exact(&mut file, blob.size, deadline)?;
+    remaining(deadline)?;
     Ok(checksum.as_deref() == Some(blob.digest)
         && local::same_file(&before, &file_stat(&file)?)
         && root

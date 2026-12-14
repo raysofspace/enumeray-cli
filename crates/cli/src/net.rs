@@ -385,6 +385,10 @@ pub(crate) fn collection_remaining(deadline: Instant) -> Result<Duration> {
         })
 }
 
+pub(crate) fn check_collection_deadline(deadline: Option<Instant>) -> Result<()> {
+    deadline.map(collection_remaining).transpose().map(|_| ())
+}
+
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     headers
         .get(RETRY_AFTER)
