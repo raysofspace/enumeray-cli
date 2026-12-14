@@ -419,6 +419,11 @@ impl Dir {
     }
 
     fn open_regular(&self, name: &str, access: OFlags) -> Result<File> {
+        self.checked_regular(name, access)?
+            .ok_or_else(|| Error::local("Local file changed while opening"))
+    }
+
+    fn checked_regular(&self, name: &str, access: OFlags) -> Result<Option<File>> {
         let stat = self
             .stat(name)?
             .ok_or_else(|| Error::local("Required local file is missing"))?;
@@ -429,9 +434,9 @@ impl Dir {
         let fd = map_fs(fs::openat(&self.file, name, flags, Mode::empty()))?;
         let opened = map_fs(fs::fstat(&fd))?;
         if !regular(&opened) || !same_file(&stat, &opened) {
-            return Err(Error::local("Local file changed while opening"));
+            return Ok(None);
         }
-        Ok(fd.into())
+        Ok(Some(fd.into()))
     }
 
     pub fn read(&self, name: &str, max: usize) -> Result<Vec<u8>> {
@@ -457,6 +462,20 @@ impl Dir {
 
     pub fn json_bounded(&self, name: &str, max: usize) -> Result<Value> {
         decode(&self.read(name, max)?)
+    }
+
+    pub(crate) fn live_json(&self, name: &str) -> Result<Value> {
+        // The supervisor publishes its launch states by atomic replacement.
+        // If a publish races stat/open, reopen without relaxing the file checks.
+        for _ in 0..4 {
+            if let Some(file) = self.checked_regular(name, OFlags::RDONLY)? {
+                if !self.same_data_mount(&file)? {
+                    return Err(Error::invalid("Live record crosses a mount boundary"));
+                }
+                return decode(&Self::read_limited(file, JSON_LIMIT)?);
+            }
+        }
+        Err(Error::local("Live record changed repeatedly while opening"))
     }
 
     pub fn open_lock(&self, name: &str) -> Result<File> {

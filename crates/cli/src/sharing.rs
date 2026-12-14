@@ -686,7 +686,7 @@ impl ExecutionContext<'_> {
                 return Ok(());
             }
             self.worker.validity()?;
-            let snapshot = job.json("launch.json")?;
+            let snapshot = job.live_json("launch.json")?;
             if snapshot["assignment_id"] != assignment_id
                 || snapshot["run_id"] != run_id
                 || snapshot["digest"] != self.release.digest
@@ -711,7 +711,7 @@ impl ExecutionContext<'_> {
             }
             if let Some(child) = supervisor.as_mut() {
                 if child.try_wait()?.is_some() {
-                    let final_snapshot = job.json("launch.json")?;
+                    let final_snapshot = job.live_json("launch.json")?;
                     if matches!(
                         final_snapshot["state"].as_str(),
                         Some("succeeded" | "failed" | "cancelled")
