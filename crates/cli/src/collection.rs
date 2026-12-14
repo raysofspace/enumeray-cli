@@ -5,7 +5,7 @@ use crate::submission::copy_hashed;
 use crate::transfer::{self, Blob};
 use crate::{Error, Result};
 use rustix::fs::{FileType, Mode};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
@@ -219,15 +219,14 @@ pub fn export(
     let destination = open_export(path, workspace, run, &state)?;
     let identity = destination.identity()?;
     let locks = state.ensure("export-locks")?;
-    let _lock = locks.lock(&format!("{}-{}", identity.st_dev, identity.st_ino))?;
+    let lock = format!("{}-{}", identity.st_dev, identity.st_ino);
+    let _lock = locks.lock(&lock)?;
     let record_exists = existing_record(&destination, record)?;
     let existing = open_outputs(&destination, None)?;
     preflight(existing.as_ref(), &entries, None, || {})?;
     let outputs = destination.ensure("outputs")?;
     bound(&destination, &outputs, "", &outputs)?;
-    let temporary = format!(".export-{}", local::unique());
-    let scratch = destination.mkdir(&temporary)?;
-    let copied = (|| {
+    with_export_scratch(&destination, &locks, &lock, |scratch| {
         for entry in &entries {
             let (parent, name) = split(entry.path);
             let folder = directory_at(&outputs, parent)?;
@@ -274,10 +273,78 @@ pub fn export(
             }
         }
         destination.sync()
-    })();
-    let cleanup = destination.discard_tree(&temporary, &scratch);
-    copied.and(cleanup)?;
+    })?;
     bound(&destination, &outputs, "", &outputs)
+}
+
+fn with_export_scratch(
+    destination: &Dir,
+    locks: &Dir,
+    lock: &str,
+    copy: impl FnOnce(&Dir) -> Result<()>,
+) -> Result<()> {
+    let journal = format!("{lock}.scratch.json");
+    recover_export_scratch(destination, locks, &journal)?;
+    let temporary = format!(".export-{}", local::unique());
+    if destination.stat(&temporary)?.is_some() {
+        return Err(conflict());
+    }
+    locks.write_private_file(
+        &journal,
+        &canonical(&json!({"scratch": temporary, "identity": null}))?,
+    )?;
+    // Record the opened inode before syncing its parent. A failed sync then
+    // leaves a cleanup record on either the same or a separate filesystem.
+    let scratch = destination.mkdir_unsynced_data_directory(&temporary)?;
+    let copied = (|| {
+        locks.write_json(
+            &journal,
+            &json!({"scratch": temporary, "identity": scratch_identity(&scratch)?}),
+        )?;
+        destination.sync()?;
+        copy(&scratch)
+    })();
+    let cleanup = (|| {
+        let owned = destination.open_owned_directory(&temporary, &scratch)?;
+        destination.discard_tree(&temporary, &owned)?;
+        forget_export_scratch(locks, &journal)
+    })();
+    copied.and(cleanup)
+}
+
+fn scratch_identity(scratch: &Dir) -> Result<Value> {
+    let identity = scratch.identity()?;
+    Ok(json!([
+        identity.st_dev.to_string(),
+        identity.st_ino.to_string()
+    ]))
+}
+
+fn recover_export_scratch(destination: &Dir, locks: &Dir, journal: &str) -> Result<()> {
+    if locks.stat(journal)?.is_none() {
+        return Ok(());
+    }
+    let record = local::decode(&locks.read_data(journal, 1024)?)?;
+    let name = record["scratch"]
+        .as_str()
+        .filter(|name| name.strip_prefix(".export-").is_some_and(local::uuid))
+        .ok_or_else(conflict)?;
+    let expected = record.get("identity").ok_or_else(conflict)?;
+    if destination.stat(name)?.is_some() {
+        let scratch = directory_at(destination, name)?;
+        if expected != &scratch_identity(&scratch)? {
+            return Err(conflict());
+        }
+        destination.discard_tree(name, &scratch)?;
+    } else {
+        destination.sync()?;
+    }
+    forget_export_scratch(locks, journal)
+}
+
+fn forget_export_scratch(locks: &Dir, journal: &str) -> Result<()> {
+    locks.remove_file(journal)?;
+    locks.sync()
 }
 
 fn open_export(path: &Path, workspace: &Dir, run: &Dir, state: &Dir) -> Result<Dir> {
@@ -443,6 +510,62 @@ fn valid_timestamp(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_retry_removes_only_the_recorded_scratch() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let fixture = Dir::open(&parent, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let destination = fixture.mkdir("destination").unwrap();
+        let locks = fixture.mkdir("export-locks").unwrap();
+        let identity = destination.identity().unwrap();
+        let lock = format!("{}-{}", identity.st_dev, identity.st_ino);
+        let _lock = locks.lock(&lock).unwrap();
+        let journal = format!("{lock}.scratch.json");
+        let name = format!(".export-{}", local::unique());
+        let owned = destination.mkdir(&name).unwrap();
+        owned.write_private_file("partial", b"incomplete").unwrap();
+        let identity = owned.identity().unwrap();
+        locks
+            .write_json(
+                &journal,
+                &serde_json::json!({
+                    "scratch": name,
+                    "identity": [identity.st_dev.to_string(), identity.st_ino.to_string()],
+                }),
+            )
+            .unwrap();
+        let unrelated = format!(".export-{}", local::unique());
+        let user = destination.mkdir(&unrelated).unwrap();
+        user.write_private_file("sentinel", b"keep").unwrap();
+
+        with_export_scratch(&destination, &locks, &lock, |scratch| {
+            scratch.write_private_file("transient-copy", b"completed retry")
+        })
+        .unwrap();
+
+        let remaining = destination.names().unwrap();
+        assert_eq!(user.read("sentinel", 4).unwrap(), b"keep");
+        let journal_cleared = locks.stat(&journal).unwrap().is_none();
+        for identity in [Value::Null, scratch_identity(&locks).unwrap()] {
+            locks
+                .write_json(
+                    &journal,
+                    &json!({"scratch": unrelated, "identity": identity}),
+                )
+                .unwrap();
+            let unproven = with_export_scratch(&destination, &locks, &lock, |_| {
+                panic!("the export must stop while a recorded scratch has no ownership proof")
+            });
+            assert_eq!(user.read("sentinel", 4).unwrap(), b"keep");
+            assert_eq!(unproven.unwrap_err().code, "file_conflict");
+        }
+        std::fs::remove_dir_all(&fixture.path).unwrap();
+        assert_eq!(remaining, [unrelated]);
+        assert!(journal_cleared);
+    }
 
     #[test]
     fn directory_only_preflight_respects_the_collection_deadline() {

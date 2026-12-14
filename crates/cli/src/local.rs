@@ -290,13 +290,22 @@ impl Dir {
     }
 
     pub fn mkdir(&self, name: &str) -> Result<Self> {
+        self.create_directory(name)?;
+        self.sync()?;
+        self.child(name)
+    }
+
+    pub(crate) fn mkdir_unsynced_data_directory(&self, name: &str) -> Result<Self> {
+        self.create_directory(name)?;
+        self.check_data_directory(self.child(name)?)
+    }
+
+    fn create_directory(&self, name: &str) -> Result<()> {
         map_fs(fs::mkdirat(
             &self.file,
             name,
             Mode::RUSR | Mode::WUSR | Mode::XUSR,
-        ))?;
-        self.sync()?;
-        self.child(name)
+        ))
     }
 
     pub fn ensure(&self, name: impl AsRef<OsStr>) -> Result<Self> {
