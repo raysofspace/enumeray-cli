@@ -1,7 +1,8 @@
 use crate::local::{self, Dir, required_number, required_string};
-use crate::net::{Request, collection_remaining};
+use crate::net::{BulkResponse, Request, collection_remaining};
 use crate::{Error, Result};
-use reqwest::{Method, blocking::Response, header::HeaderMap};
+use bytes::Bytes;
+use reqwest::{Method, header::HeaderMap};
 use rustix::fs::{self, Mode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -220,6 +221,7 @@ pub(crate) fn upload(
             sha256: local::hash(&bytes),
         };
         if !initial.acknowledged(&part)? {
+            let bytes = Bytes::from(bytes);
             let endpoint = format!("{path}/parts/{number}");
             let mut attempted = false;
             retry(None, || {
@@ -228,9 +230,7 @@ pub(crate) fn upload(
                 }
                 attempted = true;
                 let acknowledged: Part = read_as(
-                    request(Method::PUT, &endpoint)?
-                        .part(bytes.clone(), &part.sha256)
-                        .json(&[200])?,
+                    request(Method::PUT, &endpoint)?.upload_part(bytes.clone(), &part.sha256)?,
                 )?;
                 if acknowledged != part {
                     return Err(Error::corruption());
@@ -548,7 +548,7 @@ pub(crate) fn download(
             if let Some(deadline) = deadline {
                 get = get.collection_until(deadline);
             }
-            let response = get.send(&[200, 206])?;
+            let response = get.download()?;
             let content_range =
                 range.map(|(start, end)| format!("bytes {start}-{end}/{}", blob.size));
             verify_headers(&response, length, blob.digest, content_range.as_deref())?;
@@ -605,7 +605,7 @@ fn span(size: u64, index: usize) -> (u64, u64) {
 }
 
 fn verify_headers(
-    response: &Response,
+    response: &BulkResponse,
     length: u64,
     digest: &str,
     range: Option<&str>,
@@ -637,7 +637,7 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
 }
 
 fn fetch(
-    mut response: Response,
+    mut response: BulkResponse,
     target: &mut File,
     length: u64,
     deadline: Option<Instant>,
@@ -648,9 +648,7 @@ fn fetch(
     while unread > 0 {
         remaining(deadline)?;
         let step = (buffer.len() as u64).min(unread) as usize;
-        let read = response
-            .read(&mut buffer[..step])
-            .map_err(|_| Error::network())?;
+        let read = response.read_into(&mut buffer[..step])?;
         if read == 0 {
             return Err(Error::network());
         }
@@ -659,7 +657,7 @@ fn fetch(
         unread -= read as u64;
     }
     remaining(deadline)?;
-    if response.read(&mut [0]).map_err(|_| Error::network())? != 0 {
+    if response.read_into(&mut [0])? != 0 {
         return Err(Error::corruption());
     }
     Ok(local::encode_hex(&hash.finalize()))

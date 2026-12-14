@@ -85,7 +85,14 @@ pub fn serve(
     let interrupted = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&interrupted))?;
-    let worker = Worker::issue(session, share, worker_id)?;
+    let authority = Arc::new(AtomicBool::new(true));
+    let worker = Worker::issue(
+        session,
+        share,
+        worker_id,
+        Arc::clone(&authority),
+        Arc::clone(&interrupted),
+    )?;
     let mut lease = json!({"lease_id": worker.lease, "ready": false});
     if let Some(limit) = max_input_bytes {
         lease["max_input_bytes"] = json!(limit);
@@ -100,8 +107,7 @@ pub fn serve(
             Err(error) => return Err(error),
         }
     }
-    let authority = Arc::new(AtomicBool::new(true));
-    let maintenance = worker.maintain(Arc::clone(&authority));
+    let maintenance = worker.maintain();
     let result = (|| {
         let queued = recover(&worker, &runs)?;
         let trial = if let Some(id) = trial_id.as_deref() {
@@ -225,7 +231,11 @@ pub fn serve(
     let released = worker
         .request(Method::DELETE, "/worker/lease")
         .and_then(|request| request.timeout(Duration::from_secs(5)).send(&[204]));
-    result?;
+    if let Err(error) = result
+        && (error.code != "interrupted" || !interrupted.load(Ordering::Acquire))
+    {
+        return Err(error);
+    }
     released?;
     output.emit(
         "interrupted",

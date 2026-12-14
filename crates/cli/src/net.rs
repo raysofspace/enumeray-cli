@@ -1,10 +1,13 @@
+mod bulk;
+
 use crate::auth::{Active, Deadline, Deployment};
 use crate::local::{Dir, JSON_LIMIT, canonical, decode};
-use crate::worker_session::Validity;
+use crate::worker_session::{TransferAuthority, Validity};
 use crate::{Error, Result};
+use bytes::Bytes;
 use reqwest::blocking::{Client as HttpClient, Response};
 use reqwest::{
-    Method, Url,
+    Method, StatusCode, Url,
     header::{HeaderMap, RETRY_AFTER},
     redirect::Policy,
 };
@@ -16,6 +19,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use std::{env, fs};
+
+pub(crate) use bulk::BulkResponse;
 
 const KEYRING_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -192,28 +197,36 @@ pub fn bearer_valid(token: &str) -> bool {
 #[derive(Clone)]
 pub struct Transport {
     client: HttpClient,
+    bulk: bulk::Transport,
     pub origin: String,
 }
 
 impl Transport {
     fn new(origin: String) -> Result<Self> {
-        let mut builder = HttpClient::builder()
+        let builder = HttpClient::builder()
             .https_only(true)
             .redirect(Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .timeout(REQUEST_TIMEOUT);
-        if let Some(path) = env::var_os("SSL_CERT_FILE") {
+        let roots = if let Some(path) = env::var_os("SSL_CERT_FILE") {
             let pem = fs::read(path)
                 .map_err(|_| Error::local("Could not read the configured system trust bundle"))?;
-            let roots = reqwest::Certificate::from_pem_bundle(&pem)
-                .map_err(|_| Error::local("Could not parse the configured system trust bundle"))?;
-            builder = builder.tls_certs_merge(roots);
-        }
+            reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|_| Error::local("Could not parse the configured system trust bundle"))?
+        } else {
+            Vec::new()
+        };
         let client = builder
+            .tls_certs_merge(roots.clone())
             .build()
             .map_err(|_| Error::local("Could not initialize the HTTPS connection"))?;
-        Ok(Self { client, origin })
+        let bulk = bulk::Transport::new(roots)?;
+        Ok(Self {
+            client,
+            bulk,
+            origin,
+        })
     }
 
     pub(crate) fn http(&self) -> &HttpClient {
@@ -228,6 +241,8 @@ impl Transport {
     pub fn request(&self, method: Method, path: &str, token: &str) -> Request {
         Request {
             builder: self.builder(method, path).bearer_auth(token),
+            bulk: self.bulk.clone(),
+            worker: None,
             authority: None,
             collection_deadline: None,
             user: None,
@@ -237,6 +252,8 @@ impl Transport {
     pub(crate) fn user_request(&self, method: Method, path: &str, user: Arc<Active>) -> Request {
         Request {
             builder: self.builder(method, path),
+            bulk: self.bulk.clone(),
+            worker: None,
             authority: None,
             collection_deadline: None,
             user: Some(user),
@@ -246,12 +263,19 @@ impl Transport {
 
 pub struct Request {
     builder: reqwest::blocking::RequestBuilder,
+    bulk: bulk::Transport,
+    worker: Option<TransferAuthority>,
     authority: Option<Validity>,
     collection_deadline: Option<Instant>,
     user: Option<Arc<Active>>,
 }
 
 impl Request {
+    pub(crate) fn for_worker(mut self, worker: TransferAuthority) -> Self {
+        self.worker = Some(worker);
+        self
+    }
+
     pub fn authorize_until(mut self, validity: Validity) -> Self {
         self.authority = Some(validity);
         self
@@ -267,13 +291,16 @@ impl Request {
         self
     }
 
-    pub fn part(mut self, bytes: Vec<u8>, digest: &str) -> Self {
+    pub(crate) fn upload_part(mut self, bytes: Bytes, digest: &str) -> Result<Value> {
         self.builder = self
             .builder
             .header("X-Part-SHA256", digest)
-            .header("Content-Type", "application/octet-stream")
-            .body(bytes);
-        self
+            .header("Content-Type", "application/octet-stream");
+        let deadline = self.collection_deadline;
+        let response = self.send_bulk(&[200], Some(bytes))?;
+        let body = read_bulk_json(response);
+        check_collection_deadline(deadline)?;
+        body
     }
 
     pub(crate) fn range(mut self, start: u64, end: u64) -> Self {
@@ -301,7 +328,6 @@ impl Request {
 
     fn send_response(self) -> Result<Response> {
         let collection = self.collection_deadline;
-        collection.map(collection_remaining).transpose()?;
         let send = |builder: reqwest::blocking::RequestBuilder| {
             let builder = if let Some(deadline) = collection {
                 builder.timeout(collection_remaining(deadline)?.min(REQUEST_TIMEOUT))
@@ -310,28 +336,41 @@ impl Request {
             };
             builder.send().map_err(|_| Error::network())
         };
+        self.send_authorized(false, send, Response::status)
+    }
+
+    fn send_authorized<R>(
+        self,
+        bulk: bool,
+        send: impl Fn(reqwest::blocking::RequestBuilder) -> Result<R>,
+        status: impl Fn(&R) -> StatusCode,
+    ) -> Result<R> {
+        let collection = self.collection_deadline;
+        check_collection_deadline(collection)?;
         if let Some(authority) = self.authority {
             authority.check()?;
         }
         if let Some(user) = self.user {
             let stopped = AtomicBool::new(false);
-            let deadline = if let Some(end) = collection {
-                Deadline::Monotonic(end.min(Instant::now() + REQUEST_TIMEOUT))
-            } else {
-                Deadline::Authority(
+            let auth_deadline = || match collection {
+                Some(end) => Deadline::Monotonic(end.min(Instant::now() + REQUEST_TIMEOUT)),
+                None => Deadline::Authority(
                     self.authority
                         .unwrap_or_else(|| Validity::budget(REQUEST_TIMEOUT)),
-                )
+                ),
             };
+            let deadline = auth_deadline();
             let access = user
                 .bearer(None, deadline, &stopped)
                 .map_err(Error::before_operation)?;
             let first = self.builder.try_clone().ok_or_else(Error::network)?;
             deadline.remaining()?;
             let response = send(first.bearer_auth(&access))?;
-            if response.status().as_u16() == 401 {
+            if status(&response) == StatusCode::UNAUTHORIZED {
                 drop(response);
-                collection.map(collection_remaining).transpose()?;
+                check_collection_deadline(collection)?;
+                // A healthy bulk request can outlast the first authorization attempt's cap.
+                let deadline = if bulk { auth_deadline() } else { deadline };
                 let renewed = user
                     .bearer(Some(&access), deadline, &stopped)
                     .map_err(Error::before_operation)?;
@@ -341,6 +380,36 @@ impl Request {
             return Ok(response);
         }
         send(self.builder)
+    }
+
+    pub(crate) fn download(self) -> Result<BulkResponse> {
+        self.send_bulk(&[200, 206], None)
+    }
+
+    fn send_bulk(self, statuses: &[u16], bytes: Option<Bytes>) -> Result<BulkResponse> {
+        let deadline = self.collection_deadline;
+        let transport = self.bulk.clone();
+        let worker = self.worker.clone();
+        let response = self.send_authorized(
+            true,
+            |request| transport.send(request, bytes.clone(), deadline, worker.clone()),
+            BulkResponse::status,
+        );
+        check_collection_deadline(deadline)?;
+        let response = response?;
+        let status = response.status();
+        if statuses.contains(&status.as_u16()) {
+            return Ok(response);
+        }
+        let retry_after = retry_after(response.headers());
+        let body = read_bulk_json(response).unwrap_or(Value::Null);
+        check_collection_deadline(deadline)?;
+        if let Some(worker) = worker {
+            worker.check()?;
+        }
+        let mut error = Error::service(status.as_u16(), &body["error"]);
+        error.retry_after = retry_after;
+        Err(error)
     }
 
     pub fn send(self, statuses: &[u16]) -> Result<Response> {
@@ -403,7 +472,7 @@ pub fn read_json(response: Response) -> Result<Value> {
 }
 
 fn read_json_bounded(response: Response, max: usize) -> Result<Value> {
-    if response.status().as_u16() == 204 {
+    if response.status() == StatusCode::NO_CONTENT {
         return Ok(Value::Null);
     }
     let mut body = Vec::new();
@@ -417,6 +486,22 @@ fn read_json_bounded(response: Response, max: usize) -> Result<Value> {
         ));
     }
     decode(&body)
+}
+
+fn read_bulk_json(mut response: BulkResponse) -> Result<Value> {
+    let mut body = Vec::new();
+    let mut buffer = [0; 8 * 1024];
+    while body.len() <= JSON_LIMIT {
+        let max = buffer.len().min(JSON_LIMIT + 1 - body.len());
+        let read = response.read_into(&mut buffer[..max])?;
+        if read == 0 {
+            return decode(&body);
+        }
+        body.extend_from_slice(&buffer[..read]);
+    }
+    Err(Error::invalid(
+        "Service response exceeds the supported size",
+    ))
 }
 
 pub fn with_cursor(path: &str, cursor: &str) -> Result<String> {
@@ -488,6 +573,8 @@ mod tests {
             let start = Instant::now();
             let request = Request {
                 builder: HttpClient::builder().no_proxy().build().unwrap().get(url),
+                bulk: bulk::Transport::new(Vec::new()).unwrap(),
+                worker: None,
                 authority: None,
                 collection_deadline: None,
                 user: None,
