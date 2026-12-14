@@ -1,5 +1,5 @@
 use crate::local::{self, Dir, required_number, required_string};
-use crate::net::{BulkResponse, Request, collection_remaining};
+use crate::net::{BulkResponse, Request, VERIFICATION_RETRY_MESSAGE, collection_remaining};
 use crate::worker_session::TransferAuthority;
 use crate::{Error, Result};
 use bytes::Bytes;
@@ -70,21 +70,22 @@ impl<'a> Retry<'a> {
         loop {
             self.check()?;
             match operation() {
-                Err(error) if error.retryable() && failures < 4 => {
-                    let ceiling = 250 * (1 << failures);
-                    let jitter = Uuid::new_v4().as_u128() % (ceiling + 1);
-                    let delay = Duration::from_millis(jitter as u64)
-                        .max(error.retry_after.unwrap_or_default());
-                    failures += 1;
-                    self.pause(delay)?;
-                }
-                Err(error) if error.retryable() => {
-                    self.check()?;
-                    return Err(error);
-                }
+                Err(error) if error.retryable() => self.after_failure(&mut failures, error)?,
                 outcome => return outcome,
             }
         }
+    }
+
+    fn after_failure(self, failures: &mut u32, error: Error) -> Result<()> {
+        *failures += 1;
+        if *failures >= 5 {
+            self.check()?;
+            return Err(error);
+        }
+        let ceiling = 250 * (1 << (*failures - 1));
+        let jitter = Uuid::new_v4().as_u128() % (ceiling + 1);
+        let delay = Duration::from_millis(jitter as u64).max(error.retry_after.unwrap_or_default());
+        self.pause(delay)
     }
 }
 
@@ -134,6 +135,40 @@ struct Progress {
     parts: Vec<Part>,
     state: UploadState,
     expires_at: String,
+}
+
+enum UploadObservation {
+    Progress(Progress),
+    FailedVerification(Error),
+}
+
+impl UploadObservation {
+    fn read(result: Result<Progress>) -> Result<Self> {
+        match result {
+            Err(error) if error.message == VERIFICATION_RETRY_MESSAGE => {
+                Ok(Self::FailedVerification(error))
+            }
+            outcome => outcome.map(Self::Progress),
+        }
+    }
+
+    fn acknowledged(&self, part: &Part) -> Result<bool> {
+        match self {
+            Self::Progress(progress) => progress.acknowledged(part),
+            // A confirmed verifier failure requires an already sealed set.
+            // Recompute the receipts from frozen bytes and check them on replay.
+            Self::FailedVerification(_) => Ok(true),
+        }
+    }
+
+    fn check_parts(&self, confirmed: &[Part]) -> Result<()> {
+        if let Self::Progress(progress) = self
+            && progress.parts != confirmed
+        {
+            return Err(Error::corruption());
+        }
+        Ok(())
+    }
 }
 
 impl Progress {
@@ -282,7 +317,7 @@ pub(crate) fn upload(
         .identity
         .as_ref()
         .map(|identity| identity.upload_id.clone());
-    let initial = open_upload(
+    let (identity, initial) = open_upload(
         &request,
         &mut journal,
         journal_dir,
@@ -291,7 +326,6 @@ pub(crate) fn upload(
         digest,
         expected_blob,
     )?;
-    let identity = initial.identity();
     let path = format!("/uploads/{}", identity.upload_id);
     let mut whole = Sha256::new();
     let mut confirmed = Vec::new();
@@ -343,7 +377,7 @@ pub(crate) fn upload(
     if source.read(&mut [0])? != 0 || local::encode_hex(&whole.finalize()) != digest {
         return Err(Error::corruption());
     }
-    seal(&request, initial, &identity, &confirmed)?;
+    seal(&request, initial, &identity, size, digest, &confirmed)?;
     Ok(UploadedBlob {
         restored: journal.restore_blob_id.is_some()
             && previous_upload.as_deref() != Some(identity.upload_id.as_str()),
@@ -353,46 +387,110 @@ pub(crate) fn upload(
 
 fn seal(
     request: &UploadRequests<'_>,
-    mut progress: Progress,
+    initial: UploadObservation,
     identity: &UploadIdentity,
+    size: u64,
+    digest: &str,
     confirmed: &[Part],
 ) -> Result<()> {
-    let (size, digest) = (progress.size, progress.sha256.clone());
-    let endpoint = format!("/uploads/{}/complete", identity.upload_id);
-    let mut last_attempt = None;
-    while progress.state != UploadState::Verified {
-        progress = request.retry.run(|| {
-            // Recover a lost completion reply before sending another one. Periodically
-            // retry completion so an expired verifier claim can be recovered.
-            if let Some(started) = last_attempt {
-                let current = inspect(request, identity, size, &digest)?;
-                if current.state == UploadState::Verified
-                    || (current.state == UploadState::Verifying
-                        && Instant::now().duration_since(started) < Duration::from_secs(2))
-                {
-                    return Ok(current);
+    wait_for_verification(
+        &identity.upload_id,
+        initial,
+        confirmed,
+        request.retry,
+        |method, path| {
+            UploadObservation::read((|| {
+                let statuses: &[u16] = if method == Method::POST {
+                    &[200, 202]
+                } else {
+                    &[200]
+                };
+                let progress: Progress =
+                    read_as(request.send(method, path)?.transfer_json(statuses)?)?;
+                progress.validate(size, digest, Some(identity))?;
+                Ok(progress)
+            })())
+        },
+    )
+}
+
+fn wait_for_verification(
+    upload_id: &str,
+    mut observation: UploadObservation,
+    confirmed: &[Part],
+    retry: Retry<'_>,
+    mut request: impl FnMut(Method, &str) -> Result<UploadObservation>,
+) -> Result<()> {
+    let inspect = format!("/uploads/{upload_id}");
+    let complete = format!("{inspect}/complete");
+    let mut last_complete = Instant::now();
+    let mut failures = 0;
+    loop {
+        let restart_failed = match observation {
+            UploadObservation::Progress(progress) if progress.state == UploadState::Open => false,
+            UploadObservation::Progress(ref progress) => {
+                observation.check_parts(confirmed)?;
+                if progress.state == UploadState::Verified {
+                    return Ok(());
                 }
+                retry.pause(Duration::from_millis(250))?;
+                let observed = retry.run(|| request(Method::GET, &inspect))?;
+                observed.check_parts(confirmed)?;
+                if !matches!(&observed, UploadObservation::Progress(p) if p.state == UploadState::Verifying)
+                    || last_complete.elapsed() < Duration::from_secs(2)
+                {
+                    observation = observed;
+                    continue;
+                }
+                // Repeating Complete is safe if a dead claim is still settling.
+                false
             }
-            last_attempt = Some(Instant::now());
-            let current: Progress = read_as(
-                request
-                    .send(Method::POST, &endpoint)?
-                    .transfer_json(&[200, 202])?,
-            )?;
-            current.validate(size, &digest, Some(identity))?;
-            if current.state == UploadState::Open {
-                return Err(Error::corruption());
+            UploadObservation::FailedVerification(error) => {
+                retry.after_failure(&mut failures, error)?;
+                true
             }
-            Ok(current)
-        })?;
-        if progress.parts != confirmed {
+        };
+        observation = complete_verification(
+            &inspect,
+            &complete,
+            confirmed,
+            restart_failed,
+            retry,
+            &mut request,
+        )?;
+        last_complete = Instant::now();
+    }
+}
+
+fn complete_verification(
+    inspect: &str,
+    complete: &str,
+    confirmed: &[Part],
+    failure_already_seen: bool,
+    retry: Retry<'_>,
+    request: &mut impl FnMut(Method, &str) -> Result<UploadObservation>,
+) -> Result<UploadObservation> {
+    let mut attempted = false;
+    retry.run(|| {
+        if attempted {
+            // Read the original upload after an uncertain Complete. A failed
+            // claim can still be the already counted one if no restart committed.
+            let observation = request(Method::GET, inspect)?;
+            observation.check_parts(confirmed)?;
+            match observation {
+                UploadObservation::Progress(ref p) if p.state == UploadState::Open => {}
+                UploadObservation::FailedVerification(_) if failure_already_seen => {}
+                other => return Ok(other),
+            }
+        }
+        attempted = true;
+        let observation = request(Method::POST, complete)?;
+        observation.check_parts(confirmed)?;
+        if matches!(&observation, UploadObservation::Progress(p) if p.state == UploadState::Open) {
             return Err(Error::corruption());
         }
-        if progress.state == UploadState::Verifying {
-            request.retry.pause(Duration::from_millis(250))?;
-        }
-    }
-    Ok(())
+        Ok(observation)
+    })
 }
 
 fn open_upload(
@@ -403,17 +501,17 @@ fn open_upload(
     size: u64,
     digest: &str,
     expected_blob: Option<&str>,
-) -> Result<Progress> {
+) -> Result<(UploadIdentity, UploadObservation)> {
     if let Some(identity) = journal.identity.clone() {
         match request
             .retry
-            .run(|| inspect(request, &identity, size, digest))
+            .run(|| UploadObservation::read(inspect(request, &identity, size, digest)))
         {
             Err(error) if matches!(error.code.as_str(), "upload_expired" | "digest_mismatch") => {
                 journal.begin_restore(&identity);
                 directory.write_json(record, &json!(journal))?;
             }
-            outcome => return outcome,
+            outcome => return outcome.map(|observation| (identity, observation)),
         }
     }
     let mut reservation = journal.reservation.clone();
@@ -456,7 +554,8 @@ fn open_upload(
     // The creation reply is replayed verbatim even after newer parts commit.
     request
         .retry
-        .run(|| inspect(request, &identity, size, digest))
+        .run(|| UploadObservation::read(inspect(request, &identity, size, digest)))
+        .map(|observation| (identity, observation))
 }
 
 fn inspect(
@@ -855,6 +954,130 @@ mod tests {
         let mut error = Error::network();
         error.retry_after = Some(delay);
         error
+    }
+
+    const UPLOAD: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    fn sealed_part() -> Part {
+        Part {
+            part: 1,
+            size: 7,
+            sha256: local::hash(b"fixture"),
+        }
+    }
+
+    fn verification_progress(state: UploadState) -> UploadObservation {
+        UploadObservation::Progress(Progress {
+            upload_id: UPLOAD.to_owned(),
+            blob_id: "550e8400-e29b-41d4-a716-446655440001".to_owned(),
+            size: 7,
+            sha256: local::hash(b"fixture"),
+            part_size: PART_BYTES,
+            parts: vec![sealed_part()],
+            state,
+            expires_at: "2026-12-15T00:00:00Z".to_owned(),
+        })
+    }
+
+    fn failed_verification() -> UploadObservation {
+        let mut error = Error::new(1, "unavailable", VERIFICATION_RETRY_MESSAGE);
+        error.retryable = true;
+        UploadObservation::FailedVerification(error)
+    }
+
+    #[test]
+    fn five_detached_verifier_failures_stop_the_same_complete_operation() {
+        let mut completes = 0;
+        let mut polls = 0u32;
+        let error = wait_for_verification(
+            UPLOAD,
+            verification_progress(UploadState::Open),
+            &[sealed_part()],
+            Retry::default(),
+            |method, path| {
+                if method == Method::POST {
+                    assert_eq!(path, format!("/uploads/{UPLOAD}/complete"));
+                    completes += 1;
+                    assert!(completes <= 5);
+                    return Ok(verification_progress(UploadState::Verifying));
+                }
+                assert_eq!(method, Method::GET);
+                assert_eq!(path, format!("/uploads/{UPLOAD}"));
+                polls += 1;
+                if polls.is_multiple_of(2) {
+                    Ok(failed_verification())
+                } else {
+                    Ok(verification_progress(UploadState::Verifying))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.message, VERIFICATION_RETRY_MESSAGE);
+        assert_eq!(completes, 5);
+        assert_eq!(polls, 10);
+    }
+
+    #[test]
+    fn healthy_verifier_pending_and_a_transient_poll_do_not_exhaust_the_budget() {
+        let mut healthy = 0;
+        let mut interrupted_poll = false;
+        wait_for_verification(
+            UPLOAD,
+            verification_progress(UploadState::Verifying),
+            &[sealed_part()],
+            Retry::default(),
+            |method, path| {
+                if method == Method::POST {
+                    assert_eq!(path, format!("/uploads/{UPLOAD}/complete"));
+                    return Ok(verification_progress(UploadState::Verifying));
+                }
+                assert_eq!(method, Method::GET);
+                assert_eq!(path, format!("/uploads/{UPLOAD}"));
+                if healthy == 2 && !interrupted_poll {
+                    interrupted_poll = true;
+                    return Err(Error::network());
+                }
+                healthy += 1;
+                Ok(verification_progress(if healthy == 7 {
+                    UploadState::Verified
+                } else {
+                    UploadState::Verifying
+                }))
+            },
+        )
+        .unwrap();
+        assert!(interrupted_poll);
+        assert_eq!(healthy, 7);
+    }
+
+    #[test]
+    fn uncertain_complete_inspects_the_same_failed_verifier_without_double_counting() {
+        let mut attempts = 0;
+        let mut inspections = 0;
+        wait_for_verification(
+            UPLOAD,
+            failed_verification(),
+            &[sealed_part()],
+            Retry::default(),
+            |method, path| {
+                if method == Method::POST {
+                    assert_eq!(path, format!("/uploads/{UPLOAD}/complete"));
+                    assert_eq!(attempts, inspections);
+                    attempts += 1;
+                    if attempts < 5 {
+                        return Err(Error::network());
+                    }
+                    return Ok(verification_progress(UploadState::Verified));
+                }
+                assert_eq!(method, Method::GET);
+                assert_eq!(path, format!("/uploads/{UPLOAD}"));
+                inspections += 1;
+                Ok(failed_verification())
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 5);
+        assert_eq!(inspections, 4);
     }
 
     #[test]

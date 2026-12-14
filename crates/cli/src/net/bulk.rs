@@ -507,6 +507,40 @@ mod tests {
     }
 
     #[test]
+    fn only_a_confirmed_verifier_failure_exposes_the_retry_marker() {
+        use crate::net::VERIFICATION_RETRY_MESSAGE;
+
+        for confirmed in [false, true] {
+            serve(
+                |mut request, _| {
+                    let message = if confirmed {
+                        VERIFICATION_RETRY_MESSAGE
+                    } else {
+                        "Storage is temporarily busy."
+                    };
+                    let body = crate::local::canonical(&serde_json::json!({"error": {
+                        "code": "unavailable", "message": message, "retryable": true,
+                        "request_id": "550e8400-e29b-41d4-a716-446655440000"
+                    }}))
+                    .unwrap();
+                    write!(request.get_mut(), "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                    request.get_mut().write_all(&body).unwrap();
+                },
+                |url| {
+                    let transfer = loopback(Duration::from_secs(2));
+                    let error = request(Method::GET, &url, &transfer)
+                        .transfer_json(&[200])
+                        .unwrap_err();
+                    assert_eq!(error.code, "unavailable");
+                    assert!(error.retryable());
+                    assert_eq!(error.retry_after, Some(Duration::from_secs(2)));
+                    assert_eq!(error.message == VERIFICATION_RETRY_MESSAGE, confirmed);
+                },
+            );
+        }
+    }
+
+    #[test]
     fn worker_interrupt_stops_an_active_delivery_json_response() {
         let interrupted = Arc::new(AtomicBool::new(false));
         let worker = TransferAuthority::fixture(
