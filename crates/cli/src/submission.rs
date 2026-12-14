@@ -795,34 +795,14 @@ fn wait_for_collection(
             if deadline.is_some_and(|end| collection_remaining(end).is_err()) {
                 return Ok(false);
             }
-            match collection::install(
+            let installed = collection::install(
                 session,
                 run,
                 &record["observation"]["result"],
                 selected,
                 deadline,
-            ) {
-                Ok(was_matching) => {
-                    if selected.is_none() {
-                        record["collection"] = json!("verified");
-                    } else if !was_matching || record["collection"] != "verified" {
-                        record["collection"] = json!("partial");
-                    }
-                }
-                Err(error) => {
-                    if error.status == 2 {
-                        return Err(error);
-                    }
-                    record["collection"] = json!("partial");
-                    run.write_json("run.json", record)?;
-                    if transfer::deadline_reached(&error) {
-                        return Ok(false);
-                    }
-                    return Err(error);
-                }
-            }
-            run.write_json("run.json", record)?;
-            return Ok(true);
+            );
+            return save_collection_result(run, record, selected.is_some(), installed);
         }
         if record["observation"]["recovery"]["closed_at"].is_string() {
             return Err(Error::new(
@@ -838,6 +818,36 @@ fn wait_for_collection(
         thread::sleep(deadline.map_or(pause, |end| {
             pause.min(end.saturating_duration_since(Instant::now()))
         }));
+    }
+}
+
+fn save_collection_result(
+    run: &Dir,
+    record: &mut Value,
+    selective: bool,
+    installed: Result<bool>,
+) -> Result<bool> {
+    match installed {
+        Ok(was_matching) => {
+            if !selective {
+                record["collection"] = json!("verified");
+            } else if !was_matching || record["collection"] != "verified" {
+                record["collection"] = json!("partial");
+            }
+            run.write_json("run.json", record)?;
+            Ok(true)
+        }
+        Err(error) => {
+            if error.status == 2 {
+                return Err(error);
+            }
+            record["collection"] = json!("partial");
+            run.write_json("run.json", record)?;
+            if transfer::deadline_reached(&error) {
+                return Ok(false);
+            }
+            Err(error)
+        }
     }
 }
 
@@ -956,6 +966,24 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_recheck_preserves_the_durable_verified_collection() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let run = parent.mkdir(&local::unique()).unwrap();
+        let accepted = json!({"phase": "accepted", "collection": "verified", "receipt": {"run_id": Uuid::new_v4()}});
+        run.write_json("run.json", &accepted).unwrap();
+        let before = run.read("run.json", 1024).unwrap();
+        let mut record = accepted.clone();
+        let deadline = collection_remaining(Instant::now()).unwrap_err();
+        let outcome = save_collection_result(&run, &mut record, false, Err(deadline));
+        let after = run.read("run.json", 1024).unwrap();
+        std::fs::remove_dir_all(&run.path).unwrap();
+        assert!(!outcome.unwrap());
+        assert_eq!(record, accepted);
+        assert_eq!(after, before);
+    }
 
     #[test]
     fn accepted_resume_bounds_frozen_input_verification() {
