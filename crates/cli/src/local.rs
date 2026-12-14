@@ -417,7 +417,11 @@ impl Dir {
     }
 
     pub fn json(&self, name: &str) -> Result<Value> {
-        decode(&self.read(name, JSON_LIMIT)?)
+        self.json_bounded(name, JSON_LIMIT)
+    }
+
+    pub fn json_bounded(&self, name: &str, max: usize) -> Result<Value> {
+        decode(&self.read(name, max)?)
     }
 
     pub fn open_lock(&self, name: &str) -> Result<File> {

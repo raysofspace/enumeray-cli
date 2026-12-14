@@ -9,6 +9,20 @@ pub const MAX_FILE: u64 = 167_772_160_000;
 pub const MAX_ENTRIES: usize = 10_000;
 pub const MAX_TOTAL: u64 = 1 << 40;
 
+// Canonical entries have at most 1,024 path bytes. A file's fingerprint,
+// UUID, size, punctuation and the separating comma fit in 192 bytes.
+const MAX_METADATA: usize = 64 * 1024;
+pub const MAX_INVENTORY_JSON_BYTES: usize = MAX_ENTRIES * (1024 + 192) + MAX_METADATA;
+pub const MAX_OBSERVATION_JSON_BYTES: usize = MAX_INVENTORY_JSON_BYTES + MAX_METADATA;
+pub const MAX_ASSIGNMENT_JSON_BYTES: usize = MAX_OBSERVATION_JSON_BYTES
+    + MAX_INVENTORY_JSON_BYTES
+    + crate::parameters::MAX_BYTES
+    + MAX_METADATA;
+pub const MAX_RUN_JSON_BYTES: usize = MAX_OBSERVATION_JSON_BYTES
+    + 2 * MAX_INVENTORY_JSON_BYTES
+    + 2 * crate::parameters::MAX_BYTES
+    + MAX_METADATA;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Directory,
@@ -95,7 +109,10 @@ impl SnapshotPlan {
                         limit_error(size, MAX_FILE).with_details(json!({"input_path": path}))
                     );
                 }
-                self.bytes += size;
+                self.bytes = self
+                    .bytes
+                    .checked_add(size)
+                    .ok_or_else(|| limit_error(u64::MAX, MAX_TOTAL))?;
             }
             Some(Kind::Directory) => {
                 let dir = parent.child(name)?;
@@ -148,7 +165,7 @@ impl SnapshotPlan {
             let expected = before.st_size as u64;
             let mut frozen = to.create_file(name, Mode::RUSR)?;
             let (size, sha256) =
-                crate::submission::copy_hashed((&read).take(expected + 1), &mut frozen)?;
+                crate::submission::copy_hashed((&read).take(expected), &mut frozen)?;
             let after =
                 fstat(&read).map_err(|_| path_error("Could not recheck the opened file", path))?;
             if size != expected || !same_file(before, &after) {
@@ -200,7 +217,7 @@ pub fn inventory(value: &Value, blobs: bool) -> Result<Vec<Entry<'_>>> {
     let mut directories = BTreeSet::new();
     let mut blob_ids = BTreeSet::new();
     let mut entries = Vec::with_capacity(rows.len());
-    let mut total = 0;
+    let mut total = 0u64;
     for row in rows {
         let path = required_string(row, "path")?;
         local::portable(path)?;
@@ -226,7 +243,7 @@ pub fn inventory(value: &Value, blobs: bool) -> Result<Vec<Entry<'_>>> {
                 if size > MAX_FILE || digest.len() != 64 || !local::lower_hex(digest) {
                     return Err(Error::invalid("Invalid inventory file fingerprint"));
                 }
-                total += size;
+                total = total.checked_add(size).ok_or_else(Error::corruption)?;
                 let blob = blobs.then(|| required_id(row, "blob_id")).transpose()?;
                 if blob.is_some_and(|id| !blob_ids.insert(id)) {
                     return Err(Error::invalid("Blob references must be distinct"));

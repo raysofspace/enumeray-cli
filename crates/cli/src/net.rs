@@ -337,7 +337,11 @@ impl Request {
     }
 
     pub fn json(self, statuses: &[u16]) -> Result<Value> {
-        read_json(self.send(statuses)?)
+        self.json_bounded(statuses, JSON_LIMIT)
+    }
+
+    pub fn json_bounded(self, statuses: &[u16], max: usize) -> Result<Value> {
+        read_json_bounded(self.send(statuses)?, max)
     }
 }
 
@@ -351,15 +355,19 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 }
 
 pub fn read_json(response: Response) -> Result<Value> {
+    read_json_bounded(response, JSON_LIMIT)
+}
+
+fn read_json_bounded(response: Response, max: usize) -> Result<Value> {
     if response.status().as_u16() == 204 {
         return Ok(Value::Null);
     }
     let mut body = Vec::new();
     response
-        .take(JSON_LIMIT as u64 + 1)
+        .take(max as u64 + 1)
         .read_to_end(&mut body)
         .map_err(|_| Error::network())?;
-    if body.len() > JSON_LIMIT {
+    if body.len() > max {
         return Err(Error::invalid(
             "Service response exceeds the supported size",
         ));

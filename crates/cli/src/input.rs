@@ -14,6 +14,7 @@ pub struct Plan {
     parameter_file: Option<Stat>,
     root: Option<Dir>,
     names: Vec<String>,
+    ceiling: u64,
 }
 
 pub fn inspect(
@@ -118,6 +119,7 @@ pub fn inspect(
         parameter_file,
         root,
         names,
+        ceiling,
     })
 }
 
@@ -229,6 +231,14 @@ impl Plan {
             (Some(source), Some(tree)) => tree.freeze(source, target, &self.tree_names)?,
             _ => Vec::new(),
         };
+        let copied = inventory
+            .iter()
+            .filter_map(|entry| entry["size"].as_u64())
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(Error::corruption)?;
+        if copied > self.ceiling {
+            return Err(limit_error(copied, self.ceiling));
+        }
         if let Some(root) = self.root {
             check_parameter_identity(&root, self.parameter_file.as_ref())?;
             let current = Dir::open(&root.path, false)?.identity()?;

@@ -288,7 +288,8 @@ impl Worker {
     }
 
     pub fn inspect(&self, path: &str) -> Result<Value> {
-        self.request(Method::GET, path)?.json(&[200])
+        self.request(Method::GET, path)?
+            .json_bounded(&[200], crate::data_tree::MAX_ASSIGNMENT_JSON_BYTES)
     }
 }
 

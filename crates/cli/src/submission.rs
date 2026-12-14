@@ -180,7 +180,7 @@ fn resume(
     verify_workspace(&meta, session)?;
     let run = select(&workspace.child("runs")?, selector)?;
     let _lock = run.lock("record.lock")?;
-    let mut record = run.json("run.json")?;
+    let mut record = run.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
     verify_saved(&run, &record, session)?;
     session.verify()?;
     let key = required_id(&record, "idempotency_key")?.to_owned();
@@ -518,7 +518,7 @@ pub fn collect(
     let runs = workspace.child("runs")?;
     let run = select(&runs, &options.selector)?;
     let _lock = run.lock("record.lock")?;
-    let mut record = run.json("run.json")?;
+    let mut record = run.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
     verify_saved(&run, &record, session)?;
     if record["phase"] != "accepted" {
         return Err(Error::invalid("Collect requires an accepted run"));
@@ -602,7 +602,9 @@ fn plan_collision(runs: &Dir, name: &str, local_id: &str) -> Result<bool> {
         if entry == name || entry.ends_with(&format!("_{local_id}")) {
             return Ok(true);
         }
-        let state = runs.child(&entry)?.json("run.json")?;
+        let state = runs
+            .child(&entry)?
+            .json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
         if state["alias"]
             .as_str()
             .is_some_and(|a| a.eq_ignore_ascii_case(local_id))
@@ -617,7 +619,7 @@ fn select(runs: &Dir, selector: &str) -> Result<Dir> {
     let mut found = None;
     for name in runs.names()? {
         let dir = runs.child(&name)?;
-        let record = dir.json("run.json")?;
+        let record = dir.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
         if selector.eq_ignore_ascii_case(resolve_local_id(&record)?)
             || record["alias"]
                 .as_str()
@@ -754,7 +756,7 @@ fn wait_for_collection(
             }
             request = request.timeout(remaining.min(Duration::from_secs(30)));
         }
-        match request.json(&[200]) {
+        match request.json_bounded(&[200], data_tree::MAX_OBSERVATION_JSON_BYTES) {
             Ok(observation) => merge(run, record, observation)?,
             Err(error)
                 if error.retryable() && timeout.is_some_and(|limit| start.elapsed() >= limit) =>

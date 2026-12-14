@@ -463,7 +463,9 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
                 {
                     return Err(Error::local("Unsafe worker run state"));
                 }
-                let journal = runs.child(id)?.json("assignment.json")?;
+                let journal = runs
+                    .child(id)?
+                    .json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
                 if journal["assignment_id"] != item["assignment_id"]
                     || journal["digest"] != item["digest"]
                 {
@@ -493,7 +495,8 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
         }
         if !ids.contains(&id) {
             let directory = runs.child(&id)?;
-            let journal = directory.json("assignment.json")?;
+            let journal =
+                directory.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
             if directory.stat("delivered.json")?.is_some() {
                 continue;
             }
@@ -515,7 +518,7 @@ fn claim(worker: &Worker, home: &Dir, share: &str, version: &str) -> Result<Opti
     let assignment = worker
         .request(Method::POST, "/worker/claim")?
         .key(&key)
-        .json(&[200, 204]);
+        .json_bounded(&[200, 204], data_tree::MAX_ASSIGNMENT_JSON_BYTES);
     let assignment = match assignment {
         Err(error) if error.retryable() => return Ok(None),
         result => result?,
@@ -562,7 +565,8 @@ impl ExecutionContext<'_> {
         if job.stat("assignment.json")?.is_none() {
             job.write_json("assignment.json", &original)?;
         } else {
-            let existing = job.json("assignment.json")?;
+            let existing =
+                job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
             if existing["assignment_id"] != assignment_id
                 || existing["submission"] != original["submission"]
                 || existing["digest"] != original["digest"]
@@ -629,7 +633,8 @@ impl ExecutionContext<'_> {
             if current["assignment_id"] != assignment_id
                 || current["run"]["run_id"] != run_id
                 || current["digest"] != self.release.digest
-                || current["submission"] != job.json("assignment.json")?["submission"]
+                || current["submission"]
+                    != job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?["submission"]
             {
                 return Err(Error::local("The assignment changed before launch"));
             }
@@ -751,7 +756,7 @@ impl ExecutionContext<'_> {
             .worker
             .request(Method::PUT, &format!("{endpoint}/result"))?
             .value(&result)?
-            .json(&[200])?;
+            .json_bounded(&[200], data_tree::MAX_INVENTORY_JSON_BYTES)?;
         if finalized != result {
             return Err(Error::local(
                 "The finalized file inventory differs from the verified output",
@@ -1407,7 +1412,7 @@ fn report(
     let updated = worker
         .request(Method::PUT, &format!("{endpoint}/execution"))?
         .value(&body)?
-        .json(&[200])?;
+        .json_bounded(&[200], data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
     if updated["assignment_id"] != observation["assignment_id"]
         || updated["revision"] != revision
         || updated["run"]["state"] != state
@@ -1479,7 +1484,8 @@ fn publish_outputs(
         job.rename(&staged, job, "output-snapshot")?;
         job.child("output-snapshot")?
     };
-    let mut result = snapshot.json("inventory.json")?;
+    let mut result =
+        snapshot.json_bounded("inventory.json", data_tree::MAX_INVENTORY_JSON_BYTES)?;
     let inventory = data_tree::inventory(&result["entries"], false)?;
     let bytes = snapshot.child("bytes")?;
     let uploads = job.ensure("uploads")?;
