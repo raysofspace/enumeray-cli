@@ -26,7 +26,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const SUPERVISOR: &str = "enumeray-local-supervisor";
 const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
-const FILE_LIMIT: u64 = data_tree::MAX_FILE;
 
 pub fn serve(
     session: &Session,
@@ -1024,36 +1023,17 @@ fn smoke_trial(
     release.revalidate()?;
     let fixture = publication::smoke_fixture(&release.dir, &release.manifest)?
         .ok_or_else(|| Error::local("A trial registration omitted its staged fixture"))?;
+    let fixture_inputs =
+        publication::file_tree(&fixture.inputs, &release.manifest["inputs"]["files"], true)?;
+    let names = fixture
+        .inputs
+        .names()?
+        .into_iter()
+        .filter(|name| name != "parameters.json")
+        .collect::<Vec<_>>();
     prepare_execution(&job, &fixture.parameters, |inputs| {
-        for name in fixture.inputs.names()? {
-            if name == "parameters.json" {
-                continue;
-            }
-            let source = fixture.inputs.file(&name)?;
-            let original = fixture
-                .inputs
-                .stat(&name)?
-                .ok_or_else(|| Error::local("A staged fixture file disappeared"))?;
-            let limit = u64::try_from(original.st_size)
-                .ok()
-                .filter(|size| *size <= FILE_LIMIT)
-                .ok_or_else(|| {
-                    Error::invalid("A staged fixture file exceeds the supported size")
-                })?;
-            let mut destination = inputs.create_file(&name, Mode::RUSR)?;
-            let evidence = copy_hashed(source.take(limit + 1), &mut destination)?;
-            destination.sync_all()?;
-            if evidence.0 != limit
-                || copy_hashed(inputs.file(&name)?, std::io::sink())? != evidence
-                || !fixture
-                    .inputs
-                    .stat(&name)?
-                    .is_some_and(|after| local::same_file(&original, &after))
-            {
-                return Err(Error::local("Staged smoke input changed during copying"));
-            }
-        }
-        inputs.sync()
+        fixture_inputs.freeze(&fixture.inputs, inputs, &names)?;
+        Ok(())
     })?;
     let tree = job.child("execution")?;
     let mut launch = local_program(release, &job, &tree, id)?;
@@ -1300,28 +1280,31 @@ fn compare_smoke_outputs(
     check: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     check()?;
-    let expected_names = publication::file_tree(expected, slots, false)?;
-    let actual_names = actual.names()?;
-    if let Some(path) = expected_names
-        .iter()
-        .find(|name| !actual_names.contains(name))
+    let reference_tree = publication::file_tree(expected, slots, false)?;
+    let actual_tree = SnapshotPlan::inspect(actual, &actual.names()?)?;
+    if let Some(path) = reference_tree
+        .paths()
+        .find(|path| actual_tree.kind(path) != reference_tree.kind(path))
         .or_else(|| {
-            actual_names
-                .iter()
-                .find(|name| !expected_names.contains(name))
+            actual_tree
+                .paths()
+                .find(|path| reference_tree.kind(path).is_none())
         })
     {
         return Err(smoke_mismatch(path));
     }
-    publication::file_tree(actual, slots, false)?;
     let mut reference = [0; 65536];
     let mut computed = [0; 65536];
-    for name in expected_names {
-        let mut wanted = expected.file(&name)?;
-        let mut made = actual.file(&name)?;
+    for name in reference_tree
+        .paths()
+        .filter(|path| reference_tree.kind(path) == Some(Kind::File))
+    {
+        let (parent, leaf) = split(name);
+        let mut wanted = directory_at(expected, parent, false)?.file(leaf)?;
+        let mut made = directory_at(actual, parent, false)?.file(leaf)?;
         let size = wanted.metadata()?.len();
         if made.metadata()?.len() != size {
-            return Err(smoke_mismatch(&name));
+            return Err(smoke_mismatch(name));
         }
         let mut remaining = size;
         while remaining != 0 {
@@ -1330,12 +1313,12 @@ fn compare_smoke_outputs(
             wanted.read_exact(&mut reference[..chunk])?;
             made.read_exact(&mut computed[..chunk])?;
             if reference[..chunk] != computed[..chunk] {
-                return Err(smoke_mismatch(&name));
+                return Err(smoke_mismatch(name));
             }
             remaining -= chunk as u64;
         }
         if wanted.read(&mut reference[..1])? != 0 || made.read(&mut computed[..1])? != 0 {
-            return Err(smoke_mismatch(&name));
+            return Err(smoke_mismatch(name));
         }
     }
     check()

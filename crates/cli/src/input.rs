@@ -92,7 +92,7 @@ pub fn inspect(
             .map_err(|_| bad_path("Expected a safe regular input file", name))?;
         let stat =
             fs::fstat(&opened).map_err(|_| bad_path("Could not inspect input file", name))?;
-        if stat.st_dev != directory.identity()?.st_dev {
+        if !directory.same_mount_at(name, &stat)? {
             return Err(bad_path("Input file crosses a mount boundary", name));
         }
         let mut bytes = Vec::new();
@@ -135,7 +135,12 @@ fn check_root(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()> {
     }
     for ancestor in path.ancestors() {
         let name = ancestor.file_name().and_then(|name| name.to_str());
-        if name.is_some_and(|name| local::folded(name) == ".enumeray") {
+        if name.is_some_and(|name| {
+            matches!(
+                local::folded(name).as_str(),
+                ".enumeray" | ".ssh" | ".git" | ".hg" | ".svn"
+            )
+        }) {
             return Err(Error::invalid(
                 "The input directory overlaps Enumeray state",
             ));

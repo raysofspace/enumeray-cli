@@ -318,6 +318,26 @@ impl Dir {
         map_fs(fs::fstat(&self.file))
     }
 
+    pub fn same_mount_at(&self, name: &str, observed: &fs::Stat) -> Result<bool> {
+        if self.identity()?.st_dev != observed.st_dev {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // A bind mount can retain the original device number.
+            let mask = fs::StatxFlags::MNT_ID;
+            let root = map_fs(fs::statx(&self.file, "", AtFlags::EMPTY_PATH, mask))?;
+            let entry = map_fs(fs::statx(&self.file, name, AtFlags::SYMLINK_NOFOLLOW, mask))?;
+            Ok((root.stx_mask & entry.stx_mask & mask.bits()) != 0
+                && root.stx_mnt_id == entry.stx_mnt_id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = name;
+            Ok(true)
+        }
+    }
+
     pub fn file(&self, name: &str) -> Result<File> {
         self.open_regular(name, OFlags::RDONLY)
     }

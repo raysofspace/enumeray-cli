@@ -82,7 +82,7 @@ impl SnapshotPlan {
         let stat = parent
             .stat(name)?
             .ok_or_else(|| path_error("Data entry disappeared", path))?;
-        if stat.st_dev != self.root.st_dev {
+        if stat.st_dev != self.root.st_dev || !parent.same_mount_at(name, &stat)? {
             return Err(path_error("Data entry crosses a mount boundary", path));
         }
         self.entries.insert(path.to_owned(), stat);
@@ -124,6 +124,10 @@ impl SnapshotPlan {
         self.entries.len()
     }
 
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
     pub fn freeze(&self, source: &Dir, target: &Dir, roots: &[String]) -> Result<Vec<Value>> {
         let mut entries = Vec::with_capacity(self.entries.len());
         for (path, before) in &self.entries {
@@ -138,7 +142,7 @@ impl SnapshotPlan {
             let read = from.file(name)?;
             let opened =
                 fstat(&read).map_err(|_| path_error("Could not check the opened file", path))?;
-            if !same_file(before, &opened) {
+            if !same_file(before, &opened) || !from.same_mount_at(name, &opened)? {
                 return Err(path_error("File changed before freezing", path));
             }
             let expected = before.st_size as u64;
@@ -249,14 +253,16 @@ pub fn directory_at(root: &Dir, path: &str, create: bool) -> Result<Dir> {
     let mut current = root.child(".")?;
     let device = current.identity()?.st_dev;
     for component in path.split('/').filter(|part| !part.is_empty()) {
-        current = if create {
+        let next = if create {
             current.ensure(component)?
         } else {
             current.child(component)?
         };
-        if current.identity()?.st_dev != device {
+        let observed = next.identity()?;
+        if observed.st_dev != device || !current.same_mount_at(component, &observed)? {
             return Err(Error::local("Data path crosses a mount boundary"));
         }
+        current = next;
     }
     Ok(current)
 }

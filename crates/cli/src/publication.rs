@@ -1,3 +1,4 @@
+use crate::data_tree::{self, SnapshotPlan};
 use crate::local::{self, Dir, canonical, decode, hash, portable, required_string, same_file};
 use crate::submission::copy_hashed;
 use crate::{Error, Result};
@@ -321,7 +322,7 @@ impl Inventory {
         let stat = root
             .stat(name)?
             .ok_or_else(|| Error::invalid("Declared source path does not exist"))?;
-        if stat.st_dev != self.root_identity.st_dev {
+        if stat.st_dev != self.root_identity.st_dev || !root.same_mount_at(name, &stat)? {
             return Err(Error::invalid("A source path crosses a mount"));
         }
         match (FileType::from_raw_mode(stat.st_mode), rest) {
@@ -814,34 +815,31 @@ pub fn smoke_fixture(root: &Dir, manifest: &Value) -> Result<Option<SmokeFixture
     }))
 }
 
-pub fn file_tree(root: &Dir, slots: &Value, parameters: bool) -> Result<Vec<String>> {
-    let names = root.names()?;
-    let root_device = root.identity()?.st_dev;
+pub fn file_tree(root: &Dir, slots: &Value, parameters: bool) -> Result<SnapshotPlan> {
+    let mut names = root.names()?;
+    if parameters {
+        names.retain(|name| name != "parameters.json");
+    }
     let slots = slots
         .as_object()
         .ok_or_else(|| Error::invalid("Expected declared file slots"))?;
-    let declared = names
-        .iter()
-        .all(|name| slots.contains_key(name) || parameters && name == "parameters.json");
     let required = slots
         .iter()
         .all(|(name, slot)| slot["required"] == false || names.contains(name));
-    if !declared || !required {
+    let plan = SnapshotPlan::inspect(root, &names)?;
+    if !required
+        || names.iter().any(|name| {
+            slots
+                .get(name)
+                .is_none_or(|slot| plan.kind(name) != Some(data_tree::declared_kind(slot)))
+        })
+        || plan.bytes > data_tree::MAX_TOTAL
+    {
         return Err(Error::invalid(
-            "A fixture has an undeclared file or is missing a required file",
+            "The fixture tree differs from its declared inputs or outputs",
         ));
     }
-    for name in &names {
-        let stat = root
-            .stat(name)?
-            .ok_or_else(|| Error::invalid("A fixture file is missing"))?;
-        if !local::regular(&stat) || stat.st_dev != root_device {
-            return Err(Error::invalid(
-                "Fixture entries must be regular files on the same filesystem",
-            ));
-        }
-    }
-    Ok(names)
+    Ok(plan)
 }
 
 #[cfg(test)]
