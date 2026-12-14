@@ -162,7 +162,7 @@ fn verify_tree(
     if preflight(Some(outputs), entries, deadline)?.len() != entries.len() {
         return Err(conflict());
     }
-    Ok(())
+    bound(root, outputs, "", outputs)
 }
 
 fn bound(root: &Dir, outputs: &Dir, parent: &str, folder: &Dir) -> Result<()> {
@@ -239,10 +239,13 @@ pub fn export(
             }
             pending.sync_all()?;
             bound(&destination, &outputs, parent, &folder)?;
-            if let Err(error) = scratch.install_file(&staging, &folder, name)
-                && !transfer::check_local(&folder, name, &blob(file)).map_err(|_| conflict())?
-            {
-                return Err(error);
+            if let Err(error) = scratch.install_file(&staging, &folder, name) {
+                if folder.stat(name)?.is_none() {
+                    return Err(error);
+                }
+                if !transfer::check_local(&folder, name, &blob(file)).map_err(|_| conflict())? {
+                    return Err(conflict());
+                }
             }
         }
         verify_tree(&destination, &outputs, &entries, None)?;
