@@ -915,8 +915,9 @@ fn prepare_execution<T>(
         ));
     }
     let staging = job.ensure_data_directory(".prepare")?;
-    let inputs = staging.ensure_data_directory("inputs")?;
+    let mut opened_inputs = None;
     let result = (|| {
+        let inputs = opened_inputs.insert(staging.ensure_data_directory("inputs")?);
         let effective = canonical(parameters)?;
         if inputs.stat("parameters.json")?.is_some() {
             if inputs.read_data("parameters.json", crate::parameters::MAX_BYTES)? != effective {
@@ -925,20 +926,48 @@ fn prepare_execution<T>(
         } else {
             inputs.write_new("parameters.json", &effective, Mode::RUSR)?;
         }
-        let captured = fill(&inputs)?;
+        let captured = fill(inputs)?;
         staging.mkdir("outputs")?;
         staging.mkdir("work")?;
-        let logs = staging.mkdir("logs")?;
+        let logs = staging.mkdir_data_directory("logs")?;
         logs.write_new("stdout", b"", PRIVATE)?;
         logs.write_new("stderr", b"", PRIVATE)?;
         staging.mkdir("state")?;
+        if !execution_bound(job, ".prepare", &staging, Some(inputs))? {
+            return Err(Error::local(
+                "The staging directory or its inputs changed before publication",
+            ));
+        }
         job.rename(".prepare", job, "execution")?;
+        if !execution_bound(job, "execution", &staging, Some(inputs))? {
+            return Err(Error::local(
+                "The execution directory or its inputs changed during publication",
+            ));
+        }
         Ok(captured)
     })();
-    if result.as_ref().is_err_and(|error| !error.retryable()) && job.stat(".prepare")?.is_some() {
+    if result.as_ref().is_err_and(|error| !error.retryable())
+        && execution_bound(job, ".prepare", &staging, opened_inputs.as_ref())?
+    {
         job.discard_tree(".prepare", &staging)?;
     }
     result
+}
+
+fn execution_bound(job: &Dir, name: &str, staging: &Dir, inputs: Option<&Dir>) -> Result<bool> {
+    let Ok(current) = directory_at(job, name) else {
+        return Ok(false);
+    };
+    if !staging.same_directory(&current)? {
+        return Ok(false);
+    }
+    if let Some(inputs) = inputs {
+        let Ok(current_inputs) = directory_at(&current, "inputs") else {
+            return Ok(false);
+        };
+        return inputs.same_directory(&current_inputs);
+    }
+    Ok(true)
 }
 
 struct LocalProgram<'a> {
@@ -1687,7 +1716,9 @@ fn publish_outputs(
             return Err(Error::corruption());
         }
         let staged = format!(".output-{}", local::unique());
-        let snapshot = job.mkdir(&staged).map_err(snapshot_pending)?;
+        let snapshot = job
+            .mkdir_data_directory(&staged)
+            .map_err(snapshot_pending)?;
         let captured = snapshot_outputs(release, job, &snapshot, assignment);
         if let Err(error) = captured {
             let _ = job.discard_tree(&staged, &snapshot);
@@ -1781,7 +1812,7 @@ fn snapshot_outputs(
         .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
     let cap = required_number(&assignment["run"], "max_output_bytes")?;
     let succeeded = assignment["run"]["state"] == "succeeded";
-    let target = snapshot.mkdir("bytes")?;
+    let target = snapshot.mkdir_data_directory("bytes")?;
     let execution = job.child("execution")?;
     let mut outputs = None;
     if job.same_mount_as(&execution)?
@@ -2039,6 +2070,72 @@ mod tests {
         let proc = root.child("proc").unwrap();
         assert!(open_entrypoint(&proc, "version").is_ok());
         assert!(open_entrypoint(&root, "proc/version").is_err());
+    }
+
+    #[test]
+    fn execution_preparation_preserves_replacement_directories() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let fixture = Dir::open(&parent, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        for name in [".prepare", "inputs"] {
+            let job = fixture
+                .mkdir(if name == "inputs" {
+                    "inputs"
+                } else {
+                    "staging"
+                })
+                .unwrap();
+            let replacement = job.mkdir("replacement").unwrap();
+            replacement
+                .write_new("untouched", b"sentinel", PRIVATE)
+                .unwrap();
+            let result = prepare_execution(&job, &json!({}), |_| {
+                let parent = if name == "inputs" {
+                    job.child(".prepare")?
+                } else {
+                    job.child(".")?
+                };
+                parent.rename(name, &parent, "displaced")?;
+                job.rename("replacement", &parent, name)?;
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert!(job.stat("execution").unwrap().is_none());
+            assert_eq!(replacement.names().unwrap(), ["untouched"]);
+            assert_eq!(replacement.read("untouched", 8).unwrap(), b"sentinel");
+        }
+        std::fs::remove_dir_all(&fixture.path).unwrap();
+    }
+
+    #[test]
+    fn execution_preparation_cleans_stale_input_entries_for_retry() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let fixture = Dir::open(&parent, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let target = fixture.mkdir("target").unwrap();
+        target.write_new("untouched", b"sentinel", PRIVATE).unwrap();
+        for name in ["file", "symlink"] {
+            let job = fixture.mkdir(name).unwrap();
+            let staging = job.mkdir(".prepare").unwrap();
+            if name == "file" {
+                staging.write_new("inputs", b"stale", PRIVATE).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&target.path, staging.path.join("inputs")).unwrap();
+            }
+            let failed = prepare_execution(&job, &json!({}), |_| -> Result<()> {
+                panic!("a stale entry must fail before filling inputs")
+            });
+            assert!(failed.is_err());
+            assert!(job.stat(".prepare").unwrap().is_none());
+            prepare_execution(&job, &json!({}), |_| Ok(())).unwrap();
+            assert!(job.stat("execution").unwrap().is_some());
+        }
+        assert_eq!(target.read("untouched", 8).unwrap(), b"sentinel");
+        std::fs::remove_dir_all(&fixture.path).unwrap();
     }
 
     #[test]

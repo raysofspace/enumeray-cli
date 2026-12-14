@@ -71,7 +71,7 @@ impl Release {
 
 pub fn stage(project: &Dir, releases: &Dir) -> Result<Release> {
     let name = format!(".stage-{}", local::unique());
-    let staging = releases.mkdir(&name)?;
+    let staging = releases.mkdir_data_directory(&name)?;
     let result = (|| {
         let prepared = load_release(project, Some(&staging))?;
         let installed = if releases.stat(&prepared.digest)?.is_some() {
@@ -334,7 +334,9 @@ impl Inventory {
                 if !same_file(&stat, &selected.identity()?) || !root.same_mount_as(&selected)? {
                     return Err(Error::local("A source directory changed while staging"));
                 }
-                let copy = target.map(|dir| dir.ensure(name)).transpose()?;
+                let copy = target
+                    .map(|dir| dir.ensure_data_directory(name))
+                    .transpose()?;
                 let nested = format!("{full}/");
                 if let Some(rest) = rest {
                     self.select(&selected, copy.as_ref(), &nested, rest)?;
@@ -451,7 +453,7 @@ impl Runtime {
         let name = format!("python{requested}");
         let runtime = if let Some(target) = target {
             let path = python_path(&name)?;
-            let private = target.mkdir(".enumeray")?;
+            let private = target.mkdir_data_directory(".enumeray")?;
             let image = PythonImage::open(&path, &private)?;
             let version = python_version(&image, &path, requested, &private)?;
             let identity =
@@ -465,7 +467,8 @@ impl Runtime {
             )?;
             Self::Python { path, identity }
         } else {
-            let saved = root.child(".enumeray")?.json("runtime.json")?;
+            let private = data_tree::directory_at(root, ".enumeray")?;
+            let saved = decode(&private.read_data("runtime.json", local::JSON_LIMIT)?)?;
             let path = PathBuf::from(required_string(&saved, "path")?);
             let identity = saved["identity"].clone();
             let portable = &identity;

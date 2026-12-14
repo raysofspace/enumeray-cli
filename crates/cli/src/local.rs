@@ -308,7 +308,14 @@ impl Dir {
     }
 
     pub(crate) fn ensure_data_directory(&self, name: &str) -> Result<Self> {
-        let opened = self.ensure(name)?;
+        self.check_data_directory(self.ensure(name)?)
+    }
+
+    pub(crate) fn mkdir_data_directory(&self, name: &str) -> Result<Self> {
+        self.check_data_directory(self.mkdir(name)?)
+    }
+
+    fn check_data_directory(&self, opened: Self) -> Result<Self> {
         if !self.same_mount_as(&opened)? {
             return Err(Error::local("Data path crosses a mount boundary"));
         }
