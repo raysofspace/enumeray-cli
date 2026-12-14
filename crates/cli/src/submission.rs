@@ -177,10 +177,49 @@ fn resume(
     let meta = open_metadata(workspace)?
         .ok_or_else(|| Error::local("No Enumeray workspace exists here"))?;
     verify_workspace(&meta, session)?;
-    let run = select(&workspace.child("runs")?, selector)?;
-    let _lock = run.lock("record.lock")?;
+    let (run, snapshot, loaded) = select(&workspace.child("runs")?, selector)?;
+    // The accepted snapshot supplies the receipt even when collection cannot take the lock.
+    let accepted_snapshot = (snapshot["phase"] == "accepted").then_some(loaded);
+    let initial_deadline = accepted_snapshot
+        .zip(wait.timeout)
+        .map(|(loaded, timeout)| loaded + timeout);
+    let _lock = if let Some(deadline) = initial_deadline {
+        verify_saved_record(&run, &snapshot, session)?;
+        let Some(lock) = run.lock_until("record.lock", deadline)? else {
+            return finish(
+                Ok(false),
+                &run,
+                &snapshot,
+                true,
+                wait.require_success,
+                output,
+            );
+        };
+        if Instant::now() >= deadline {
+            return finish(
+                Ok(false),
+                &run,
+                &snapshot,
+                true,
+                wait.require_success,
+                output,
+            );
+        }
+        lock
+    } else {
+        run.lock("record.lock")?
+    };
     let mut record = run.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
-    let accepted = (record["phase"] == "accepted").then(Instant::now);
+    if accepted_snapshot.is_some()
+        && ["phase", "receipt", "request", "idempotency_key"]
+            .iter()
+            .any(|key| snapshot[*key] != record[*key])
+    {
+        return Err(Error::corruption());
+    }
+    drop(snapshot);
+    let accepted =
+        (record["phase"] == "accepted").then(|| accepted_snapshot.unwrap_or_else(Instant::now));
     let deadline = accepted
         .zip(wait.timeout)
         .map(|(loaded, timeout)| loaded + timeout);
@@ -530,7 +569,7 @@ pub fn collect(
         .ok_or_else(|| Error::local("No Enumeray workspace exists here"))?;
     verify_workspace(&meta, session)?;
     let runs = workspace.child("runs")?;
-    let run = select(&runs, &options.selector)?;
+    let (run, _, _) = select(&runs, &options.selector)?;
     let _lock = run.lock("record.lock")?;
     let mut record = run.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
     verify_saved(&run, &record, session, None)?;
@@ -629,11 +668,12 @@ fn plan_collision(runs: &Dir, name: &str, local_id: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn select(runs: &Dir, selector: &str) -> Result<Dir> {
+fn select(runs: &Dir, selector: &str) -> Result<(Dir, Value, Instant)> {
     let mut found = None;
     for name in runs.names()? {
         let dir = runs.child(&name)?;
         let record = dir.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+        let loaded = Instant::now();
         if selector.eq_ignore_ascii_case(resolve_local_id(&record)?)
             || record["alias"]
                 .as_str()
@@ -642,7 +682,7 @@ fn select(runs: &Dir, selector: &str) -> Result<Dir> {
             if found.is_some() {
                 return Err(Error::invalid("Run selection is ambiguous"));
             }
-            found = Some(dir);
+            found = Some((dir, record, loaded));
         }
     }
     found.ok_or_else(|| Error::invalid("No matching run in this workspace"))
@@ -654,6 +694,11 @@ fn verify_saved(
     session: &Session,
     deadline: Option<Instant>,
 ) -> Result<()> {
+    verify_saved_record(run, record, session)?;
+    verify_frozen_inputs(run, record, deadline)
+}
+
+fn verify_saved_record(run: &Dir, record: &Value, session: &Session) -> Result<()> {
     required_id(record, "version_id")?;
     required_id(record, "idempotency_key")?;
     let id = resolve_local_id(record)?;
@@ -711,7 +756,7 @@ fn verify_saved(
         }
         _ => return Err(Error::corruption()),
     }
-    verify_frozen_inputs(run, record, deadline)
+    Ok(())
 }
 
 fn verify_frozen_inputs(run: &Dir, record: &Value, deadline: Option<Instant>) -> Result<()> {
@@ -994,6 +1039,32 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_lock_wait_expires_or_acquires_after_release() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let run = parent.mkdir(&local::unique()).unwrap();
+        let held = run.lock("record.lock").unwrap();
+        let deadline = Instant::now() + Duration::from_millis(60);
+        assert!(run.lock_until("record.lock", deadline).unwrap().is_none());
+        assert!(Instant::now() >= deadline);
+        assert!(run.lock("record.lock").is_err());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(40));
+                drop(held);
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert!(run.lock_until("record.lock", deadline).unwrap().is_some());
+        });
+        assert!(
+            run.lock_until("record.lock", Instant::now())
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir_all(&run.path).unwrap();
+    }
 
     #[test]
     fn pending_recheck_preserves_the_durable_verified_collection() {

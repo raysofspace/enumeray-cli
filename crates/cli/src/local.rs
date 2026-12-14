@@ -10,6 +10,8 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
@@ -534,6 +536,38 @@ impl Dir {
         fs::flock(&file, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::local("Another process is using this local state"))?;
         Ok(file)
+    }
+
+    pub(crate) fn lock_until(&self, name: &str, deadline: Instant) -> Result<Option<File>> {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let file = self.open_lock(name)?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            match fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let locked = map_fs(fs::fstat(&file))?;
+                    if !self
+                        .stat(name)?
+                        .is_some_and(|visible| same_file(&locked, &visible))
+                    {
+                        return Err(Error::local("The collection lock changed while waiting"));
+                    }
+                    return Ok(Some(file));
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    thread::sleep(remaining.min(Duration::from_millis(20)));
+                }
+                Err(error) => return map_fs(Err(error)),
+            }
+        }
     }
 
     pub fn sync(&self) -> Result<()> {
