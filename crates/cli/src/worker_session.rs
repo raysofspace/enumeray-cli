@@ -163,6 +163,8 @@ pub(crate) struct TransferAuthority {
 }
 
 impl TransferAuthority {
+    pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
     fn authority(&self) -> Result<MutexGuard<'_, Authority>> {
         self.state
             .lock()
@@ -173,7 +175,7 @@ impl TransferAuthority {
         self.authority()?.validity()
     }
 
-    pub(crate) fn check(&self) -> Result<()> {
+    fn check_flags(&self) -> Result<()> {
         if self.interrupted.load(Ordering::Acquire) {
             return Err(Error::new(130, "interrupted", "Sharing stopped"));
         }
@@ -184,7 +186,44 @@ impl TransferAuthority {
                 "The live worker lease could not be renewed",
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        self.check_flags()?;
         self.validity().map(|_| ())
+    }
+
+    pub(crate) fn bearer(&self) -> Result<String> {
+        self.check_flags()?;
+        let state = self.authority()?;
+        state.validity()?;
+        Ok(state.credential.token.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        token: &str,
+        live: Arc<AtomicBool>,
+        interrupted: Arc<AtomicBool>,
+    ) -> Self {
+        let valid = Validity::budget(Duration::from_secs(30));
+        Self {
+            state: Arc::new(Mutex::new(Authority {
+                credential: Credential {
+                    token: token.to_owned(),
+                    validity: valid,
+                },
+                lease: Some(valid),
+            })),
+            authority_live: live,
+            interrupted,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_fixture_bearer(&self, token: &str) {
+        self.authority().unwrap().credential.token = token.to_owned();
     }
 }
 
@@ -244,7 +283,17 @@ impl Worker {
             .transport
             .request(method, path, &state.credential.token)
             .lease(&self.lease)
-            .authorize_until(validity)
+            .authorize_until(validity))
+    }
+
+    pub(crate) fn transfer_authority(&self) -> &TransferAuthority {
+        &self.transfer
+    }
+
+    pub(crate) fn transfer_request(&self, method: Method, path: &str) -> Result<Request> {
+        self.transfer.check()?;
+        Ok(self
+            .request(method, path)?
             .for_worker(self.transfer.clone()))
     }
 
@@ -334,6 +383,11 @@ impl Worker {
 
     pub fn inspect(&self, path: &str) -> Result<Value> {
         self.request(Method::GET, path)?
+            .json_bounded(&[200], crate::data_tree::MAX_ASSIGNMENT_JSON_BYTES)
+    }
+
+    pub(crate) fn inspect_transfer(&self, path: &str) -> Result<Value> {
+        self.transfer_request(Method::GET, path)?
             .json_bounded(&[200], crate::data_tree::MAX_ASSIGNMENT_JSON_BYTES)
     }
 }

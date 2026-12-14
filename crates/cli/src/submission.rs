@@ -465,6 +465,7 @@ fn upload_inputs(session: &Session, run: &Dir, record: &mut Value) -> Result<()>
             frozen,
             &journal,
             expected_blob,
+            transfer::Retry::default(),
         )?;
         attached[index]["blob_id"] = json!(blob.id);
     }
@@ -781,12 +782,16 @@ fn wait_for_collection(
 ) -> Result<bool> {
     let run_id = required_id(&record["receipt"], "run_id")?.to_owned();
     let endpoint = format!("/runs/{run_id}");
+    let retry = transfer::Retry::collection(deadline);
     loop {
-        let mut request = session.request(Method::GET, &endpoint);
-        if let Some(deadline) = deadline {
-            request = request.collection_until(deadline);
-        }
-        match request.json_bounded(&[200], data_tree::MAX_OBSERVATION_JSON_BYTES) {
+        let observation = retry.run(|| {
+            let mut request = session.request(Method::GET, &endpoint);
+            if let Some(deadline) = deadline {
+                request = request.collection_until(deadline);
+            }
+            request.collection_observation(data_tree::MAX_OBSERVATION_JSON_BYTES)
+        });
+        match observation {
             Ok(observation) => merge(run, record, observation)?,
             Err(error) if transfer::deadline_reached(&error) => return Ok(false),
             Err(error) => return Err(error),

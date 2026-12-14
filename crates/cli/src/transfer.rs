@@ -1,5 +1,6 @@
 use crate::local::{self, Dir, required_number, required_string};
 use crate::net::{BulkResponse, Request, collection_remaining};
+use crate::worker_session::TransferAuthority;
 use crate::{Error, Result};
 use bytes::Bytes;
 use reqwest::{Method, header::HeaderMap};
@@ -18,6 +19,86 @@ const MAX_FILE_BYTES: u64 = 10_000 * PART_BYTES;
 const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
 
 type Requests<'a> = dyn Fn(Method, &str) -> Result<Request> + 'a;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Retry<'a> {
+    deadline: Option<Instant>,
+    authority: Option<&'a TransferAuthority>,
+}
+
+impl<'a> Retry<'a> {
+    pub(crate) fn collection(deadline: Option<Instant>) -> Self {
+        Self {
+            deadline,
+            authority: None,
+        }
+    }
+
+    pub(crate) fn worker(authority: &'a TransferAuthority) -> Self {
+        Self {
+            deadline: None,
+            authority: Some(authority),
+        }
+    }
+
+    fn check(self) -> Result<Option<Duration>> {
+        if let Some(authority) = self.authority {
+            authority.check()?;
+        }
+        self.deadline.map(collection_remaining).transpose()
+    }
+
+    pub(crate) fn pause(self, delay: Duration) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            let budget = self.check()?;
+            let left = delay.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Ok(());
+            }
+            let left = budget.map_or(left, |budget| left.min(budget));
+            thread::sleep(if self.authority.is_some() {
+                left.min(TransferAuthority::POLL_INTERVAL)
+            } else {
+                left
+            });
+        }
+    }
+
+    pub(crate) fn run<T>(self, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut failures = 0;
+        loop {
+            self.check()?;
+            match operation() {
+                Err(error) if error.retryable() && failures < 4 => {
+                    let ceiling = 250 * (1 << failures);
+                    let jitter = Uuid::new_v4().as_u128() % (ceiling + 1);
+                    let delay = Duration::from_millis(jitter as u64)
+                        .max(error.retry_after.unwrap_or_default());
+                    failures += 1;
+                    self.pause(delay)?;
+                }
+                Err(error) if error.retryable() => {
+                    self.check()?;
+                    return Err(error);
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+}
+
+struct UploadRequests<'a> {
+    request: &'a Requests<'a>,
+    retry: Retry<'a>,
+}
+
+impl UploadRequests<'_> {
+    fn send(&self, method: Method, path: &str) -> Result<Request> {
+        self.retry.check()?;
+        (self.request)(method, path)
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -137,7 +218,13 @@ pub(crate) fn upload(
     mut source: File,
     journal_dir: &Dir,
     expected_blob: Option<&str>,
+    retry: Retry<'_>,
 ) -> Result<UploadedBlob> {
+    retry.check()?;
+    let request = UploadRequests {
+        request: &request,
+        retry,
+    };
     let size = required_number(reservation, "size")?;
     let digest = required_string(reservation, "sha256")?;
     if !local::uuid(key) || size > MAX_FILE_BYTES || !valid_digest(digest) {
@@ -146,7 +233,7 @@ pub(crate) fn upload(
     if expected_blob.is_some() {
         let before = file_stat(&source)?;
         if source.metadata()?.len() != size
-            || hash_exact(&mut source, size, None)?.as_deref() != Some(digest)
+            || hash_exact(&mut source, size, retry)?.as_deref() != Some(digest)
             || !local::same_file(&before, &file_stat(&source)?)
         {
             return Err(Error::new(
@@ -211,6 +298,7 @@ pub(crate) fn upload(
     let receipts = format!("parts-{}.json", identity.upload_id);
     let mut offset = 0;
     for number in 1..=size.div_ceil(PART_BYTES) {
+        retry.check()?;
         let part_size = (size - offset).min(PART_BYTES);
         let mut bytes = vec![0; part_size as usize];
         source.read_exact(&mut bytes)?;
@@ -224,13 +312,15 @@ pub(crate) fn upload(
             let bytes = Bytes::from(bytes);
             let endpoint = format!("{path}/parts/{number}");
             let mut attempted = false;
-            retry(None, || {
+            retry.run(|| {
                 if attempted && inspect(&request, &identity, size, digest)?.acknowledged(&part)? {
                     return Ok(());
                 }
                 attempted = true;
                 let acknowledged: Part = read_as(
-                    request(Method::PUT, &endpoint)?.upload_part(bytes.clone(), &part.sha256)?,
+                    request
+                        .send(Method::PUT, &endpoint)?
+                        .upload_part(bytes.clone(), &part.sha256)?,
                 )?;
                 if acknowledged != part {
                     return Err(Error::corruption());
@@ -262,7 +352,7 @@ pub(crate) fn upload(
 }
 
 fn seal(
-    request: &Requests<'_>,
+    request: &UploadRequests<'_>,
     mut progress: Progress,
     identity: &UploadIdentity,
     confirmed: &[Part],
@@ -271,7 +361,7 @@ fn seal(
     let endpoint = format!("/uploads/{}/complete", identity.upload_id);
     let mut last_attempt = None;
     while progress.state != UploadState::Verified {
-        progress = retry(None, || {
+        progress = request.retry.run(|| {
             // Recover a lost completion reply before sending another one. Periodically
             // retry completion so an expired verifier claim can be recovered.
             if let Some(started) = last_attempt {
@@ -284,7 +374,8 @@ fn seal(
                 }
             }
             last_attempt = Some(Instant::now());
-            let current: Progress = read_as(request(Method::POST, &endpoint)?.json(&[200, 202])?)?;
+            let current: Progress =
+                read_as(request.send(Method::POST, &endpoint)?.json(&[200, 202])?)?;
             current.validate(size, &digest, Some(identity))?;
             if current.state == UploadState::Open {
                 return Err(Error::corruption());
@@ -295,14 +386,14 @@ fn seal(
             return Err(Error::corruption());
         }
         if progress.state == UploadState::Verifying {
-            thread::sleep(Duration::from_millis(250));
+            request.retry.pause(Duration::from_millis(250))?;
         }
     }
     Ok(())
 }
 
 fn open_upload(
-    request: &Requests<'_>,
+    request: &UploadRequests<'_>,
     journal: &mut UploadJournal,
     directory: &Dir,
     record: &str,
@@ -311,7 +402,10 @@ fn open_upload(
     expected_blob: Option<&str>,
 ) -> Result<Progress> {
     if let Some(identity) = journal.identity.clone() {
-        match retry(None, || inspect(request, &identity, size, digest)) {
+        match request
+            .retry
+            .run(|| inspect(request, &identity, size, digest))
+        {
             Err(error) if matches!(error.code.as_str(), "upload_expired" | "digest_mismatch") => {
                 journal.begin_restore(&identity);
                 directory.write_json(record, &json!(journal))?;
@@ -324,8 +418,9 @@ fn open_upload(
         reservation["restore_blob_id"] = json!(blob);
     }
     let reserve = |key: &str, body: &Value| {
-        retry(None, || {
-            request(Method::POST, "/uploads")?
+        request.retry.run(|| {
+            request
+                .send(Method::POST, "/uploads")?
                 .key(key)
                 .value(body)?
                 .json(&[201])
@@ -356,11 +451,13 @@ fn open_upload(
     journal.identity = Some(identity.clone());
     directory.write_json(record, &json!(journal))?;
     // The creation reply is replayed verbatim even after newer parts commit.
-    retry(None, || inspect(request, &identity, size, digest))
+    request
+        .retry
+        .run(|| inspect(request, &identity, size, digest))
 }
 
 fn inspect(
-    request: &Requests<'_>,
+    request: &UploadRequests<'_>,
     identity: &UploadIdentity,
     size: u64,
     digest: &str,
@@ -368,8 +465,11 @@ fn inspect(
     if !local::uuid(&identity.upload_id) || !local::uuid(&identity.blob_id) {
         return Err(Error::corruption());
     }
-    let progress: Progress =
-        read_as(request(Method::GET, &format!("/uploads/{}", identity.upload_id))?.json(&[200])?)?;
+    let progress: Progress = read_as(
+        request
+            .send(Method::GET, &format!("/uploads/{}", identity.upload_id))?
+            .json(&[200])?,
+    )?;
     progress.validate(size, digest, Some(identity))?;
     Ok(progress)
 }
@@ -459,7 +559,7 @@ impl DownloadJournal {
         Ok((journal, pending))
     }
 
-    fn recheck_ranges(&mut self, pending: &mut File, deadline: Option<Instant>) -> Result<bool> {
+    fn recheck_ranges(&mut self, pending: &mut File, retry: Retry<'_>) -> Result<bool> {
         if pending.metadata()?.len() > self.size {
             pending.set_len(self.size)?;
             pending.sync_all()?;
@@ -469,7 +569,7 @@ impl DownloadJournal {
             if let Some(digest) = saved {
                 let (start, length) = span(self.size, index);
                 pending.seek(SeekFrom::Start(start))?;
-                if hash_exact(pending, length, deadline)?.as_ref() != Some(digest) {
+                if hash_exact(pending, length, retry)?.as_ref() != Some(digest) {
                     *saved = None;
                     invalidated = true;
                 }
@@ -485,9 +585,10 @@ pub(crate) fn download(
     blob: Blob<'_>,
     destination: &Dir,
     name: &str,
-    deadline: Option<Instant>,
+    retry: Retry<'_>,
     recheck_parent: impl Fn() -> Result<()>,
 ) -> Result<()> {
+    retry.check()?;
     local::portable(name)?;
     if name.contains('/')
         || !local::uuid(blob.id)
@@ -514,7 +615,7 @@ pub(crate) fn download(
         return Err(Error::corruption());
     }
     if destination.stat(name)?.is_some() {
-        if !matches_local(destination, name, &blob, deadline)? {
+        if !matches_local(destination, name, &blob, retry)? {
             return Err(file_conflict());
         }
         recheck_parent()?;
@@ -530,7 +631,7 @@ pub(crate) fn download(
     }
     let (mut journal, mut pending) =
         DownloadJournal::open(scratch, &scope, &record, &blob, target)?;
-    if journal.recheck_ranges(&mut pending, deadline)? {
+    if journal.recheck_ranges(&mut pending, retry)? {
         scratch.write_json(&record, &json!(journal))?;
     }
 
@@ -539,13 +640,13 @@ pub(crate) fn download(
             continue;
         }
         let (start, length) = span(blob.size, index);
-        let digest = retry(deadline, || {
+        let digest = retry.run(|| {
             let mut get = request(Method::GET, &format!("/blobs/{}", blob.id))?;
             let range = (journal.ranges.len() > 1).then(|| (start, start + length - 1));
             if let Some((start, end)) = range {
                 get = get.range(start, end);
             }
-            if let Some(deadline) = deadline {
+            if let Some(deadline) = retry.deadline {
                 get = get.collection_until(deadline);
             }
             let response = get.download()?;
@@ -553,7 +654,7 @@ pub(crate) fn download(
                 range.map(|(start, end)| format!("bytes {start}-{end}/{}", blob.size));
             verify_headers(&response, length, blob.digest, content_range.as_deref())?;
             pending.seek(SeekFrom::Start(start))?;
-            fetch(response, &mut pending, length, deadline)
+            fetch(response, &mut pending, length, retry)
         })?;
         pending.sync_all()?;
         journal.ranges[index] = Some(digest);
@@ -562,7 +663,7 @@ pub(crate) fn download(
 
     let verified = file_stat(&pending)?;
     pending.rewind()?;
-    let actual = hash_exact(&mut pending, blob.size, deadline)?;
+    let actual = hash_exact(&mut pending, blob.size, retry)?;
     if !local::same_file(&verified, &file_stat(&pending)?)
         || !scratch
             .stat(&journal.temporary)?
@@ -577,13 +678,13 @@ pub(crate) fn download(
         scratch.sync()?;
         return Err(Error::corruption());
     }
-    remaining(deadline)?;
+    retry.check()?;
     recheck_parent()?;
     if !scratch.is_bound_to(&scope, scratch_name)? || !scope.same_mount_as(scratch)? {
         return Err(Error::corruption());
     }
     if !scratch.install_file(&journal.temporary, destination, name)? {
-        if !matches_local(destination, name, &blob, deadline)? {
+        if !matches_local(destination, name, &blob, retry)? {
             return Err(file_conflict());
         }
         recheck_parent()?;
@@ -640,13 +741,13 @@ fn fetch(
     mut response: BulkResponse,
     target: &mut File,
     length: u64,
-    deadline: Option<Instant>,
+    retry: Retry<'_>,
 ) -> Result<String> {
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     let mut unread = length;
     while unread > 0 {
-        remaining(deadline)?;
+        retry.check()?;
         let step = (buffer.len() as u64).min(unread) as usize;
         let read = response.read_into(&mut buffer[..step])?;
         if read == 0 {
@@ -656,7 +757,7 @@ fn fetch(
         hash.update(&buffer[..read]);
         unread -= read as u64;
     }
-    remaining(deadline)?;
+    retry.check()?;
     if response.read_into(&mut [0])? != 0 {
         return Err(Error::corruption());
     }
@@ -673,23 +774,18 @@ pub(crate) fn check_local_until(
     blob: &Blob<'_>,
     deadline: Option<Instant>,
 ) -> Result<bool> {
-    matches_local(root, name, blob, deadline)
+    matches_local(root, name, blob, Retry::collection(deadline))
 }
 
-fn matches_local(
-    root: &Dir,
-    name: &str,
-    blob: &Blob<'_>,
-    deadline: Option<Instant>,
-) -> Result<bool> {
-    remaining(deadline)?;
+fn matches_local(root: &Dir, name: &str, blob: &Blob<'_>, retry: Retry<'_>) -> Result<bool> {
+    retry.check()?;
     let mut file = root.data_file(name).map_err(|_| file_conflict())?;
     let before = file_stat(&file)?;
     if file.metadata()?.len() != blob.size {
         return Ok(false);
     }
-    let checksum = hash_exact(&mut file, blob.size, deadline)?;
-    remaining(deadline)?;
+    let checksum = hash_exact(&mut file, blob.size, retry)?;
+    retry.check()?;
     Ok(checksum.as_deref() == Some(blob.digest)
         && local::same_file(&before, &file_stat(&file)?)
         && root
@@ -697,12 +793,12 @@ fn matches_local(
             .is_some_and(|current| local::same_file(&before, &current)))
 }
 
-fn hash_exact(source: &mut File, length: u64, deadline: Option<Instant>) -> Result<Option<String>> {
+fn hash_exact(source: &mut File, length: u64, retry: Retry<'_>) -> Result<Option<String>> {
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     let mut unread = length;
     while unread > 0 {
-        remaining(deadline)?;
+        retry.check()?;
         let step = (buffer.len() as u64).min(unread) as usize;
         let read = source.read(&mut buffer[..step])?;
         if read == 0 {
@@ -739,39 +835,105 @@ fn file_conflict() -> Error {
     )
 }
 
-fn remaining(deadline: Option<Instant>) -> Result<Option<Duration>> {
-    deadline.map(collection_remaining).transpose()
-}
-
 pub(crate) fn deadline_reached(error: &Error) -> bool {
     error.code == "collection_deadline"
-}
-
-fn retry<T>(deadline: Option<Instant>, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut failures = 0;
-    loop {
-        remaining(deadline)?;
-        match operation() {
-            Err(error) if error.retryable() && failures < 4 => {
-                let ceiling = 250 * (1 << failures);
-                let jitter = Uuid::new_v4().as_u128() % (ceiling + 1);
-                let delay =
-                    Duration::from_millis(jitter as u64).max(error.retry_after.unwrap_or_default());
-                failures += 1;
-                thread::sleep(remaining(deadline)?.map_or(delay, |left| left.min(delay)));
-            }
-            Err(error) if error.retryable() => {
-                remaining(deadline)?;
-                return Err(error);
-            }
-            outcome => return outcome,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    fn unavailable(delay: Duration) -> Error {
+        let mut error = Error::network();
+        error.retry_after = Some(delay);
+        error
+    }
+
+    #[test]
+    fn a_live_worker_retry_honors_the_retry_after_delay() {
+        let guard = TransferAuthority::fixture(
+            "fixture",
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let retry = Retry::worker(&guard);
+        let delay = Duration::from_millis(275);
+        let start = Instant::now();
+        let mut attempts = 0;
+        retry
+            .run(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(unavailable(delay));
+                }
+                assert!(start.elapsed() >= delay);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn a_worker_retry_stops_waiting_on_interrupt_or_authority_loss() {
+        for interrupt in [false, true] {
+            let live = Arc::new(AtomicBool::new(true));
+            let interrupted = Arc::new(AtomicBool::new(false));
+            let guard =
+                TransferAuthority::fixture("fixture", Arc::clone(&live), Arc::clone(&interrupted));
+            let (attempted, entered) = mpsc::sync_channel(0);
+            thread::scope(|scope| {
+                let retry = scope.spawn(|| {
+                    let mut attempts = 0;
+                    let result: Result<()> = Retry::worker(&guard).run(|| {
+                        attempts += 1;
+                        if attempts == 1 {
+                            attempted.send(()).unwrap();
+                        }
+                        Err(unavailable(Duration::from_secs(5)))
+                    });
+                    assert_eq!(attempts, 1);
+                    result.unwrap_err()
+                });
+                entered.recv_timeout(Duration::from_secs(2)).unwrap();
+                thread::sleep(Duration::from_millis(25));
+                let stopped = Instant::now();
+                if interrupt {
+                    interrupted.store(true, Ordering::Release);
+                } else {
+                    live.store(false, Ordering::Release);
+                }
+                let error = retry.join().unwrap();
+                assert!(stopped.elapsed() < Duration::from_secs(2));
+                assert_eq!(
+                    error.code,
+                    if interrupt {
+                        "interrupted"
+                    } else {
+                        "stale_lease"
+                    }
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_collection_deadline_stops_retry_after_without_another_attempt() {
+        let start = Instant::now();
+        let retry = Retry::collection(Some(start + Duration::from_millis(100)));
+        let mut attempts = 0;
+        let result: Result<()> = retry.run(|| {
+            attempts += 1;
+            Err(unavailable(Duration::from_secs(5)))
+        });
+        assert!(deadline_reached(&result.unwrap_err()));
+        assert_eq!(attempts, 1);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn prepared_upload_checks_the_file_before_reserving() {
@@ -788,6 +950,7 @@ mod tests {
             scratch.data_file("frozen").unwrap(),
             &scratch,
             Some(&local::unique()),
+            Retry::default(),
         );
         assert_eq!(result.err().unwrap().code, "integrity_error");
         assert!(

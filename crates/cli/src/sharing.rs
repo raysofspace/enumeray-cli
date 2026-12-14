@@ -615,7 +615,7 @@ impl ExecutionContext<'_> {
                     let folder = directory_at(inputs, parent)?;
                     if let Some(file) = &entry.file {
                         transfer::download(
-                            |method, path| self.worker.request(method, path),
+                            |method, path| self.worker.transfer_request(method, path),
                             &scratch,
                             Blob {
                                 id: file.blob.expect("validated blob ID"),
@@ -624,7 +624,7 @@ impl ExecutionContext<'_> {
                             },
                             &folder,
                             name,
-                            None,
+                            transfer::Retry::worker(self.worker.transfer_authority()),
                             || {
                                 if !same_directory(&folder, &directory_at(inputs, parent)?)? {
                                     return Err(Error::local("Worker input destination changed"));
@@ -783,7 +783,7 @@ impl ExecutionContext<'_> {
             self.worker.validity()?;
             let outcome = (|| {
                 if retry {
-                    let fresh = self.worker.inspect(endpoint)?;
+                    let fresh = self.worker.inspect_transfer(endpoint)?;
                     check_same_assignment(&current, &fresh)?;
                     current = fresh;
                 }
@@ -803,16 +803,7 @@ impl ExecutionContext<'_> {
                     let jitter = Uuid::new_v4().as_u128() % (delay.as_millis() + 1);
                     let wait = Duration::from_millis(jitter as u64)
                         .max(error.retry_after.unwrap_or_default());
-                    let start = Instant::now();
-                    while start.elapsed() < wait
-                        && self.authority.load(Ordering::Acquire)
-                        && !self.interrupted.load(Ordering::Acquire)
-                    {
-                        thread::sleep(
-                            wait.saturating_sub(start.elapsed())
-                                .min(Duration::from_millis(250)),
-                        );
-                    }
+                    transfer::Retry::worker(self.worker.transfer_authority()).pause(wait)?;
                     delay = (delay * 2).min(Duration::from_secs(10));
                     retry = true;
                 }
@@ -1577,7 +1568,7 @@ fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir)
                 continue;
             }
             let response = worker
-                .request(Method::PUT, &format!("{endpoint}/logs"))?
+                .transfer_request(Method::PUT, &format!("{endpoint}/logs"))?
                 .value(&json!({"items": [record], "close": false}))?
                 .json(&[200])?;
             if response["next_offset"] != offset {
@@ -1591,7 +1582,7 @@ fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir)
         return Err(Error::local("Saved logs are behind the service log offset"));
     }
     let response = worker
-        .request(Method::PUT, &format!("{endpoint}/logs"))?
+        .transfer_request(Method::PUT, &format!("{endpoint}/logs"))?
         .value(&json!({"items": [], "close": true}))?
         .json(&[200])?;
     if response["closed"] != true || response["next_offset"] != offset {
@@ -1635,7 +1626,7 @@ fn settle_result(
     }
     let finalized = loop {
         let error = match worker
-            .request(Method::PUT, &format!("{endpoint}/result"))?
+            .transfer_request(Method::PUT, &format!("{endpoint}/result"))?
             .value(&result)?
             .json_bounded(&[200], data_tree::MAX_INVENTORY_JSON_BYTES)
         {
@@ -1643,7 +1634,7 @@ fn settle_result(
             Err(error) if !error.rejects_operation() || error.code == "blob_conflict" => error,
             Err(error) => return Err(error),
         };
-        let current = worker.inspect(endpoint)?;
+        let current = worker.inspect_transfer(endpoint)?;
         check_same_assignment(assignment, &current)?;
         let committed = &current["run"]["result"];
         if !committed.is_null() {
@@ -1764,12 +1755,13 @@ fn publish_outputs(
         };
         let source = directory_at(&bytes, parent)?.data_file(name)?;
         let blob = transfer::upload(
-            |method, path| worker.request(method, path),
+            |method, path| worker.transfer_request(method, path),
             &key,
             &reservation,
             source,
             &uploads,
             expected_blob,
+            transfer::Retry::worker(worker.transfer_authority()),
         )?;
         restored |= blob.restored;
         pairs.push((index, blob.id));

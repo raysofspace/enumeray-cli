@@ -8,7 +8,7 @@ use bytes::Bytes;
 use reqwest::blocking::{Client as HttpClient, Response};
 use reqwest::{
     Method, StatusCode, Url,
-    header::{HeaderMap, RETRY_AFTER},
+    header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER},
     redirect::Policy,
 };
 use serde::Deserialize;
@@ -298,7 +298,7 @@ impl Request {
             .header("Content-Type", "application/octet-stream");
         let deadline = self.collection_deadline;
         let response = self.send_bulk(&[200], Some(bytes))?;
-        let body = read_bulk_json(response);
+        let body = read_bulk_json(response, JSON_LIMIT);
         check_collection_deadline(deadline)?;
         body
     }
@@ -350,6 +350,31 @@ impl Request {
         if let Some(authority) = self.authority {
             authority.check()?;
         }
+        if let Some(worker) = self.worker {
+            worker.check()?;
+            let retry = self.builder.try_clone().ok_or_else(Error::network)?;
+            let response = send(self.builder)?;
+            if status(&response) == StatusCode::UNAUTHORIZED {
+                let (client, request) = retry.build_split();
+                let mut request = request.map_err(|_| Error::network())?;
+                let mut updated = HeaderValue::try_from(format!("Bearer {}", worker.bearer()?))
+                    .map_err(|_| Error::local("The worker credential has invalid framing"))?;
+                if request
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .is_some_and(|sent| sent != &updated)
+                {
+                    updated.set_sensitive(true);
+                    request.headers_mut().insert(AUTHORIZATION, updated);
+                    drop(response);
+                    worker.check()?;
+                    return send(reqwest::blocking::RequestBuilder::from_parts(
+                        client, request,
+                    ));
+                }
+            }
+            return Ok(response);
+        }
         if let Some(user) = self.user {
             let stopped = AtomicBool::new(false);
             let auth_deadline = || match collection {
@@ -386,6 +411,14 @@ impl Request {
         self.send_bulk(&[200, 206], None)
     }
 
+    pub(crate) fn collection_observation(self, max: usize) -> Result<Value> {
+        let deadline = self.collection_deadline;
+        let response = self.send_bulk(&[200], None)?;
+        let body = read_bulk_json(response, max);
+        check_collection_deadline(deadline)?;
+        body
+    }
+
     fn send_bulk(self, statuses: &[u16], bytes: Option<Bytes>) -> Result<BulkResponse> {
         let deadline = self.collection_deadline;
         let transport = self.bulk.clone();
@@ -402,11 +435,19 @@ impl Request {
             return Ok(response);
         }
         let retry_after = retry_after(response.headers());
-        let body = read_bulk_json(response).unwrap_or(Value::Null);
+        let body = read_bulk_json(response, JSON_LIMIT);
         check_collection_deadline(deadline)?;
         if let Some(worker) = worker {
             worker.check()?;
         }
+        let body = match body {
+            Ok(body) => body,
+            Err(error) if error.status == 2 => Value::Null,
+            Err(mut error) => {
+                error.retry_after = retry_after;
+                return Err(error);
+            }
+        };
         let mut error = Error::service(status.as_u16(), &body["error"]);
         error.retry_after = retry_after;
         Err(error)
@@ -488,12 +529,12 @@ fn read_json_bounded(response: Response, max: usize) -> Result<Value> {
     decode(&body)
 }
 
-fn read_bulk_json(mut response: BulkResponse) -> Result<Value> {
+fn read_bulk_json(mut response: BulkResponse, max: usize) -> Result<Value> {
     let mut body = Vec::new();
     let mut buffer = [0; 8 * 1024];
-    while body.len() <= JSON_LIMIT {
-        let max = buffer.len().min(JSON_LIMIT + 1 - body.len());
-        let read = response.read_into(&mut buffer[..max])?;
+    while body.len() <= max {
+        let next = buffer.len().min(max + 1 - body.len());
+        let read = response.read_into(&mut buffer[..next])?;
         if read == 0 {
             return decode(&body);
         }
@@ -522,6 +563,65 @@ pub fn with_cursor(path: &str, cursor: &str) -> Result<String> {
 mod tests {
     use super::*;
     use reqwest::header::HeaderValue;
+
+    #[test]
+    fn a_rotated_worker_bearer_replays_the_same_transfer_once() {
+        use std::cell::Cell;
+
+        for rotated in [false, true] {
+            let worker = TransferAuthority::fixture(
+                "initial",
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let original = serde_json::json!({"size": 7, "sha256": "fixture"});
+            let encoded = canonical(&original).unwrap();
+            let request = Request {
+                builder: HttpClient::new()
+                    .post("https://example.invalid/api/v2/uploads")
+                    .bearer_auth("initial"),
+                bulk: bulk::Transport::new(Vec::new()).unwrap(),
+                worker: Some(worker.clone()),
+                authority: None,
+                collection_deadline: None,
+                user: None,
+            }
+            .lease("original-lease")
+            .key("original-key")
+            .value(&original)
+            .unwrap();
+            let attempts = Cell::new(0);
+            let status = request
+                .send_authorized(
+                    false,
+                    |builder| {
+                        let request = builder.build().unwrap();
+                        let attempt = attempts.get();
+                        attempts.set(attempt + 1);
+                        assert_eq!(request.headers().get_all(AUTHORIZATION).iter().count(), 1);
+                        assert_eq!(
+                            request.headers()[AUTHORIZATION],
+                            if attempt == 0 {
+                                "Bearer initial"
+                            } else {
+                                "Bearer replacement"
+                            }
+                        );
+                        assert_eq!(request.headers()["x-lease-id"], "original-lease");
+                        assert_eq!(request.headers()["idempotency-key"], "original-key");
+                        assert_eq!(request.body().unwrap().as_bytes(), Some(encoded.as_slice()));
+                        if attempt == 0 && rotated {
+                            worker.replace_fixture_bearer("replacement");
+                        }
+                        Ok(StatusCode::UNAUTHORIZED)
+                    },
+                    |status| *status,
+                )
+                .unwrap();
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(attempts.get(), if rotated { 2 } else { 1 });
+        }
+    }
 
     #[test]
     fn preflight_denial_preserves_request_id_without_rejecting_the_operation() {

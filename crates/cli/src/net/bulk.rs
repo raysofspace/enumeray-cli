@@ -19,7 +19,6 @@ use tokio::time::timeout_at;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const AUTHORITY_POLL: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub(super) struct Transport {
@@ -116,7 +115,7 @@ impl Limits {
             let idle = last_progress() + self.idle;
             let mut end = self.deadline.map_or(idle, |limit| idle.min(limit));
             if self.worker.is_some() {
-                end = end.min(Instant::now() + AUTHORITY_POLL);
+                end = end.min(Instant::now() + TransferAuthority::POLL_INTERVAL);
             }
             let result = timeout_at(end.into(), &mut operation).await;
             self.check()?;
@@ -209,6 +208,8 @@ fn runtime() -> Result<&'static Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::Request as ClientRequest;
+    use crate::transfer::Retry;
     use reqwest::Method;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -219,6 +220,17 @@ mod tests {
         Transport {
             client: Client::builder().no_proxy().http1_only().build().unwrap(),
             idle,
+        }
+    }
+
+    fn observation(url: &str, transport: &Transport) -> ClientRequest {
+        ClientRequest {
+            builder: reqwest::blocking::Client::new().get(url),
+            bulk: transport.clone(),
+            worker: None,
+            authority: None,
+            collection_deadline: None,
+            user: None,
         }
     }
 
@@ -383,6 +395,61 @@ mod tests {
                 assert!(result.unwrap_err().retryable());
                 assert!(start.elapsed() < Duration::from_secs(2));
                 release.send(()).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn collection_observation_retries_a_transient_response() {
+        serve(
+            |mut request, headers| {
+                assert!(headers.starts_with("GET / HTTP/1.1\r\n"));
+                let pressure = b"{\"error\":{\"code\":\"unavailable\",\"retryable\":true}}";
+                write!(request.get_mut(), "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: {}\r\n\r\n", pressure.len()).unwrap();
+                request.get_mut().write_all(pressure).unwrap();
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert_eq!(line, "GET / HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let queued = b"{\"state\":\"queued\"}";
+                write!(
+                    request.get_mut(),
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    queued.len()
+                )
+                .unwrap();
+                request.get_mut().write_all(queued).unwrap();
+            },
+            |url| {
+                let transport = loopback(Duration::from_secs(2));
+                let observed = Retry::default()
+                    .run(|| observation(&url, &transport).collection_observation(1024))
+                    .unwrap();
+                assert_eq!(observed["state"], "queued");
+            },
+        );
+    }
+
+    #[test]
+    fn incomplete_error_envelope_preserves_transport_retry_and_retry_after() {
+        serve(
+            |mut request, _| {
+                request.get_mut().write_all(b"HTTP/1.1 409 Conflict\r\nRetry-After: 2\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{").unwrap();
+            },
+            |url| {
+                let transfer = loopback(Duration::from_secs(2));
+                let error = observation(&url, &transfer)
+                    .collection_observation(1024)
+                    .unwrap_err();
+                assert_eq!(error.code, "network_error");
+                assert!(error.retryable());
+                assert_eq!(error.retry_after, Some(Duration::from_secs(2)));
             },
         );
     }

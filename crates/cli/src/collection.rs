@@ -81,7 +81,7 @@ pub fn install(
                 blob(file),
                 &folder,
                 name,
-                deadline,
+                transfer::Retry::collection(deadline),
                 || bound(run, &outputs, parent, &folder),
             )?;
         } else {
