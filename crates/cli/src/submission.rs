@@ -523,26 +523,16 @@ fn workspace_binding(session: &Session, share: &str) -> Value {
 }
 
 fn submit_prepared(session: &Session, run: &Dir, record: &mut Value, key: &str) -> Result<()> {
-    let mut attempts = 0;
-    let receipt = loop {
-        attempts += 1;
-        match session
-            .request(Method::POST, "/runs")
-            .key(key)
-            .value(&record["request"])?
-            .json(&[201])
-        {
-            Ok(receipt) => break receipt,
-            Err(error)
-                if error.retryable()
-                    && attempts < 3
-                    && !matches!(error.code.as_str(), "share_offline" | "queue_full") =>
-            {
-                thread::sleep(Duration::from_millis(200));
-            }
-            Err(error) => return Err(error),
-        }
-    };
+    let receipt = transfer::Retry::default().run_if(
+        || {
+            session
+                .request(Method::POST, "/runs")
+                .key(key)
+                .value(&record["request"])?
+                .json(&[201])
+        },
+        |error| !matches!(error.code.as_str(), "share_offline" | "queue_full"),
+    )?;
     required_id(&receipt, "run_id")?;
     required_string(&receipt, "accepted_at")?;
     if receipt["share"] != record["share"]

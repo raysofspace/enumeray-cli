@@ -65,12 +65,22 @@ impl<'a> Retry<'a> {
         }
     }
 
-    pub(crate) fn run<T>(self, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    pub(crate) fn run<T>(self, operation: impl FnMut() -> Result<T>) -> Result<T> {
+        self.run_if(operation, |_| true)
+    }
+
+    pub(crate) fn run_if<T>(
+        self,
+        mut operation: impl FnMut() -> Result<T>,
+        should_retry: impl Fn(&Error) -> bool,
+    ) -> Result<T> {
         let mut failures = 0;
         loop {
             self.check()?;
             match operation() {
-                Err(error) if error.retryable() => self.after_failure(&mut failures, error)?,
+                Err(error) if error.retryable() && should_retry(&error) => {
+                    self.after_failure(&mut failures, error)?;
+                }
                 outcome => return outcome,
             }
         }
