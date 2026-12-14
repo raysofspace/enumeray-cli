@@ -1,4 +1,4 @@
-use crate::auth::{Active, Deployment};
+use crate::auth::{Active, Deadline, Deployment};
 use crate::local::{Dir, JSON_LIMIT, canonical, decode};
 use crate::worker_session::Validity;
 use crate::{Error, Result};
@@ -14,10 +14,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs};
 
 const KEYRING_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,7 +109,7 @@ impl Session {
     }
 
     pub fn verify(&self) -> Result<()> {
-        self.verify_until(Validity::budget(Duration::from_secs(30)))
+        self.verify_until(Validity::budget(REQUEST_TIMEOUT))
     }
 
     pub fn verify_until(&self, deadline: Validity) -> Result<()> {
@@ -116,6 +117,14 @@ impl Session {
             .request(Method::GET, "/me")
             .authorize_until(deadline)
             .timeout(deadline.remaining()?)
+            .json(&[200])?;
+        self.active.confirm_account(&account)
+    }
+
+    pub(crate) fn verify_collection(&self, deadline: Instant) -> Result<()> {
+        let account = self
+            .request(Method::GET, "/me")
+            .collection_until(deadline)
             .json(&[200])?;
         self.active.confirm_account(&account)
     }
@@ -193,7 +202,7 @@ impl Transport {
             .redirect(Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30));
+            .timeout(REQUEST_TIMEOUT);
         if let Some(path) = env::var_os("SSL_CERT_FILE") {
             let pem = fs::read(path)
                 .map_err(|_| Error::local("Could not read the configured system trust bundle"))?;
@@ -220,6 +229,7 @@ impl Transport {
         Request {
             builder: self.builder(method, path).bearer_auth(token),
             authority: None,
+            collection_deadline: None,
             user: None,
         }
     }
@@ -228,6 +238,7 @@ impl Transport {
         Request {
             builder: self.builder(method, path),
             authority: None,
+            collection_deadline: None,
             user: Some(user),
         }
     }
@@ -236,6 +247,7 @@ impl Transport {
 pub struct Request {
     builder: reqwest::blocking::RequestBuilder,
     authority: Option<Validity>,
+    collection_deadline: Option<Instant>,
     user: Option<Arc<Active>>,
 }
 
@@ -282,55 +294,67 @@ impl Request {
         self
     }
 
-    pub(crate) fn bound(mut self, duration: Duration) -> Self {
-        let deadline = Validity::budget(duration);
-        self.authority = Some(
-            self.authority
-                .map_or(deadline, |current| current.earliest(deadline)),
-        );
-        self.timeout(duration)
+    pub(crate) fn collection_until(mut self, deadline: Instant) -> Self {
+        self.collection_deadline = Some(deadline);
+        self
     }
 
-    pub fn send(self, statuses: &[u16]) -> Result<Response> {
+    fn send_response(self) -> Result<Response> {
+        let collection = self.collection_deadline;
+        collection.map(collection_remaining).transpose()?;
+        let send = |builder: reqwest::blocking::RequestBuilder| {
+            let builder = if let Some(deadline) = collection {
+                builder.timeout(collection_remaining(deadline)?.min(REQUEST_TIMEOUT))
+            } else {
+                builder
+            };
+            builder.send().map_err(|_| Error::network())
+        };
         if let Some(authority) = self.authority {
             authority.check()?;
         }
-        let response = if let Some(user) = self.user {
+        if let Some(user) = self.user {
             let stopped = AtomicBool::new(false);
-            let deadline = self
-                .authority
-                .unwrap_or_else(|| Validity::budget(Duration::from_secs(30)));
+            let deadline = if let Some(end) = collection {
+                Deadline::Monotonic(end.min(Instant::now() + REQUEST_TIMEOUT))
+            } else {
+                Deadline::Authority(
+                    self.authority
+                        .unwrap_or_else(|| Validity::budget(REQUEST_TIMEOUT)),
+                )
+            };
             let access = user
                 .bearer(None, deadline, &stopped)
                 .map_err(Error::before_operation)?;
             let first = self.builder.try_clone().ok_or_else(Error::network)?;
-            deadline.check()?;
-            let response = first
-                .bearer_auth(&access)
-                .send()
-                .map_err(|_| Error::network())?;
+            deadline.remaining()?;
+            let response = send(first.bearer_auth(&access))?;
             if response.status().as_u16() == 401 {
                 drop(response);
+                collection.map(collection_remaining).transpose()?;
                 let renewed = user
                     .bearer(Some(&access), deadline, &stopped)
                     .map_err(Error::before_operation)?;
-                deadline.check()?;
-                self.builder
-                    .bearer_auth(renewed)
-                    .send()
-                    .map_err(|_| Error::network())?
-            } else {
-                response
+                deadline.remaining()?;
+                return send(self.builder.bearer_auth(renewed));
             }
-        } else {
-            self.builder.send().map_err(|_| Error::network())?
-        };
+            return Ok(response);
+        }
+        send(self.builder)
+    }
+
+    pub fn send(self, statuses: &[u16]) -> Result<Response> {
+        let collection = self.collection_deadline;
+        let response = self.send_response();
+        collection.map(collection_remaining).transpose()?;
+        let response = response?;
         let status = response.status().as_u16();
         if statuses.contains(&status) {
             return Ok(response);
         }
         let retry_after = retry_after(response.headers());
         let body = read_json(response).unwrap_or(Value::Null);
+        collection.map(collection_remaining).transpose()?;
         let mut error = Error::service(status, &body["error"]);
         error.retry_after = retry_after;
         Err(error)
@@ -341,8 +365,24 @@ impl Request {
     }
 
     pub fn json_bounded(self, statuses: &[u16], max: usize) -> Result<Value> {
-        read_json_bounded(self.send(statuses)?, max)
+        let collection = self.collection_deadline;
+        let body = read_json_bounded(self.send(statuses)?, max);
+        collection.map(collection_remaining).transpose()?;
+        body
     }
+}
+
+pub(crate) fn collection_remaining(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| {
+            Error::new(
+                3,
+                "collection_deadline",
+                "The collection wait budget has expired",
+            )
+        })
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
@@ -409,6 +449,56 @@ mod tests {
         );
         assert!(expiry.rejects_operation());
         assert!(!Error::network().rejects_operation());
+    }
+
+    #[test]
+    fn collection_deadline_applies_to_the_response_body() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (headers, received) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{")
+                    .unwrap();
+                headers.send(()).unwrap();
+                let _ = blocked.recv_timeout(Duration::from_secs(2));
+            });
+            let start = Instant::now();
+            let request = Request {
+                builder: HttpClient::builder().no_proxy().build().unwrap().get(url),
+                authority: None,
+                collection_deadline: None,
+                user: None,
+            };
+            let result = request
+                .collection_until(start + Duration::from_millis(500))
+                .json(&[200]);
+            let elapsed = start.elapsed();
+            release.send(()).unwrap();
+            assert!(received.try_recv().is_ok());
+            assert!(elapsed < Duration::from_secs(2));
+            let error = result.unwrap_err();
+            assert_eq!(error.code, "collection_deadline");
+            assert_eq!(error.status, 3);
+        });
     }
 
     #[test]

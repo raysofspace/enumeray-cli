@@ -1,5 +1,5 @@
+use crate::auth::Deadline;
 use crate::local::{self, Dir};
-use crate::worker_session::Validity;
 use crate::{Error, Result};
 use rustix::fs::{self, FlockOperation};
 use rustix::io::Errno;
@@ -18,14 +18,14 @@ pub(crate) fn unavailable() -> Error {
     )
 }
 
-fn remaining(deadline: Validity, stopped: &AtomicBool) -> Result<Duration> {
+fn remaining(deadline: Deadline, stopped: &AtomicBool) -> Result<Duration> {
     if stopped.load(Ordering::Acquire) {
         return Err(unavailable());
     }
     deadline.remaining().map_err(|_| unavailable())
 }
 
-pub(crate) fn lock(origin: &str, deadline: Validity, stopped: &AtomicBool) -> Result<File> {
+pub(crate) fn lock(origin: &str, deadline: Deadline, stopped: &AtomicBool) -> Result<File> {
     #[cfg(target_os = "linux")]
     let temporary = Path::new("/tmp");
     #[cfg(target_os = "macos")]
@@ -67,7 +67,7 @@ mod platform {
 
     pub(crate) fn lookup(
         origin: &str,
-        deadline: Validity,
+        deadline: Deadline,
         stopped: &AtomicBool,
     ) -> Result<Option<Vec<u8>>> {
         let mut command = Command::new("secret-tool");
@@ -78,7 +78,7 @@ mod platform {
     pub(crate) fn save(
         origin: &str,
         bytes: &[u8],
-        deadline: Validity,
+        deadline: Deadline,
         stopped: &AtomicBool,
     ) -> Result<()> {
         let mut command = Command::new("secret-tool");
@@ -94,7 +94,7 @@ mod platform {
         Ok(())
     }
 
-    pub(crate) fn clear(origin: &str, deadline: Validity, stopped: &AtomicBool) -> Result<()> {
+    pub(crate) fn clear(origin: &str, deadline: Deadline, stopped: &AtomicBool) -> Result<()> {
         let mut command = Command::new("secret-tool");
         command.args(["clear", "service", SERVICE, "origin", origin]);
         run(&mut command, None, deadline, stopped)?.ok_or_else(unavailable)?;
@@ -104,7 +104,7 @@ mod platform {
     fn run(
         command: &mut Command,
         input: Option<&[u8]>,
-        deadline: Validity,
+        deadline: Deadline,
         stopped: &AtomicBool,
     ) -> Result<Option<Vec<u8>>> {
         remaining(deadline, stopped)?;
@@ -151,7 +151,7 @@ mod platform {
     fn exchange(
         child: &mut Child,
         mut input: &[u8],
-        deadline: Validity,
+        deadline: Deadline,
         stopped: &AtomicBool,
     ) -> Result<Option<Vec<u8>>> {
         let mut stdin = child.stdin.take();
@@ -206,7 +206,7 @@ mod platform {
         let result = run(
             &mut blocked,
             None,
-            Validity::budget(Duration::from_millis(50)),
+            Deadline::Monotonic(std::time::Instant::now() + Duration::from_millis(50)),
             &AtomicBool::new(false),
         );
         assert!(result.is_err());
@@ -225,7 +225,7 @@ mod platform {
 
     pub(crate) fn lookup(
         origin: &str,
-        deadline: Validity,
+        deadline: Deadline,
         stopped: &AtomicBool,
     ) -> Result<Option<Vec<u8>>> {
         let origin = origin.to_owned();
@@ -250,13 +250,13 @@ mod platform {
     pub(crate) fn save(
         origin: &str,
         bytes: &[u8],
-        _deadline: Validity,
+        _deadline: Deadline,
         _stopped: &AtomicBool,
     ) -> Result<()> {
         passwords::set_generic_password(SERVICE, origin, bytes).map_err(|_| unavailable())
     }
 
-    pub(crate) fn clear(origin: &str, _deadline: Validity, _stopped: &AtomicBool) -> Result<()> {
+    pub(crate) fn clear(origin: &str, _deadline: Deadline, _stopped: &AtomicBool) -> Result<()> {
         passwords::delete_generic_password(SERVICE, origin).map_err(|_| unavailable())
     }
 }

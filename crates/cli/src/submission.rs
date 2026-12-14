@@ -2,7 +2,7 @@ use crate::collection;
 use crate::data_tree::{self, Kind, SnapshotPlan, directory_at, split};
 use crate::input;
 use crate::local::{self, Dir, canonical, required_id, required_number, required_string};
-use crate::net::Session;
+use crate::net::{Session, collection_remaining};
 use crate::transfer::{self, Blob};
 use crate::{Error, Output, Result};
 use reqwest::Method;
@@ -147,7 +147,8 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
         }
         return Err(error.with_details(Value::Object(data)));
     }
-    finish_submission(session, &run, &mut record, options.wait, output)
+    let accepted = Instant::now();
+    finish_submission(session, &run, &mut record, options.wait, accepted, output)
 }
 
 fn finish_submission(
@@ -155,6 +156,7 @@ fn finish_submission(
     run: &Dir,
     record: &mut Value,
     wait: Wait,
+    accepted: Instant,
     output: &Output,
 ) -> Result<u8> {
     if !wait.enabled {
@@ -164,7 +166,8 @@ fn finish_submission(
         )?;
         return Ok(0);
     }
-    let collection = wait_for_collection(session, run, record, true, wait.timeout, None);
+    let deadline = wait.timeout.map(|timeout| accepted + timeout);
+    let collection = wait_for_collection(session, run, record, true, deadline, None);
     finish(collection, run, record, true, wait.require_success, output)
 }
 
@@ -181,8 +184,18 @@ fn resume(
     let run = select(&workspace.child("runs")?, selector)?;
     let _lock = run.lock("record.lock")?;
     let mut record = run.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+    let accepted = (record["phase"] == "accepted").then(Instant::now);
     verify_saved(&run, &record, session)?;
-    session.verify()?;
+    let verified = match accepted.zip(wait.timeout) {
+        Some((loaded, timeout)) => session.verify_collection(loaded + timeout),
+        None => session.verify(),
+    };
+    match verified {
+        Err(error) if transfer::deadline_reached(&error) => {
+            return finish(Ok(false), &run, &record, true, wait.require_success, output);
+        }
+        result => result?,
+    }
     let key = required_id(&record, "idempotency_key")?.to_owned();
     let admission = (|| {
         match record["phase"].as_str() {
@@ -226,7 +239,8 @@ fn resume(
         }
         return Err(error.with_details(Value::Object(data)));
     }
-    finish_submission(session, &run, &mut record, wait, output)
+    let accepted = accepted.unwrap_or_else(Instant::now);
+    finish_submission(session, &run, &mut record, wait, accepted, output)
 }
 
 pub fn init(session: &Session, path: &Path, share: &str, output: &Output) -> Result<u8> {
@@ -754,36 +768,25 @@ fn wait_for_collection(
     run: &Dir,
     record: &mut Value,
     wait: bool,
-    timeout: Option<Duration>,
+    deadline: Option<Instant>,
     selected: Option<&str>,
 ) -> Result<bool> {
-    let start = Instant::now();
     let run_id = required_id(&record["receipt"], "run_id")?.to_owned();
     let endpoint = format!("/runs/{run_id}");
     loop {
         let mut request = session.request(Method::GET, &endpoint);
-        if let Some(timeout) = timeout {
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return Ok(false);
-            }
-            request = request.timeout(remaining.min(Duration::from_secs(30)));
+        if let Some(deadline) = deadline {
+            request = request.collection_until(deadline);
         }
         match request.json_bounded(&[200], data_tree::MAX_OBSERVATION_JSON_BYTES) {
             Ok(observation) => merge(run, record, observation)?,
-            Err(error)
-                if error.retryable() && timeout.is_some_and(|limit| start.elapsed() >= limit) =>
-            {
-                return Ok(false);
-            }
+            Err(error) if transfer::deadline_reached(&error) => return Ok(false),
             Err(error) => return Err(error),
         }
         if terminal(&record["observation"]["state"]) && !record["observation"]["result"].is_null() {
-            let remaining = timeout.map(|limit| limit.saturating_sub(start.elapsed()));
-            if remaining.is_some_and(|time| time.is_zero()) {
+            if deadline.is_some_and(|end| collection_remaining(end).is_err()) {
                 return Ok(false);
             }
-            let deadline = remaining.and_then(|time| Instant::now().checked_add(time));
             match collection::install(
                 session,
                 run,
@@ -823,8 +826,9 @@ fn wait_for_collection(
         if !wait {
             return Ok(false);
         }
-        thread::sleep(timeout.map_or(Duration::from_millis(200), |limit| {
-            Duration::from_millis(200).min(limit.saturating_sub(start.elapsed()))
+        let pause = Duration::from_millis(200);
+        thread::sleep(deadline.map_or(pause, |end| {
+            pause.min(end.saturating_duration_since(Instant::now()))
         }));
     }
 }

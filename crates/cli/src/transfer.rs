@@ -1,5 +1,5 @@
 use crate::local::{self, Dir, required_number, required_string};
-use crate::net::Request;
+use crate::net::{Request, collection_remaining};
 use crate::{Error, Result};
 use reqwest::{Method, blocking::Response, header::HeaderMap};
 use rustix::fs::{self, Mode};
@@ -560,8 +560,8 @@ pub(crate) fn download(
             if let Some((start, end)) = range {
                 get = get.range(start, end);
             }
-            if let Some(remaining) = remaining(deadline)? {
-                get = get.bound(remaining.min(Duration::from_secs(30)));
+            if let Some(deadline) = deadline {
+                get = get.collection_until(deadline);
             }
             let response = get.send(&[200, 206])?;
             let content_range =
@@ -673,6 +673,7 @@ fn fetch(
         hash.update(&buffer[..read]);
         unread -= read as u64;
     }
+    remaining(deadline)?;
     if response.read(&mut [0]).map_err(|_| Error::network())? != 0 {
         return Err(Error::corruption());
     }
@@ -754,18 +755,7 @@ fn file_conflict() -> Error {
 }
 
 fn remaining(deadline: Option<Instant>) -> Result<Option<Duration>> {
-    deadline
-        .map(
-            |deadline| match deadline.saturating_duration_since(Instant::now()) {
-                duration if !duration.is_zero() => Ok(duration),
-                _ => Err(Error::new(
-                    3,
-                    "collection_deadline",
-                    "The collection wait budget has expired",
-                )),
-            },
-        )
-        .transpose()
+    deadline.map(collection_remaining).transpose()
 }
 
 pub(crate) fn deadline_reached(error: &Error) -> bool {
