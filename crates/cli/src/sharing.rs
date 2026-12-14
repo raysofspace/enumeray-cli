@@ -1739,18 +1739,18 @@ fn publish_outputs(
         let (parent, name) = split(entry.path);
         let reservation = json!({"target": {"kind": "output", "run_id": run, "assignment_id": assigned},
                                  "size": file.size, "sha256": file.digest});
-        let name = output_upload_name(slots, entry.path)?;
+        let key_name = output_upload_name(slots, entry.path)?;
         let expected_blob = prepared
             .map(|manifest| required_id(&manifest["entries"][index], "blob_id"))
             .transpose()?;
         let key = if expected_blob.is_some() {
-            let saved = uploads.json(&name)?;
+            let saved = uploads.json(&key_name)?;
             if saved["request"] != reservation {
                 return Err(Error::corruption());
             }
             required_id(&saved, "idempotency_key")?.to_owned()
         } else {
-            saved_key(&uploads, &name, &reservation)?
+            saved_key(&uploads, &key_name, &reservation)?
         };
         let source = directory_at(&bytes, parent)?.data_file(name)?;
         let blob = transfer::upload(
