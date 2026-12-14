@@ -303,6 +303,14 @@ impl Dir {
         self.child(name)
     }
 
+    pub(crate) fn ensure_data_directory(&self, name: &str) -> Result<Self> {
+        let opened = self.ensure(name)?;
+        if !self.same_mount_as(&opened)? {
+            return Err(Error::local("Data path crosses a mount boundary"));
+        }
+        Ok(opened)
+    }
+
     pub fn stat(&self, name: impl AsRef<OsStr>) -> Result<Option<fs::Stat>> {
         match fs::statat(&self.file, name.as_ref(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(Some(stat)),
@@ -450,7 +458,11 @@ impl Dir {
     }
 
     pub fn append_file(&self, name: &str) -> Result<File> {
-        self.open_regular(name, OFlags::WRONLY | OFlags::APPEND)
+        let file = self.open_regular(name, OFlags::WRONLY | OFlags::APPEND)?;
+        if !self.same_data_mount(&file)? {
+            return Err(Error::invalid("Data file crosses a mount boundary"));
+        }
+        Ok(file)
     }
 
     pub(crate) fn update_file(&self, name: &str) -> Result<File> {

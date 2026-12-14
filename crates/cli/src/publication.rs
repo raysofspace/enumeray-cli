@@ -30,7 +30,7 @@ impl Release {
                 "The saved staged release has an invalid digest",
             ));
         }
-        let dir = releases.child(digest)?;
+        let dir = data_tree::directory_at(releases, digest)?;
         let prepared = load_release(&dir, None)?;
         if prepared.digest != digest {
             return Err(Error::local(
@@ -75,7 +75,7 @@ pub fn stage(project: &Dir, releases: &Dir) -> Result<Release> {
     let result = (|| {
         let prepared = load_release(project, Some(&staging))?;
         let installed = if releases.stat(&prepared.digest)?.is_some() {
-            let existing = releases.child(&prepared.digest)?;
+            let existing = data_tree::directory_at(releases, &prepared.digest)?;
             let saved = load_release(&existing, None)?;
             if saved.digest != prepared.digest || saved.runtime != prepared.runtime {
                 return Err(Error::local("An existing release failed verification"));
@@ -83,7 +83,7 @@ pub fn stage(project: &Dir, releases: &Dir) -> Result<Release> {
             existing
         } else {
             releases.rename(&name, releases, &prepared.digest)?;
-            releases.child(&prepared.digest)?
+            data_tree::directory_at(releases, &prepared.digest)?
         };
         Ok(Release {
             dir: installed,
@@ -112,7 +112,7 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
     let before = root
         .stat("publication.json")?
         .ok_or_else(|| Error::invalid("Missing publication.json"))?;
-    let original = root.read("publication.json", local::JSON_LIMIT)?;
+    let original = root.read_data("publication.json", local::JSON_LIMIT)?;
     let manifest = decode(&original)?;
     let (source, entrypoint) = validate(&manifest)?;
     let runtime = Runtime::load(root, target, &manifest)?;
@@ -131,7 +131,8 @@ fn load_release(root: &Dir, target: Option<&Dir>) -> Result<Prepared> {
     let after = root
         .stat("publication.json")?
         .ok_or_else(|| Error::local("The publication changed during staging"))?;
-    if !same_file(&before, &after) || root.read("publication.json", local::JSON_LIMIT)? != original
+    if !same_file(&before, &after)
+        || root.read_data("publication.json", local::JSON_LIMIT)? != original
     {
         return Err(Error::local("The publication changed during staging"));
     }

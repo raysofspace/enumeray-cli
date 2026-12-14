@@ -788,7 +788,7 @@ impl ExecutionContext<'_> {
                     current = fresh;
                 }
                 if current["run"]["logs_closed"] != true {
-                    let logs = job.child("execution")?.child("logs")?;
+                    let logs = directory_at(job, "execution/logs")?;
                     publish_logs(self.worker, endpoint, &current, &logs)?;
                 }
                 settle_result(self.worker, self.release, job, endpoint, &current)
@@ -914,9 +914,9 @@ fn prepare_execution<T>(
             "Execution directory already exists without a launch record",
         ));
     }
-    let staging = job.ensure(".prepare")?;
+    let staging = job.ensure_data_directory(".prepare")?;
+    let inputs = staging.ensure_data_directory("inputs")?;
     let result = (|| {
-        let inputs = staging.ensure("inputs")?;
         let effective = canonical(parameters)?;
         if inputs.stat("parameters.json")?.is_some() {
             if inputs.read_data("parameters.json", crate::parameters::MAX_BYTES)? != effective {
@@ -956,16 +956,19 @@ impl LocalProgram<'_> {
     fn spawn(&mut self) -> Result<Child> {
         let job = Dir::open(&self.job.path, false)?;
         let release = Dir::open(&self.release.dir.path, false)?;
+        let tree = directory_at(&job, "execution")?;
         if !same_directory(&job, self.job)?
+            || !self.job.same_mount_as(&job)?
             || !same_directory(&release, &self.release.dir)?
+            || !self.release.dir.same_mount_as(&release)?
             || !local::same_file(
                 &self.entry_identity,
                 &entrypoint_identity(&open_entrypoint(&release, &self.release.entrypoint)?)?,
             )
-            || !self.tree.is_bound_to(&job, "execution")?
-            || !self.inputs.is_bound_to(self.tree, "inputs")?
-            || !self.outputs.is_bound_to(self.tree, "outputs")?
-            || !self.work.is_bound_to(self.tree, "work")?
+            || !same_directory(self.tree, &tree)?
+            || !same_directory(&self.inputs, &directory_at(&tree, "inputs")?)?
+            || !same_directory(&self.outputs, &directory_at(&tree, "outputs")?)?
+            || !same_directory(&self.work, &directory_at(&tree, "work")?)?
         {
             return Err(Error::local(
                 "The verified execution or staged release paths changed before launch",
@@ -985,16 +988,8 @@ fn same_directory(left: &Dir, right: &Dir) -> Result<bool> {
 }
 
 fn open_entrypoint(root: &Dir, entrypoint: &str) -> Result<File> {
-    if let Some((parent, name)) = entrypoint.rsplit_once('/') {
-        let mut components = parent.split('/');
-        let mut dir = root.child(components.next().unwrap_or_default())?;
-        for component in components {
-            dir = dir.child(component)?;
-        }
-        dir.file(name)
-    } else {
-        root.file(entrypoint)
-    }
+    let (parent, name) = split(entrypoint);
+    directory_at(root, parent)?.data_file(name)
 }
 
 fn entrypoint_identity(file: &File) -> Result<Stat> {
@@ -1026,10 +1021,10 @@ fn local_program<'a>(
     id: &str,
 ) -> Result<LocalProgram<'a>> {
     let entry_identity = verified_entrypoint(release)?;
-    let inputs = tree.child("inputs")?;
-    let outputs = tree.child("outputs")?;
-    let work = tree.child("work")?;
-    let logs = tree.child("logs")?;
+    let inputs = directory_at(tree, "inputs")?;
+    let outputs = directory_at(tree, "outputs")?;
+    let work = directory_at(tree, "work")?;
+    let logs = directory_at(tree, "logs")?;
     let stdout = logs.append_file("stdout")?;
     let stderr = logs.append_file("stderr")?;
     let mut program = release
@@ -1132,7 +1127,7 @@ fn smoke_trial(
         fixture_inputs.freeze(&fixture.inputs, inputs, &names)?;
         Ok(())
     })?;
-    let tree = job.child("execution")?;
+    let tree = directory_at(&job, "execution")?;
     let mut launch = local_program(release, &job, &tree, id)?;
     worker.validity()?.check()?;
     if interrupted.load(Ordering::Acquire) {
@@ -1174,10 +1169,10 @@ fn smoke_trial(
         check()?;
         let mut child = launch.spawn()?;
         wait_for_trial(&mut child, &check)?;
-        let logs = tree.child("logs")?;
-        logs.file("stdout")?.sync_all()?;
-        logs.file("stderr")?.sync_all()?;
-        let outputs = tree.child("outputs")?;
+        let logs = directory_at(&tree, "logs")?;
+        logs.data_file("stdout")?.sync_all()?;
+        logs.data_file("stderr")?.sync_all()?;
+        let outputs = directory_at(&tree, "outputs")?;
         compare_smoke_outputs(
             &fixture.expected,
             &outputs,
@@ -1458,15 +1453,13 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
             "The launch intent identifies a different staged entrypoint",
         ));
     }
-    let tree = job.child("execution")?;
-    let logs = tree.child("logs")?;
+    let tree = directory_at(&job, "execution")?;
+    let logs = directory_at(&tree, "logs")?;
     let mut launch = local_program(&release, &job, &tree, &id)?;
     let assignment = job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
     if assignment["assignment_id"] != journal["assignment_id"]
         || assignment["digest"] != digest
         || assignment["run"]["run_id"] != id
-        || !job.same_mount_as(&tree)?
-        || !tree.same_mount_as(&launch.inputs)?
     {
         return Err(Error::corruption());
     }
@@ -1517,8 +1510,8 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
             journal["started_at"] = Value::Null;
         }
     }
-    logs.file("stdout")?.sync_all()?;
-    logs.file("stderr")?.sync_all()?;
+    logs.data_file("stdout")?.sync_all()?;
+    logs.data_file("stderr")?.sync_all()?;
     journal["finished_at"] = json!(local::now()?);
     job.write_json("launch.json", &journal)
 }
@@ -1555,7 +1548,7 @@ fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir)
     let mut offset = 0u64;
     let skip = required_number(assignment, "next_offset")?;
     for stream in ["stdout", "stderr"] {
-        let mut file = logs.file(stream)?;
+        let mut file = logs.data_file(stream)?;
         let mut bytes = vec![0; 65_536];
         loop {
             let size = file.read(&mut bytes)?;
@@ -1689,9 +1682,7 @@ fn publish_outputs(
     assignment: &Value,
     prepared: Option<&Value>,
 ) -> Result<(Value, bool)> {
-    let snapshot = if job.stat("output-snapshot")?.is_some() {
-        job.child("output-snapshot")?
-    } else {
+    if job.stat("output-snapshot")?.is_none() {
         if prepared.is_some() {
             return Err(Error::corruption());
         }
@@ -1704,10 +1695,11 @@ fn publish_outputs(
         }
         job.rename(&staged, job, "output-snapshot")
             .map_err(snapshot_pending)?;
-        job.child("output-snapshot")?
-    };
+    }
+    let snapshot = directory_at(job, "output-snapshot")?;
+    let bytes = directory_at(&snapshot, "bytes")?;
     let mut result =
-        snapshot.json_bounded("inventory.json", data_tree::MAX_INVENTORY_JSON_BYTES)?;
+        local::decode(&snapshot.read_data("inventory.json", data_tree::MAX_INVENTORY_JSON_BYTES)?)?;
     let inventory = data_tree::inventory(&result["entries"], false)?;
     if let Some(prepared) = prepared {
         let expected = data_tree::inventory(&prepared["entries"], true)?;
@@ -1722,11 +1714,10 @@ fn publish_outputs(
             return Err(Error::corruption());
         }
     }
-    let bytes = snapshot.child("bytes")?;
     let uploads = if prepared.is_some() {
-        job.child("uploads")?
+        directory_at(job, "uploads")?
     } else {
-        job.ensure("uploads")?
+        job.ensure_data_directory("uploads")?
     };
     let slots = release.manifest["outputs"]
         .as_object()
@@ -2039,6 +2030,15 @@ mod tests {
         assert!(wait_for_trial(&mut leader, &check).is_ok());
         assert!(trial_group_settled(group).unwrap());
         std::fs::remove_dir_all(&home.path).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn staged_entrypoint_cannot_cross_the_release_root_mount() {
+        let root = Dir::open(Path::new("/"), false).unwrap();
+        let proc = root.child("proc").unwrap();
+        assert!(open_entrypoint(&proc, "version").is_ok());
+        assert!(open_entrypoint(&root, "proc/version").is_err());
     }
 
     #[test]
