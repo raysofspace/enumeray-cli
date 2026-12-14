@@ -1708,6 +1708,23 @@ fn output_upload_name(slots: &serde_json::Map<String, Value>, path: &str) -> Res
     Ok(format!("{index}.json"))
 }
 
+fn freeze_output_snapshot(job: &Dir, capture: impl FnOnce(&Dir) -> Result<()>) -> Result<Dir> {
+    let staged = format!(".output-{}", local::unique());
+    let snapshot = job
+        .mkdir_data_directory(&staged)
+        .map_err(snapshot_pending)?;
+    let result = (|| {
+        capture(&snapshot).map_err(snapshot_pending)?;
+        job.install_owned_directory(&staged, &snapshot, job, "output-snapshot")
+            .map_err(snapshot_pending)?
+            .ok_or_else(|| Error::local("An output snapshot appeared while staging results"))
+    })();
+    if result.is_err() {
+        let _ = job.discard_staged_directory(&staged, &snapshot);
+    }
+    result
+}
+
 fn publish_outputs(
     worker: &Worker,
     release: &Release,
@@ -1715,23 +1732,16 @@ fn publish_outputs(
     assignment: &Value,
     prepared: Option<&Value>,
 ) -> Result<(Value, bool)> {
-    if job.stat("output-snapshot")?.is_none() {
+    let snapshot = if job.stat("output-snapshot")?.is_none() {
         if prepared.is_some() {
             return Err(Error::corruption());
         }
-        let staged = format!(".output-{}", local::unique());
-        let snapshot = job
-            .mkdir_data_directory(&staged)
-            .map_err(snapshot_pending)?;
-        let captured = snapshot_outputs(release, job, &snapshot, assignment);
-        if let Err(error) = captured {
-            let _ = job.discard_tree(&staged, &snapshot);
-            return Err(snapshot_pending(error));
-        }
-        job.rename(&staged, job, "output-snapshot")
-            .map_err(snapshot_pending)?;
-    }
-    let snapshot = directory_at(job, "output-snapshot")?;
+        freeze_output_snapshot(job, |snapshot| {
+            snapshot_outputs(release, job, snapshot, assignment)
+        })?
+    } else {
+        directory_at(job, "output-snapshot")?
+    };
     let bytes = directory_at(&snapshot, "bytes")?;
     let mut result =
         local::decode(&snapshot.read_data("inventory.json", data_tree::MAX_INVENTORY_JSON_BYTES)?)?;
@@ -1838,6 +1848,51 @@ fn snapshot_outputs(
 mod tests {
     use super::*;
     use crate::local::hash;
+
+    #[test]
+    fn output_snapshot_rejects_replaced_staging_directory() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let replacement = job.mkdir("replacement").unwrap();
+        replacement
+            .write_new("untouched", b"sentinel", PRIVATE)
+            .unwrap();
+        let result = freeze_output_snapshot(&job, |staging| {
+            let name = staging.path.file_name().unwrap().to_str().unwrap();
+            staging.write_new("owned", b"captured", PRIVATE)?;
+            job.rename(name, &job, "displaced")?;
+            job.rename("replacement", &job, name)
+        });
+        assert!(result.is_err());
+        assert!(job.stat("output-snapshot").unwrap().is_none());
+        assert_eq!(replacement.names().unwrap(), ["untouched"]);
+        assert_eq!(replacement.read("untouched", 8).unwrap(), b"sentinel");
+        std::fs::remove_dir_all(&job.path).unwrap();
+    }
+
+    #[test]
+    fn output_snapshot_does_not_replace_an_existing_directory() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let mut existing = None;
+        let result = freeze_output_snapshot(&job, |staging| {
+            staging.write_new("owned", b"captured", PRIVATE)?;
+            existing = Some(job.mkdir("output-snapshot")?);
+            Ok(())
+        });
+        assert!(result.is_err());
+        let published = job.child("output-snapshot").unwrap();
+        assert!(published.same_directory(&existing.unwrap()).unwrap());
+        assert!(published.names().unwrap().is_empty());
+        assert_eq!(job.names().unwrap(), ["output-snapshot"]);
+        std::fs::remove_dir_all(&job.path).unwrap();
+    }
 
     #[test]
     fn optional_outputs_keep_legacy_declaration_keys() {

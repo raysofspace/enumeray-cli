@@ -706,6 +706,43 @@ impl Dir {
         Ok(true)
     }
 
+    pub(crate) fn install_owned_directory(
+        &self,
+        staging: &str,
+        owned: &Self,
+        target: &Self,
+        name: &str,
+    ) -> Result<Option<Self>> {
+        let opened = self.open_owned_directory(staging, owned)?;
+        if !self.install_exclusive(staging, target, name)? {
+            return Ok(None);
+        }
+        target.open_owned_directory(name, &opened).map(Some)
+    }
+
+    pub(crate) fn open_owned_directory(&self, name: &str, owned: &Self) -> Result<Self> {
+        let opened = self.child(name)?;
+        if !owned.same_directory(&opened)?
+            || !self.same_mount_as(&opened)?
+            || !owned.same_mount_as(&opened)?
+        {
+            return Err(Error::new(
+                1,
+                "integrity_error",
+                "The directory no longer matches the staged directory",
+            ));
+        }
+        Ok(opened)
+    }
+
+    pub(crate) fn discard_staged_directory(&self, name: &str, owned: &Self) -> Result<()> {
+        if self.stat(name)?.is_some() {
+            let opened = self.open_owned_directory(name, owned)?;
+            self.discard_tree(name, &opened)?;
+        }
+        Ok(())
+    }
+
     pub fn remove_file(&self, name: &str) -> Result<()> {
         map_fs(fs::unlinkat(&self.file, name, AtFlags::empty()))
     }

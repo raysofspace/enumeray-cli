@@ -74,17 +74,18 @@ pub fn stage(project: &Dir, releases: &Dir) -> Result<Release> {
     let staging = releases.mkdir_data_directory(&name)?;
     let result = (|| {
         let prepared = load_release(project, Some(&staging))?;
-        let installed = if releases.stat(&prepared.digest)?.is_some() {
-            let existing = data_tree::directory_at(releases, &prepared.digest)?;
-            let saved = load_release(&existing, None)?;
-            if saved.digest != prepared.digest || saved.runtime != prepared.runtime {
-                return Err(Error::local("An existing release failed verification"));
-            }
-            existing
-        } else {
-            releases.rename(&name, releases, &prepared.digest)?;
-            data_tree::directory_at(releases, &prepared.digest)?
-        };
+        let installed =
+            match releases.install_owned_directory(&name, &staging, releases, &prepared.digest)? {
+                Some(installed) => installed,
+                None => {
+                    let existing = data_tree::directory_at(releases, &prepared.digest)?;
+                    let saved = load_release(&existing, None)?;
+                    if saved.digest != prepared.digest || saved.runtime != prepared.runtime {
+                        return Err(Error::local("An existing release failed verification"));
+                    }
+                    releases.open_owned_directory(&prepared.digest, &existing)?
+                }
+            };
         Ok(Release {
             dir: installed,
             digest: prepared.digest,
@@ -94,9 +95,7 @@ pub fn stage(project: &Dir, releases: &Dir) -> Result<Release> {
             runtime: prepared.runtime,
         })
     })();
-    if releases.stat(&name)?.is_some() {
-        releases.discard_tree(&name, &staging)?;
-    }
+    releases.discard_staged_directory(&name, &staging)?;
     result
 }
 
@@ -846,6 +845,38 @@ pub fn file_tree(root: &Dir, slots: &Value, parameters: bool) -> Result<Snapshot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_reuses_only_a_verified_existing_digest() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let home = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let project = home.mkdir("project").unwrap();
+        let releases = home.mkdir("releases").unwrap();
+        project
+            .write_new(
+                "publication.json",
+                include_bytes!("../../../spec/examples/hello-world/author/publication.json"),
+                Mode::RUSR,
+            )
+            .unwrap();
+        project
+            .write_new("run", b"#!/bin/sh\n", Mode::RUSR | Mode::XUSR)
+            .unwrap();
+        let original = stage(&project, &releases).unwrap();
+        let reused = stage(&project, &releases).unwrap();
+        assert!(original.dir.same_directory(&reused.dir).unwrap());
+
+        original.dir.remove_file("run").unwrap();
+        assert!(stage(&project, &releases).is_err());
+        let retained = releases.child(&original.digest).unwrap();
+        assert!(retained.same_directory(&original.dir).unwrap());
+        assert!(retained.stat("run").unwrap().is_none());
+        assert_eq!(releases.names().unwrap(), [original.digest]);
+        std::fs::remove_dir_all(&home.path).unwrap();
+    }
 
     #[test]
     fn smoke_fixture_rejects_effective_parameters_one_byte_over_the_limit() {

@@ -99,15 +99,15 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
         "parameters": plan.parameters, "inputs": [], "receipt": null, "observation": null,
         "collection": "absent", "request": null
     });
-    {
+    let run = {
         let _lock = meta.lock("workspace.lock")?;
         let previous = verify_workspace(&meta, session)?;
         if plan_collision(&runs, &name, &local_id)? {
             return Err(Error::local("Could not allocate a unique run directory"));
         }
-        let build = meta.mkdir(&staged_name)?;
-        let result: Result<()> = (|| {
-            record["inputs"] = plan.freeze(&build.mkdir("inputs")?)?;
+        let build = meta.mkdir_data_directory(&staged_name)?;
+        let result: Result<Dir> = (|| {
+            record["inputs"] = plan.freeze(&build.mkdir_data_directory("inputs")?)?;
             let entries = record["inputs"]
                 .as_array()
                 .expect("frozen inventory is an array");
@@ -118,18 +118,19 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
                 prepare_request(&mut record, directories);
             }
             build.write_json("run.json", &record)?;
-            meta.rename(&staged_name, &runs, &name)?;
+            let run = meta
+                .install_owned_directory(&staged_name, &build, &runs, &name)?
+                .ok_or_else(|| Error::local("The run directory appeared while freezing inputs"))?;
             if previous.is_none() {
                 meta.write_json("workspace.json", &workspace_binding(session, share))?;
             }
-            Ok(())
+            Ok(run)
         })();
-        if result.is_err() && meta.stat(&staged_name)?.is_some() {
-            let _ = meta.discard_tree(&staged_name, &build);
+        if result.is_err() {
+            let _ = meta.discard_staged_directory(&staged_name, &build);
         }
-        result?;
-    }
-    let run = runs.child(&name)?;
+        result?
+    };
     let _run_lock = run.lock("record.lock")?;
     output
         .submission_notice(&local_id, publisher)
