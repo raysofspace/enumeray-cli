@@ -362,7 +362,7 @@ impl Request {
                 if request
                     .headers()
                     .get(AUTHORIZATION)
-                    .is_some_and(|sent| sent != &updated)
+                    .is_some_and(|sent| sent != updated)
                 {
                     updated.set_sensitive(true);
                     request.headers_mut().insert(AUTHORIZATION, updated);
