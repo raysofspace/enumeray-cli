@@ -161,6 +161,18 @@ impl Error {
             .filter(|code| accepted.contains(code))
             .unwrap_or("service_error");
         let mut error = Self::new(1, code, message);
+        if code == "limit_exceeded"
+            && let Some(measurement) = object["message"]
+                .as_str()
+                .and_then(|message| message.strip_prefix("Input inventory has "))
+            && let Some((size, ceiling)) = measurement
+                .strip_suffix(" bytes limit")
+                .and_then(|message| message.split_once(" bytes, exceeding the "))
+            && let (Ok(size), Ok(ceiling)) = (size.parse::<u64>(), ceiling.parse::<u64>())
+        {
+            error.message = "Input inventory exceeds the byte limit";
+            error.details = Box::new(json!({"total_bytes": size, "max_input_bytes": ceiling}));
+        }
         error.request_id = object["request_id"]
             .as_str()
             .filter(|id| local::uuid(id))
@@ -249,6 +261,12 @@ impl fmt::Display for Error {
                 {
                     write!(out, " ({})", terminal_line(subject))?;
                 }
+                if let (Some(size), Some(ceiling)) = (
+                    self.details["total_bytes"].as_u64(),
+                    self.details["max_input_bytes"].as_u64(),
+                ) {
+                    write!(out, ". Found {size} bytes with a limit of {ceiling} bytes.")?;
+                }
             }
             "release_unavailable" => {
                 if let Some(version) = self.details["version_id"].as_str() {
@@ -329,13 +347,18 @@ impl Output {
             writeln!(stdout)?;
         } else {
             match event {
-                "ready" => writeln!(
-                    stdout,
-                    "{} {} ({}) is online",
-                    data["share"].as_str().unwrap_or(""),
-                    terminal_line(data["name"].as_str().unwrap_or("")),
-                    data["version_id"].as_str().unwrap_or("")
-                )?,
+                "ready" => {
+                    writeln!(
+                        stdout,
+                        "{} {} ({}) is online",
+                        data["share"].as_str().unwrap_or(""),
+                        terminal_line(data["name"].as_str().unwrap_or("")),
+                        data["version_id"].as_str().unwrap_or("")
+                    )?;
+                    if let Some(bytes) = data["max_input_bytes"].as_u64() {
+                        writeln!(stdout, "Input file bytes allowed per run {bytes}")?;
+                    }
+                }
                 "result" if self.command == "help" => writeln!(stdout, "{HELP}")?,
                 "result" if self.command == "version" => writeln!(
                     stdout,
