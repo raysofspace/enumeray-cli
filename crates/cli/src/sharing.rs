@@ -599,7 +599,7 @@ impl ExecutionContext<'_> {
             }
             let input = assigned_inputs(&declaration["files"], &submitted["entries"])?;
             let scratch = job.ensure("downloads")?;
-            prepare_execution(&job, &parameters, |inputs| {
+            let input_identity = prepare_execution(&job, &parameters, |inputs| {
                 for entry in &input {
                     let (parent, name) = split(entry.path);
                     let folder = directory_at(inputs, parent)?;
@@ -629,7 +629,8 @@ impl ExecutionContext<'_> {
                 verify_staged_inputs(inputs, &input, &parameters)
             })?;
             let mut intent = json!({"schema_version": 1, "run_id": run_id, "assignment_id": assignment_id,
-                "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent"});
+                "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent",
+                "input_identity_sha256": input_identity});
             job.write_json("launch.json", &intent)?;
             let checked = self.worker.validity()?;
             current = self.worker.inspect(&endpoint)?;
@@ -842,7 +843,7 @@ fn assigned_inputs<'a>(slots: &Value, entries: &'a Value) -> Result<Vec<data_tre
     Ok(inventory)
 }
 
-fn check_staged_input_paths(inputs: &Dir, expected: &[data_tree::Entry<'_>]) -> Result<()> {
+fn staged_input_identity(inputs: &Dir, expected: &[data_tree::Entry<'_>]) -> Result<String> {
     let roots = inputs
         .names()?
         .into_iter()
@@ -861,15 +862,21 @@ fn check_staged_input_paths(inputs: &Dir, expected: &[data_tree::Entry<'_>]) -> 
     {
         return Err(Error::corruption());
     }
-    Ok(())
+    let parameters = inputs
+        .stat("parameters.json")?
+        .ok_or_else(Error::corruption)?;
+    if !local::regular(&parameters) || !inputs.same_mount_at("parameters.json", &parameters)? {
+        return Err(Error::corruption());
+    }
+    Ok(actual.staged_identity(&parameters))
 }
 
 fn verify_staged_inputs(
     inputs: &Dir,
     expected: &[data_tree::Entry<'_>],
     parameters: &Value,
-) -> Result<()> {
-    check_staged_input_paths(inputs, expected)?;
+) -> Result<String> {
+    let verified = staged_input_identity(inputs, expected)?;
     if inputs.read_data("parameters.json", crate::parameters::MAX_BYTES)? != canonical(parameters)?
     {
         return Err(Error::corruption());
@@ -890,14 +897,17 @@ fn verify_staged_inputs(
             return Err(Error::corruption());
         }
     }
-    Ok(())
+    if staged_input_identity(inputs, expected)? != verified {
+        return Err(Error::corruption());
+    }
+    Ok(verified)
 }
 
-fn prepare_execution(
+fn prepare_execution<T>(
     job: &Dir,
     parameters: &Value,
-    fill: impl FnOnce(&Dir) -> Result<()>,
-) -> Result<()> {
+    fill: impl FnOnce(&Dir) -> Result<T>,
+) -> Result<T> {
     if job.stat("execution")?.is_some() {
         return Err(Error::local(
             "Execution directory already exists without a launch record",
@@ -914,14 +924,15 @@ fn prepare_execution(
         } else {
             inputs.write_new("parameters.json", &effective, Mode::RUSR)?;
         }
-        fill(&inputs)?;
+        let captured = fill(&inputs)?;
         staging.mkdir("outputs")?;
         staging.mkdir("work")?;
         let logs = staging.mkdir("logs")?;
         logs.write_new("stdout", b"", PRIVATE)?;
         logs.write_new("stderr", b"", PRIVATE)?;
         staging.mkdir("state")?;
-        job.rename(".prepare", job, "execution")
+        job.rename(".prepare", job, "execution")?;
+        Ok(captured)
     })();
     if result.as_ref().is_err_and(|error| !error.retryable()) && job.stat(".prepare")?.is_some() {
         std::fs::remove_dir_all(&staging.path)?;
@@ -1463,7 +1474,21 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
         &release.manifest["inputs"]["files"],
         &assignment["submission"]["entries"],
     )?;
-    if let Err(error) = check_staged_input_paths(&launch.inputs, &input) {
+    let verified = if let Some(expected) = journal.get("input_identity_sha256") {
+        staged_input_identity(&launch.inputs, &input).and_then(|current| {
+            if expected != &current {
+                return Err(Error::corruption());
+            }
+            Ok(current)
+        })
+    } else {
+        verify_staged_inputs(
+            &launch.inputs,
+            &input,
+            &assignment["submission"]["parameters"],
+        )
+    };
+    if let Err(error) = verified {
         journal["state"] = json!("failed");
         journal["started_at"] = Value::Null;
         journal["finished_at"] = json!(local::now()?);
@@ -1797,13 +1822,18 @@ mod tests {
             {"path":"batch/file", "kind":"file", "size":3, "sha256":hash(b"old"), "blob_id":local::unique()}
         ]);
         let expected = assigned_inputs(&json!({"batch":{"kind":"directory"}}), &inventory).unwrap();
-        verify_staged_inputs(&inputs, &expected, &json!({})).unwrap();
+        let verified = verify_staged_inputs(&inputs, &expected, &json!({})).unwrap();
         batch.write_new("unlisted", b"extra", PRIVATE).unwrap();
         assert!(verify_staged_inputs(&inputs, &expected, &json!({})).is_err());
         batch.remove_file("unlisted").unwrap();
         std::fs::write(batch.path.join("file"), b"new").unwrap();
+        assert_ne!(staged_input_identity(&inputs, &expected).unwrap(), verified);
         assert!(verify_staged_inputs(&inputs, &expected, &json!({})).is_err());
         std::fs::write(batch.path.join("file"), b"old").unwrap();
+        let verified = verify_staged_inputs(&inputs, &expected, &json!({})).unwrap();
+        batch.write_new("replacement", b"old", PRIVATE).unwrap();
+        batch.rename("replacement", &batch, "file").unwrap();
+        assert_ne!(staged_input_identity(&inputs, &expected).unwrap(), verified);
         std::fs::remove_dir(batch.path.join("empty")).unwrap();
         batch.write_new("empty", b"", PRIVATE).unwrap();
         assert!(verify_staged_inputs(&inputs, &expected, &json!({})).is_err());

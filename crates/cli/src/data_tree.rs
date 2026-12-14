@@ -145,6 +145,35 @@ impl SnapshotPlan {
         self.entries.keys().map(String::as_str)
     }
 
+    pub(crate) fn staged_identity(&self, parameters: &Stat) -> String {
+        use std::fmt::Write as _;
+
+        let mut evidence = String::new();
+        let members = [("", &self.root), ("parameters.json", parameters)]
+            .into_iter()
+            .chain(
+                self.entries
+                    .iter()
+                    .map(|(path, stat)| (path.as_str(), stat)),
+            );
+        for (path, stat) in members {
+            let _ = writeln!(
+                evidence,
+                "{path}\t{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_mode,
+                stat.st_nlink,
+                stat.st_size,
+                stat.st_mtime,
+                stat.st_mtime_nsec,
+                stat.st_ctime,
+                stat.st_ctime_nsec
+            );
+        }
+        local::hash(evidence.as_bytes())
+    }
+
     pub fn freeze(&self, source: &Dir, target: &Dir, roots: &[String]) -> Result<Vec<Value>> {
         let mut entries = Vec::with_capacity(self.entries.len());
         for (path, before) in &self.entries {
