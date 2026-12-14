@@ -795,14 +795,22 @@ fn wait_for_collection(
             if deadline.is_some_and(|end| collection_remaining(end).is_err()) {
                 return Ok(false);
             }
+            let mut output_missing = false;
             let installed = collection::install(
                 session,
                 run,
                 &record["observation"]["result"],
                 selected,
                 deadline,
+                || output_missing = true,
             );
-            return save_collection_result(run, record, selected.is_some(), installed);
+            return save_collection_result(
+                run,
+                record,
+                selected.is_some(),
+                output_missing,
+                installed,
+            );
         }
         if record["observation"]["recovery"]["closed_at"].is_string() {
             return Err(Error::new(
@@ -825,13 +833,14 @@ fn save_collection_result(
     run: &Dir,
     record: &mut Value,
     selective: bool,
+    output_missing: bool,
     installed: Result<bool>,
 ) -> Result<bool> {
     match installed {
         Ok(was_matching) => {
             if !selective {
                 record["collection"] = json!("verified");
-            } else if !was_matching || record["collection"] != "verified" {
+            } else if output_missing || !was_matching || record["collection"] != "verified" {
                 record["collection"] = json!("partial");
             }
             run.write_json("run.json", record)?;
@@ -841,9 +850,13 @@ fn save_collection_result(
             if error.status == 2 {
                 return Err(error);
             }
+            let pending = transfer::deadline_reached(&error);
+            if pending && !output_missing && record["collection"] == "verified" {
+                return Ok(false);
+            }
             record["collection"] = json!("partial");
             run.write_json("run.json", record)?;
-            if transfer::deadline_reached(&error) {
+            if pending {
                 return Ok(false);
             }
             Err(error)
@@ -977,12 +990,43 @@ mod tests {
         let before = run.read("run.json", 1024).unwrap();
         let mut record = accepted.clone();
         let deadline = collection_remaining(Instant::now()).unwrap_err();
-        let outcome = save_collection_result(&run, &mut record, false, Err(deadline));
+        let outcome = save_collection_result(&run, &mut record, false, false, Err(deadline));
         let after = run.read("run.json", 1024).unwrap();
         std::fs::remove_dir_all(&run.path).unwrap();
         assert!(!outcome.unwrap());
         assert_eq!(record, accepted);
         assert_eq!(after, before);
+        assert_eq!(
+            event_data(&run, &record, true)["receipt"],
+            accepted["receipt"]
+        );
+    }
+
+    #[test]
+    fn observed_output_integrity_failures_downgrade_a_verified_collection() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let run = parent.mkdir(&local::unique()).unwrap();
+        let accepted = json!({"phase": "accepted", "collection": "verified", "receipt": {"run_id": Uuid::new_v4()}});
+
+        for error in [
+            collection_remaining(Instant::now()).unwrap_err(),
+            Error::new(1, "file_conflict", "An existing output has different bytes"),
+        ] {
+            let pending = transfer::deadline_reached(&error);
+            let mut record = accepted.clone();
+            run.write_json("run.json", &record).unwrap();
+            let outcome = save_collection_result(&run, &mut record, false, pending, Err(error));
+            if pending {
+                assert!(!outcome.unwrap());
+            } else {
+                assert_eq!(outcome.unwrap_err().code, "file_conflict");
+            }
+            assert_eq!(record["collection"], "partial");
+            assert_eq!(record["receipt"], accepted["receipt"]);
+            assert_eq!(run.json("run.json").unwrap(), record);
+        }
+        std::fs::remove_dir_all(&run.path).unwrap();
     }
 
     #[test]

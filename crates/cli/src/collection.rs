@@ -32,6 +32,7 @@ pub fn install(
     result: &Value,
     selected: Option<&str>,
     deadline: Option<Instant>,
+    mut note_missing: impl FnMut(),
 ) -> Result<bool> {
     if !result["complete"].is_boolean() {
         return Err(Error::invalid("Invalid result completeness flag"));
@@ -60,7 +61,7 @@ pub fn install(
         })
         .collect();
     let existing = open_outputs(run, deadline)?;
-    let present = preflight(existing.as_ref(), &entries, deadline)?;
+    let present = preflight(existing.as_ref(), &entries, deadline, &mut note_missing)?;
     check_collection_deadline(deadline)?;
     let outputs = run.ensure("outputs")?;
     bound(run, &outputs, "", &outputs)?;
@@ -70,6 +71,9 @@ pub fn install(
         check_collection_deadline(deadline)?;
         let (parent, name) = split(entry.path);
         let folder = directory_at(&outputs, parent)?;
+        if present.contains(entry.path) && folder.stat(name)?.is_none() {
+            note_missing();
+        }
         if let Some(file) = &entry.file {
             transfer::download(
                 |method, path| Ok(session.request(method, path)),
@@ -86,7 +90,7 @@ pub fn install(
             folder.ensure(name)?;
         }
     }
-    verify_tree(run, &outputs, &entries, deadline)?;
+    verify_tree(run, &outputs, &entries, deadline, note_missing)?;
     Ok(selected.is_some_and(|path| present.contains(path)))
 }
 
@@ -110,6 +114,7 @@ fn preflight<'a>(
     outputs: Option<&Dir>,
     entries: &[&Entry<'a>],
     deadline: Option<Instant>,
+    mut note_missing: impl FnMut(),
 ) -> Result<BTreeSet<&'a str>> {
     let mut present = BTreeSet::new();
     if let Some(outputs) = outputs {
@@ -137,6 +142,7 @@ fn preflight<'a>(
                 return Err(conflict());
             }
             if folder.stat(name)?.is_none() {
+                note_missing();
                 continue;
             }
             if let Some(file) = &entry.file {
@@ -156,6 +162,8 @@ fn preflight<'a>(
             }
             present.insert(entry.path);
         }
+    } else if !entries.is_empty() {
+        note_missing();
     }
     Ok(present)
 }
@@ -165,10 +173,11 @@ fn verify_tree(
     outputs: &Dir,
     entries: &[&Entry<'_>],
     deadline: Option<Instant>,
+    note_missing: impl FnMut(),
 ) -> Result<()> {
     check_collection_deadline(deadline)?;
     bound(root, outputs, "", outputs)?;
-    if preflight(Some(outputs), entries, deadline)?.len() != entries.len() {
+    if preflight(Some(outputs), entries, deadline, note_missing)?.len() != entries.len() {
         return Err(conflict());
     }
     check_collection_deadline(deadline)?;
@@ -198,7 +207,7 @@ pub fn export(
     let entries = data_tree::inventory(&record["observation"]["result"]["entries"], true)?;
     let entries: Vec<_> = entries.iter().collect();
     let source = run.child("outputs")?;
-    verify_tree(run, &source, &entries, None)?;
+    verify_tree(run, &source, &entries, None, || {})?;
     let state = Dir::open(&session.state_dir, false)?;
     let destination = open_export(path, workspace, run, &state)?;
     let identity = destination.identity()?;
@@ -206,7 +215,7 @@ pub fn export(
     let _lock = locks.lock(&format!("{}-{}", identity.st_dev, identity.st_ino))?;
     let record_exists = existing_record(&destination, record)?;
     let existing = open_outputs(&destination, None)?;
-    preflight(existing.as_ref(), &entries, None)?;
+    preflight(existing.as_ref(), &entries, None, || {})?;
     let outputs = destination.ensure("outputs")?;
     bound(&destination, &outputs, "", &outputs)?;
     let temporary = format!(".export-{}", local::unique());
@@ -243,7 +252,7 @@ pub fn export(
                 folder.sync()?;
             }
         }
-        verify_tree(&destination, &outputs, &entries, None)?;
+        verify_tree(&destination, &outputs, &entries, None, || {})?;
         if record_exists {
             if !existing_record(&destination, record)? {
                 return Err(conflict());
@@ -420,9 +429,37 @@ mod tests {
             path: "empty",
             file: None,
         };
-        let result = preflight(Some(&outputs), &[&directory], Some(Instant::now()));
+        let result = preflight(Some(&outputs), &[&directory], Some(Instant::now()), || {});
         std::fs::remove_dir_all(&outputs.path).unwrap();
         assert!(transfer::deadline_reached(&result.unwrap_err()));
+    }
+
+    #[test]
+    fn preflight_reports_missing_and_conflicting_outputs() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let outputs = parent.mkdir(&local::unique()).unwrap();
+        outputs.write_private_file("report", b"changed").unwrap();
+        let directory = Entry {
+            path: "empty",
+            file: None,
+        };
+        let digest = local::hash(b"initial");
+        let report = Entry {
+            path: "report",
+            file: Some(Fingerprint {
+                size: 7,
+                digest: &digest,
+                blob: Some("550e8400-e29b-41d4-a716-446655440000"),
+            }),
+        };
+        let mut missing = false;
+        let result = preflight(Some(&outputs), &[&directory, &report], None, || {
+            missing = true
+        });
+        std::fs::remove_dir_all(&outputs.path).unwrap();
+        assert!(missing);
+        assert_eq!(result.unwrap_err().code, "file_conflict");
     }
 
     #[test]
