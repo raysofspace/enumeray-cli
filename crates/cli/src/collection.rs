@@ -61,7 +61,7 @@ pub fn install(
         })
         .collect();
     let existing = open_outputs(run)?;
-    let present = preflight(existing.as_ref(), &entries)?;
+    let present = preflight(existing.as_ref(), &entries, deadline)?;
     let outputs = run.ensure("outputs")?;
     let scratch = run.ensure(".download")?;
     for entry in &entries {
@@ -82,7 +82,7 @@ pub fn install(
             folder.ensure(name)?;
         }
     }
-    verify_tree(run, &outputs, &entries)?;
+    verify_tree(run, &outputs, &entries, deadline)?;
     Ok(selected.is_some_and(|path| present.contains(path)))
 }
 
@@ -99,7 +99,11 @@ fn open_outputs(root: &Dir) -> Result<Option<Dir>> {
         .transpose()
 }
 
-fn preflight<'a>(outputs: Option<&Dir>, entries: &[&Entry<'a>]) -> Result<BTreeSet<&'a str>> {
+fn preflight<'a>(
+    outputs: Option<&Dir>,
+    entries: &[&Entry<'a>],
+    deadline: Option<Instant>,
+) -> Result<BTreeSet<&'a str>> {
     let mut present = BTreeSet::new();
     if let Some(outputs) = outputs {
         let mut existing = BTreeMap::new();
@@ -128,7 +132,15 @@ fn preflight<'a>(outputs: Option<&Dir>, entries: &[&Entry<'a>]) -> Result<BTreeS
                 continue;
             }
             if let Some(file) = &entry.file {
-                if !transfer::check_local(&folder, name, &blob(file)).map_err(|_| conflict())? {
+                let matches = transfer::check_local_until(&folder, name, &blob(file), deadline)
+                    .map_err(|error| {
+                        if transfer::deadline_reached(&error) {
+                            error
+                        } else {
+                            conflict()
+                        }
+                    })?;
+                if !matches {
                     return Err(conflict());
                 }
             } else {
@@ -140,9 +152,14 @@ fn preflight<'a>(outputs: Option<&Dir>, entries: &[&Entry<'a>]) -> Result<BTreeS
     Ok(present)
 }
 
-fn verify_tree(root: &Dir, outputs: &Dir, entries: &[&Entry<'_>]) -> Result<()> {
+fn verify_tree(
+    root: &Dir,
+    outputs: &Dir,
+    entries: &[&Entry<'_>],
+    deadline: Option<Instant>,
+) -> Result<()> {
     bound(root, outputs, "", outputs)?;
-    if preflight(Some(outputs), entries)?.len() != entries.len() {
+    if preflight(Some(outputs), entries, deadline)?.len() != entries.len() {
         return Err(conflict());
     }
     Ok(())
@@ -153,6 +170,7 @@ fn bound(root: &Dir, outputs: &Dir, parent: &str, folder: &Dir) -> Result<()> {
     let current = Dir::open(&root.path, false)?.identity()?;
     if (before.st_dev, before.st_ino) != (current.st_dev, current.st_ino)
         || !outputs.is_bound_to(root, "outputs")?
+        || outputs.identity()?.st_dev != before.st_dev
     {
         return Err(conflict());
     }
@@ -188,11 +206,11 @@ pub fn export(
     let entries = data_tree::inventory(&record["observation"]["result"]["entries"], true)?;
     let entries: Vec<_> = entries.iter().collect();
     let source = run.child("outputs")?;
-    verify_tree(run, &source, &entries)?;
+    verify_tree(run, &source, &entries, None)?;
     let destination = Dir::open(path, true)?;
     let record_exists = existing_record(&destination, record)?;
     let existing = open_outputs(&destination)?;
-    preflight(existing.as_ref(), &entries)?;
+    preflight(existing.as_ref(), &entries, None)?;
     let outputs = destination.ensure("outputs")?;
     let temporary = format!(".export-{}", local::unique());
     let scratch = destination.mkdir(&temporary)?;
@@ -227,7 +245,7 @@ pub fn export(
                 return Err(error);
             }
         }
-        verify_tree(&destination, &outputs, &entries)?;
+        verify_tree(&destination, &outputs, &entries, None)?;
         if record_exists {
             if !existing_record(&destination, record)? {
                 return Err(conflict());

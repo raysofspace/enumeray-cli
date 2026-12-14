@@ -216,24 +216,16 @@ pub fn bad_path(message: &'static str, path: &str) -> Error {
 
 impl Plan {
     pub fn freeze(self, target: &Dir) -> Result<Value> {
+        if let Some(root) = &self.root {
+            check_parameter_identity(root, self.parameter_file.as_ref())?;
+        }
         target.write_new("parameters.json", &canonical(&self.parameters)?, Mode::RUSR)?;
         let inventory = match (&self.root, self.tree) {
             (Some(source), Some(tree)) => tree.freeze(source, target, &self.tree_names)?,
             _ => Vec::new(),
         };
         if let Some(root) = self.root {
-            let parameters = root.stat("parameters.json")?;
-            let unchanged = match (&self.parameter_file, &parameters) {
-                (Some(before), Some(after)) => same_file(before, after),
-                (None, None) => true,
-                _ => false,
-            };
-            if !unchanged {
-                return Err(bad_path(
-                    "Parameter file changed while freezing",
-                    "parameters.json",
-                ));
-            }
+            check_parameter_identity(&root, self.parameter_file.as_ref())?;
             let current = Dir::open(&root.path, false)?.identity()?;
             let captured = root.identity()?;
             if (current.st_dev, current.st_ino) != (captured.st_dev, captured.st_ino)
@@ -244,6 +236,21 @@ impl Plan {
         }
         Ok(json!(inventory))
     }
+}
+
+fn check_parameter_identity(root: &Dir, before: Option<&Stat>) -> Result<()> {
+    let after = root.stat("parameters.json")?;
+    if match (before, after) {
+        (Some(before), Some(after)) => !same_file(before, &after),
+        (None, None) => false,
+        _ => true,
+    } {
+        return Err(bad_path(
+            "Parameter file changed while freezing",
+            "parameters.json",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
