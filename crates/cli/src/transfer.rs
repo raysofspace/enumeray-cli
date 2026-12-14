@@ -386,7 +386,7 @@ fn seal(
 
 fn wait_for_verification(
     upload_id: &str,
-    mut progress: Progress,
+    initial: Progress,
     confirmed: &[Part],
     retry: Retry<'_>,
     mut request: impl FnMut(Method, &str) -> Result<Progress>,
@@ -395,17 +395,24 @@ fn wait_for_verification(
     let complete = format!("{inspect}/complete");
     let mut failures = 0;
     let mut completion_uncertain = false;
-    loop {
+    // The initial observation predates any missing parts sent by this upload.
+    // Only the receipts from fresh observations must match the completed set.
+    let mut state = initial.state;
+    let mut observe = |method, path: &str| {
+        let progress = request(method, path)?;
         if progress.parts != confirmed {
             return Err(Error::corruption());
         }
-        match progress.state {
+        Ok(progress.state)
+    };
+    loop {
+        match state {
             UploadState::Verified => return Ok(()),
             UploadState::Verifying => {
                 retry.pause(Duration::from_millis(250))?;
-                progress =
-                    retry.run_with_failures(&mut failures, || request(Method::GET, &inspect))?;
-                if progress.state == UploadState::Open && !completion_uncertain {
+                state =
+                    retry.run_with_failures(&mut failures, || observe(Method::GET, &inspect))?;
+                if state == UploadState::Open && !completion_uncertain {
                     // The exact receipt set is still sealed. This verifier ended
                     // without a digest verdict, so retry completion on the same upload.
                     let mut error = Error::new(
@@ -421,9 +428,9 @@ fn wait_for_verification(
             UploadState::Open => {}
         }
         retry.check()?;
-        match request(Method::POST, &complete) {
-            Ok(current) if current.state != UploadState::Open => {
-                progress = current;
+        match observe(Method::POST, &complete) {
+            Ok(current) if current != UploadState::Open => {
+                state = current;
                 completion_uncertain = false;
             }
             Ok(_) => return Err(Error::corruption()),
@@ -431,8 +438,8 @@ fn wait_for_verification(
                 retry.after_failure(&mut failures, error)?;
                 // The exact same POST might already have started a verifier.
                 // Inspect before replaying and count this attempt only once.
-                progress =
-                    retry.run_with_failures(&mut failures, || request(Method::GET, &inspect))?;
+                state =
+                    retry.run_with_failures(&mut failures, || observe(Method::GET, &inspect))?;
                 completion_uncertain = true;
             }
             Err(error) => return Err(error),
@@ -923,6 +930,28 @@ mod tests {
             state,
             expires_at: "2026-12-15T00:00:00Z".to_owned(),
         }
+    }
+
+    #[test]
+    fn seals_newly_acknowledged_parts_after_the_initial_inspection() {
+        let mut initial = verification_progress(UploadState::Open);
+        initial.parts.clear();
+        let part = sealed_part();
+        let mut requests = 0;
+        wait_for_verification(
+            UPLOAD,
+            initial,
+            &[part],
+            Retry::default(),
+            |method, path| {
+                requests += 1;
+                assert_eq!(method, Method::POST);
+                assert_eq!(path, format!("/uploads/{UPLOAD}/complete"));
+                Ok(verification_progress(UploadState::Verified))
+            },
+        )
+        .unwrap();
+        assert_eq!(requests, 1);
     }
 
     #[test]
