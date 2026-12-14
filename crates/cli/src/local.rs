@@ -326,6 +326,10 @@ impl Dir {
         self.open_regular(name, OFlags::WRONLY | OFlags::APPEND)
     }
 
+    pub(crate) fn update_file(&self, name: &str) -> Result<File> {
+        self.open_regular(name, OFlags::RDWR)
+    }
+
     fn open_regular(&self, name: &str, access: OFlags) -> Result<File> {
         let stat = self
             .stat(name)?
@@ -465,14 +469,13 @@ impl Dir {
     }
 
     pub fn install_file(&self, staging: &str, target: &Self, name: &str) -> Result<()> {
-        map_fs(fs::linkat(
+        map_fs(fs::renameat_with(
             &self.file,
             staging,
             &target.file,
             name,
-            AtFlags::empty(),
+            fs::RenameFlags::NOREPLACE,
         ))?;
-        self.remove_file(staging)?;
         self.sync()?;
         target.sync()
     }

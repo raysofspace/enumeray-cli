@@ -264,6 +264,11 @@ impl Request {
         self
     }
 
+    pub(crate) fn range(mut self, start: u64, end: u64) -> Self {
+        self.builder = self.builder.header("Range", format!("bytes={start}-{end}"));
+        self
+    }
+
     pub fn value(mut self, body: &Value) -> Result<Self> {
         self.builder = self
             .builder
@@ -275,6 +280,15 @@ impl Request {
     pub fn timeout(mut self, duration: Duration) -> Self {
         self.builder = self.builder.timeout(duration);
         self
+    }
+
+    pub(crate) fn bound(mut self, duration: Duration) -> Self {
+        let deadline = Validity::budget(duration);
+        self.authority = Some(
+            self.authority
+                .map_or(deadline, |current| current.earliest(deadline)),
+        );
+        self.timeout(duration)
     }
 
     pub fn send(self, statuses: &[u16]) -> Result<Response> {

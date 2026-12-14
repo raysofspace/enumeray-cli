@@ -9,6 +9,7 @@ mod parameters;
 mod publication;
 mod sharing;
 mod submission;
+mod transfer;
 mod worker_session;
 
 use serde_json::{Value, json};
@@ -135,7 +136,14 @@ impl Error {
             "stale_revision",
             "revision_conflict",
             "invalid_range",
+            "range_invalid",
             "upload_expired",
+            "blob_expired",
+            "blob_conflict",
+            "digest_mismatch",
+            "part_conflict",
+            "parts_missing",
+            "limit_exceeded",
             "capacity",
             "rate_limited",
             "unavailable",

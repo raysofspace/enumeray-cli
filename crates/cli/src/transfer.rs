@@ -1,0 +1,678 @@
+use crate::local::{self, Dir, required_number, required_string};
+use crate::net::Request;
+use crate::{Error, Result};
+use reqwest::{Method, blocking::Response, header::HeaderMap};
+use rustix::fs::{self, Mode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::thread;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const PART_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 10_000 * PART_BYTES;
+const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
+
+type Requests<'a> = dyn Fn(Method, &str) -> Result<Request> + 'a;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct UploadIdentity {
+    upload_id: String,
+    blob_id: String,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    part: u32,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum UploadState {
+    Open,
+    Verifying,
+    Verified,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Progress {
+    upload_id: String,
+    blob_id: String,
+    size: u64,
+    sha256: String,
+    part_size: u64,
+    parts: Vec<Part>,
+    state: UploadState,
+    expires_at: String,
+}
+
+impl Progress {
+    fn identity(&self) -> UploadIdentity {
+        UploadIdentity {
+            upload_id: self.upload_id.clone(),
+            blob_id: self.blob_id.clone(),
+        }
+    }
+
+    fn validate(&self, size: u64, digest: &str, identity: Option<&UploadIdentity>) -> Result<()> {
+        let count = size.div_ceil(PART_BYTES);
+        if self.size != size
+            || self.sha256 != digest
+            || self.part_size != PART_BYTES
+            || !local::uuid(&self.upload_id)
+            || !local::uuid(&self.blob_id)
+            || identity.is_some_and(|identity| {
+                self.upload_id != identity.upload_id || self.blob_id != identity.blob_id
+            })
+            || time::OffsetDateTime::parse(
+                &self.expires_at,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .is_err()
+            || (self.state != UploadState::Open && self.parts.len() as u64 != count)
+            || self
+                .parts
+                .windows(2)
+                .any(|pair| pair[0].part >= pair[1].part)
+            || self.parts.iter().any(|receipt| {
+                let part = u64::from(receipt.part);
+                part == 0
+                    || part > count
+                    || receipt.size != (size - (part - 1) * PART_BYTES).min(PART_BYTES)
+                    || !valid_digest(&receipt.sha256)
+            })
+        {
+            return Err(Error::corruption());
+        }
+        Ok(())
+    }
+
+    fn acknowledged(&self, expected: &Part) -> Result<bool> {
+        match self
+            .parts
+            .binary_search_by_key(&expected.part, |part| part.part)
+        {
+            Ok(index) if self.parts[index] == *expected => Ok(true),
+            Ok(_) => Err(Error::corruption()),
+            Err(_) => Ok(false),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct UploadJournal {
+    reservation: Value,
+    key: String,
+    restore_blob_id: Option<String>,
+    identity: Option<UploadIdentity>,
+}
+
+impl UploadJournal {
+    fn begin_restore(&mut self, identity: &UploadIdentity) {
+        self.key = local::unique();
+        self.restore_blob_id = Some(identity.blob_id.clone());
+        self.identity = None;
+    }
+}
+
+pub(crate) fn upload(
+    request: impl Fn(Method, &str) -> Result<Request>,
+    key: &str,
+    reservation: &Value,
+    mut source: impl Read,
+    journal_dir: &Dir,
+) -> Result<String> {
+    let size = required_number(reservation, "size")?;
+    let digest = required_string(reservation, "sha256")?;
+    if !local::uuid(key) || size > MAX_FILE_BYTES || !valid_digest(digest) {
+        return Err(Error::corruption());
+    }
+    let record = format!("transfer-{key}.json");
+    let mut journal = if journal_dir.stat(&record)?.is_some() {
+        read_as(journal_dir.json(&record)?)?
+    } else {
+        let journal = UploadJournal {
+            reservation: reservation.clone(),
+            key: key.to_owned(),
+            restore_blob_id: None,
+            identity: None,
+        };
+        journal_dir.write_json(&record, &json!(journal))?;
+        journal
+    };
+    if journal.reservation != *reservation
+        || !local::uuid(&journal.key)
+        || journal
+            .restore_blob_id
+            .as_deref()
+            .is_some_and(|id| !local::uuid(id))
+    {
+        return Err(Error::corruption());
+    }
+
+    let initial = open_upload(&request, &mut journal, journal_dir, &record, size, digest)?;
+    let identity = initial.identity();
+    let path = format!("/uploads/{}", identity.upload_id);
+    let mut whole = Sha256::new();
+    let mut confirmed = Vec::new();
+    let receipts = format!("parts-{}.json", identity.upload_id);
+    let mut offset = 0;
+    for number in 1..=size.div_ceil(PART_BYTES) {
+        let part_size = (size - offset).min(PART_BYTES);
+        let mut bytes = vec![0; part_size as usize];
+        source.read_exact(&mut bytes)?;
+        whole.update(&bytes);
+        let part = Part {
+            part: number as u32,
+            size: part_size,
+            sha256: local::hash(&bytes),
+        };
+        if !initial.acknowledged(&part)? {
+            let endpoint = format!("{path}/parts/{number}");
+            let mut attempted = false;
+            retry(None, || {
+                if attempted && inspect(&request, &identity, size, digest)?.acknowledged(&part)? {
+                    return Ok(());
+                }
+                attempted = true;
+                let acknowledged: Part = read_as(
+                    request(Method::PUT, &endpoint)?
+                        .part(bytes.clone(), &part.sha256)
+                        .json(&[200])?,
+                )?;
+                if acknowledged != part {
+                    return Err(Error::corruption());
+                }
+                Ok(())
+            })?;
+        }
+        confirmed.push(part);
+        let evidence = confirmed
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                json!({"part": part.part, "offset": index as u64 * PART_BYTES,
+                "size": part.size, "sha256": part.sha256})
+            })
+            .collect::<Vec<_>>();
+        journal_dir.write_json(&receipts, &json!(evidence))?;
+        offset += part_size;
+    }
+    if source.read(&mut [0])? != 0 || local::encode_hex(&whole.finalize()) != digest {
+        return Err(Error::corruption());
+    }
+    seal(&request, initial, &identity, &confirmed)?;
+    Ok(identity.blob_id)
+}
+
+fn seal(
+    request: &Requests<'_>,
+    mut progress: Progress,
+    identity: &UploadIdentity,
+    confirmed: &[Part],
+) -> Result<()> {
+    let (size, digest) = (progress.size, progress.sha256.clone());
+    let endpoint = format!("/uploads/{}/complete", identity.upload_id);
+    let mut last_attempt = None;
+    while progress.state != UploadState::Verified {
+        progress = retry(None, || {
+            // Recover a lost completion reply before sending another one. Periodically
+            // retry completion so an expired verifier claim can be recovered.
+            if let Some(started) = last_attempt {
+                let current = inspect(request, identity, size, &digest)?;
+                if current.state == UploadState::Verified
+                    || (current.state == UploadState::Verifying
+                        && Instant::now().duration_since(started) < Duration::from_secs(2))
+                {
+                    return Ok(current);
+                }
+            }
+            last_attempt = Some(Instant::now());
+            let current: Progress = read_as(request(Method::POST, &endpoint)?.json(&[200, 202])?)?;
+            current.validate(size, &digest, Some(identity))?;
+            if current.state == UploadState::Open {
+                return Err(Error::corruption());
+            }
+            Ok(current)
+        })?;
+        if progress.parts != confirmed {
+            return Err(Error::corruption());
+        }
+        if progress.state == UploadState::Verifying {
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Ok(())
+}
+
+fn open_upload(
+    request: &Requests<'_>,
+    journal: &mut UploadJournal,
+    directory: &Dir,
+    record: &str,
+    size: u64,
+    digest: &str,
+) -> Result<Progress> {
+    if let Some(identity) = journal.identity.clone() {
+        match retry(None, || inspect(request, &identity, size, digest)) {
+            Err(error) if matches!(error.code.as_str(), "upload_expired" | "digest_mismatch") => {
+                journal.begin_restore(&identity);
+                directory.write_json(record, &json!(journal))?;
+            }
+            outcome => return outcome,
+        }
+    }
+    let mut reservation = journal.reservation.clone();
+    if let Some(blob) = &journal.restore_blob_id {
+        reservation["restore_blob_id"] = json!(blob);
+    }
+    let reserve = |key: &str| {
+        retry(None, || {
+            request(Method::POST, "/uploads")?
+                .key(key)
+                .value(&reservation)?
+                .json(&[201])
+        })
+    };
+    let reserved: Progress = read_as(match reserve(&journal.key) {
+        Err(error) if error.code == "key_expired" && journal.restore_blob_id.is_none() => {
+            journal.key = local::unique();
+            directory.write_json(record, &json!(journal))?;
+            reserve(&journal.key)?
+        }
+        outcome => outcome?,
+    })?;
+    reserved.validate(size, digest, None)?;
+    if journal
+        .restore_blob_id
+        .as_ref()
+        .is_some_and(|id| reserved.blob_id != *id)
+    {
+        return Err(Error::corruption());
+    }
+    let identity = reserved.identity();
+    journal.identity = Some(identity.clone());
+    directory.write_json(record, &json!(journal))?;
+    // The creation reply is replayed verbatim even after newer parts commit.
+    retry(None, || inspect(request, &identity, size, digest))
+}
+
+fn inspect(
+    request: &Requests<'_>,
+    identity: &UploadIdentity,
+    size: u64,
+    digest: &str,
+) -> Result<Progress> {
+    if !local::uuid(&identity.upload_id) || !local::uuid(&identity.blob_id) {
+        return Err(Error::corruption());
+    }
+    let progress: Progress =
+        read_as(request(Method::GET, &format!("/uploads/{}", identity.upload_id))?.json(&[200])?)?;
+    progress.validate(size, digest, Some(identity))?;
+    Ok(progress)
+}
+
+pub(crate) struct Blob<'a> {
+    pub id: &'a str,
+    pub size: u64,
+    pub digest: &'a str,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadJournal {
+    blob_id: String,
+    size: u64,
+    digest: String,
+    root: (u64, u64),
+    destination: std::path::PathBuf,
+    temporary: String,
+    identity: (u64, u64),
+    ranges: Vec<Option<String>>,
+}
+
+impl DownloadJournal {
+    fn open(
+        scratch: &Dir,
+        record: &str,
+        blob: &Blob<'_>,
+        target: std::path::PathBuf,
+    ) -> Result<(Self, File)> {
+        let root = identity(&scratch.identity()?);
+        let count = blob.size.div_ceil(PART_BYTES).max(1);
+        let journal = if scratch.stat(record)?.is_some() {
+            let journal: Self = read_as(scratch.json(record)?)?;
+            if journal.blob_id != blob.id
+                || journal.size != blob.size
+                || journal.digest != blob.digest
+                || journal.root != root
+                || journal.destination != target
+                || journal.ranges.len() as u64 != count
+                || !local::uuid(&journal.temporary)
+            {
+                return Err(Error::corruption());
+            }
+            journal
+        } else {
+            let temporary = local::unique();
+            let created = scratch.create_file(&temporary, PRIVATE)?;
+            fs::fchmod(&created, PRIVATE)
+                .map_err(|_| Error::local("Could not secure the temporary download"))?;
+            created.sync_all()?;
+            let journal = Self {
+                blob_id: blob.id.to_owned(),
+                size: blob.size,
+                digest: blob.digest.to_owned(),
+                root,
+                destination: target,
+                identity: identity(&file_stat(&created)?),
+                temporary,
+                ranges: vec![None; count as usize],
+            };
+            scratch.write_json(record, &json!(journal))?;
+            journal
+        };
+        let pending = scratch.update_file(&journal.temporary)?;
+        let opened = file_stat(&pending)?;
+        if identity(&opened) != journal.identity || opened.st_mode & 0o7777 != 0o600 {
+            return Err(Error::corruption());
+        }
+        Ok((journal, pending))
+    }
+
+    fn recheck_ranges(&mut self, pending: &mut File, deadline: Option<Instant>) -> Result<bool> {
+        if pending.metadata()?.len() > self.size {
+            pending.set_len(self.size)?;
+            pending.sync_all()?;
+        }
+        let mut invalidated = false;
+        for (index, saved) in self.ranges.iter_mut().enumerate() {
+            if let Some(digest) = saved {
+                let (start, length) = span(self.size, index);
+                pending.seek(SeekFrom::Start(start))?;
+                if hash_exact(pending, length, deadline)?.as_ref() != Some(digest) {
+                    *saved = None;
+                    invalidated = true;
+                }
+            }
+        }
+        Ok(invalidated)
+    }
+}
+
+pub(crate) fn download(
+    request: impl Fn(Method, &str) -> Result<Request>,
+    scratch: &Dir,
+    blob: Blob<'_>,
+    destination: &Dir,
+    name: &str,
+    deadline: Option<Instant>,
+    recheck_parent: impl Fn() -> Result<()>,
+) -> Result<()> {
+    local::portable(name)?;
+    if name.contains('/')
+        || !local::uuid(blob.id)
+        || blob.size > MAX_FILE_BYTES
+        || !valid_digest(blob.digest)
+    {
+        return Err(Error::corruption());
+    }
+    recheck_parent()?;
+    if destination.stat(name)?.is_some() {
+        return if matches_local(destination, name, &blob, deadline)? {
+            Ok(())
+        } else {
+            Err(file_conflict())
+        };
+    }
+
+    let record = format!("{}.json", blob.id);
+    let target = destination.path.join(name);
+    let (mut journal, mut pending) = DownloadJournal::open(scratch, &record, &blob, target)?;
+    if journal.recheck_ranges(&mut pending, deadline)? {
+        scratch.write_json(&record, &json!(journal))?;
+    }
+
+    for index in 0..journal.ranges.len() {
+        if journal.ranges[index].is_some() {
+            continue;
+        }
+        let (start, length) = span(blob.size, index);
+        let digest = retry(deadline, || {
+            let mut get = request(Method::GET, &format!("/blobs/{}", blob.id))?;
+            let range = (journal.ranges.len() > 1).then(|| (start, start + length - 1));
+            if let Some((start, end)) = range {
+                get = get.range(start, end);
+            }
+            if let Some(remaining) = remaining(deadline)? {
+                get = get.bound(remaining.min(Duration::from_secs(30)));
+            }
+            let response = get.send(&[200, 206])?;
+            let content_range =
+                range.map(|(start, end)| format!("bytes {start}-{end}/{}", blob.size));
+            verify_headers(&response, length, blob.digest, content_range.as_deref())?;
+            pending.seek(SeekFrom::Start(start))?;
+            fetch(response, &mut pending, length, deadline)
+        })?;
+        pending.sync_all()?;
+        journal.ranges[index] = Some(digest);
+        scratch.write_json(&record, &json!(journal))?;
+    }
+
+    let verified = file_stat(&pending)?;
+    pending.rewind()?;
+    let actual = hash_exact(&mut pending, blob.size, deadline)?;
+    if !local::same_file(&verified, &file_stat(&pending)?)
+        || !scratch
+            .stat(&journal.temporary)?
+            .is_some_and(|visible| local::same_file(&visible, &verified))
+    {
+        return Err(Error::corruption());
+    }
+    if pending.metadata()?.len() != blob.size || actual.as_deref() != Some(blob.digest) {
+        // Checkpoint hashes establish local continuity. The full digest is authoritative.
+        scratch.remove_file(&journal.temporary)?;
+        scratch.remove_file(&record)?;
+        scratch.sync()?;
+        return Err(Error::corruption());
+    }
+    remaining(deadline)?;
+    recheck_parent()?;
+    match scratch.install_file(&journal.temporary, destination, name) {
+        Ok(()) => {}
+        Err(_) if destination.stat(name)?.is_some() => {
+            if !matches_local(destination, name, &blob, deadline)? {
+                return Err(file_conflict());
+            }
+            if scratch
+                .stat(&journal.temporary)?
+                .is_some_and(|visible| local::same_file(&visible, &verified))
+            {
+                scratch.remove_file(&journal.temporary)?;
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    scratch.remove_file(&record)?;
+    scratch.sync()
+}
+
+fn span(size: u64, index: usize) -> (u64, u64) {
+    let start = index as u64 * PART_BYTES;
+    (start, (size - start).min(PART_BYTES))
+}
+
+fn verify_headers(
+    response: &Response,
+    length: u64,
+    digest: &str,
+    range: Option<&str>,
+) -> Result<()> {
+    let headers = response.headers();
+    let expected_status = if range.is_some() { 206 } else { 200 };
+    if response.status().as_u16() != expected_status
+        || header(headers, "content-range")? != range
+        || header(headers, "content-type")? != Some("application/octet-stream")
+        || header(headers, "accept-ranges")? != Some("bytes")
+        || header(headers, "x-blob-sha256")? != Some(digest)
+        || header(headers, "content-length")?.and_then(|n| n.parse::<u64>().ok()) != Some(length)
+    {
+        return Err(Error::corruption());
+    }
+    Ok(())
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
+    let mut values = headers.get_all(name).iter();
+    let value = values
+        .next()
+        .map(|value| value.to_str().map_err(|_| Error::corruption()))
+        .transpose()?;
+    if values.next().is_some() {
+        return Err(Error::corruption());
+    }
+    Ok(value)
+}
+
+fn fetch(
+    mut response: Response,
+    target: &mut File,
+    length: u64,
+    deadline: Option<Instant>,
+) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut unread = length;
+    while unread > 0 {
+        remaining(deadline)?;
+        let step = (buffer.len() as u64).min(unread) as usize;
+        let read = response
+            .read(&mut buffer[..step])
+            .map_err(|_| Error::network())?;
+        if read == 0 {
+            return Err(Error::network());
+        }
+        target.write_all(&buffer[..read])?;
+        hash.update(&buffer[..read]);
+        unread -= read as u64;
+    }
+    if response.read(&mut [0]).map_err(|_| Error::network())? != 0 {
+        return Err(Error::corruption());
+    }
+    Ok(local::encode_hex(&hash.finalize()))
+}
+
+pub(crate) fn check_local(root: &Dir, name: &str, blob: &Blob<'_>) -> Result<bool> {
+    matches_local(root, name, blob, None)
+}
+
+fn matches_local(
+    root: &Dir,
+    name: &str,
+    blob: &Blob<'_>,
+    deadline: Option<Instant>,
+) -> Result<bool> {
+    let mut file = root.file(name).map_err(|_| file_conflict())?;
+    let before = file_stat(&file)?;
+    if file.metadata()?.len() != blob.size {
+        return Ok(false);
+    }
+    let checksum = hash_exact(&mut file, blob.size, deadline)?;
+    Ok(checksum.as_deref() == Some(blob.digest)
+        && local::same_file(&before, &file_stat(&file)?)
+        && root
+            .stat(name)?
+            .is_some_and(|current| local::same_file(&before, &current)))
+}
+
+fn hash_exact(source: &mut File, length: u64, deadline: Option<Instant>) -> Result<Option<String>> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut unread = length;
+    while unread > 0 {
+        remaining(deadline)?;
+        let step = (buffer.len() as u64).min(unread) as usize;
+        let read = source.read(&mut buffer[..step])?;
+        if read == 0 {
+            return Ok(None);
+        }
+        hash.update(&buffer[..read]);
+        unread -= read as u64;
+    }
+    Ok(Some(local::encode_hex(&hash.finalize())))
+}
+
+fn identity(stat: &fs::Stat) -> (u64, u64) {
+    #[allow(clippy::unnecessary_cast)]
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+fn file_stat(file: &File) -> Result<fs::Stat> {
+    fs::fstat(file).map_err(|_| Error::local("Could not check the temporary file identity"))
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64 && local::lower_hex(digest)
+}
+
+fn read_as<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
+    serde_json::from_value(value).map_err(|_| Error::corruption())
+}
+
+fn file_conflict() -> Error {
+    Error::new(
+        1,
+        "file_conflict",
+        "An existing output conflicts with the verified result",
+    )
+}
+
+fn remaining(deadline: Option<Instant>) -> Result<Option<Duration>> {
+    deadline
+        .map(
+            |deadline| match deadline.saturating_duration_since(Instant::now()) {
+                duration if !duration.is_zero() => Ok(duration),
+                _ => Err(Error::new(
+                    3,
+                    "collection_deadline",
+                    "The collection wait budget has expired",
+                )),
+            },
+        )
+        .transpose()
+}
+
+pub(crate) fn deadline_reached(error: &Error) -> bool {
+    error.code == "collection_deadline"
+}
+
+fn retry<T>(deadline: Option<Instant>, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut failures = 0;
+    loop {
+        remaining(deadline)?;
+        match operation() {
+            Err(error) if error.retryable() && failures < 4 => {
+                let ceiling = 250 * (1 << failures);
+                let jitter = Uuid::new_v4().as_u128() % (ceiling + 1);
+                let delay =
+                    Duration::from_millis(jitter as u64).max(error.retry_after.unwrap_or_default());
+                failures += 1;
+                thread::sleep(remaining(deadline)?.map_or(delay, |left| left.min(delay)));
+            }
+            Err(error) if error.retryable() => {
+                remaining(deadline)?;
+                return Err(error);
+            }
+            outcome => return outcome,
+        }
+    }
+}
