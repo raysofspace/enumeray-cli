@@ -213,7 +213,9 @@ fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
                 item.keys()
                     .all(|key| matches!(key.as_str(), "kind" | "required" | "label" | "media_type"))
             })
-            || slot.get("kind").is_some_and(|kind| kind != "file")
+            || slot
+                .get("kind")
+                .is_some_and(|kind| kind != "file" && kind != "directory")
             || slot
                 .get("required")
                 .is_some_and(|required| !required.is_boolean())
@@ -228,6 +230,9 @@ fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
             )?;
         }
         if let Some(media) = slot.get("media_type") {
+            if slot["kind"] == "directory" {
+                return Err(Error::invalid("Only file outputs have a media type"));
+            }
             let valid = media
                 .as_str()
                 .and_then(|value| value.split_once('/'))
@@ -312,6 +317,7 @@ impl Inventory {
             .split_once('/')
             .map_or((path, None), |(name, rest)| (name, Some(rest)));
         let full = format!("{prefix}{name}");
+        portable(&full)?;
         let stat = root
             .stat(name)?
             .ok_or_else(|| Error::invalid("Declared source path does not exist"))?;

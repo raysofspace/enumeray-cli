@@ -1,4 +1,6 @@
+use crate::data_tree::{self, Kind, SnapshotPlan, directory_at, split};
 use crate::input;
+use crate::transfer::{self, Blob};
 use crate::local::{self, Dir, canonical, required_id, required_number, required_string};
 use crate::net::Session;
 use crate::{Error, Output, Result};
@@ -6,7 +8,7 @@ use reqwest::Method;
 use rustix::fs::Mode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -30,6 +32,7 @@ pub struct Wait {
 
 #[derive(Default)]
 pub struct Options {
+    pub resume: Option<String>,
     pub share: Option<String>,
     pub invite_file: Option<PathBuf>,
     pub input_root: Option<PathBuf>,
@@ -40,6 +43,9 @@ pub struct Options {
 }
 
 pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Output) -> Result<u8> {
+    if let Some(selector) = options.resume.as_deref() {
+        return resume(session, workspace, selector, options.wait, output);
+    }
     let previous = open_metadata(workspace)?;
     let binding = if let Some(metadata) = &previous {
         verify_workspace(metadata, session)?
@@ -102,21 +108,12 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
         let build = meta.mkdir(&staged_name)?;
         let result: Result<()> = (|| {
             record["inputs"] = plan.freeze(&build.mkdir("inputs")?)?;
-            let entries = record["inputs"]
-                .as_array()
-                .expect("frozen inventory is an array");
-            if let Some(file) = entries.first() {
-                let key = local::unique();
-                let reservation = json!({
-                    "target": {"kind": "input", "share": share, "version_id": version},
-                    "size": file["size"], "sha256": file["sha256"],
-                });
-                build.write_json(
-                    "upload.json",
-                    &json!({"key": key, "reservation": reservation}),
-                )?;
+            let entries = record["inputs"].as_array().expect("frozen inventory is an array");
+            if entries.iter().any(|entry| entry["kind"] == "file") {
+                save_reservations(&build, &record)?;
             } else {
-                prepare_request(&mut record, vec![]);
+                let directories = entries.clone();
+                prepare_request(&mut record, directories);
             }
             build.write_json("run.json", &record)?;
             meta.rename(&staged_name, &runs, &name)?;
@@ -137,14 +134,17 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
         .map_err(|error| error.with_details(event_data(&run, &record, true)))?;
     let admission = (|| {
         if record["phase"] == "frozen" {
-            upload_file(session, &run, &mut record)?;
+            upload_inputs(session, &run, &mut record)?;
         }
         submit_prepared(session, &run, &mut record, &idempotency_key)
     })();
     if let Err(error) = admission {
         return Err(error.with_details(event_data(&run, &record, true)));
     }
-    let wait = options.wait;
+    finish_submission(session, &run, &mut record, options.wait, output)
+}
+
+fn finish_submission(session: &Session, run: &Dir, record: &mut Value, wait: Wait, output: &Output) -> Result<u8> {
     if !wait.enabled {
         output.emit(
             "result",
@@ -152,15 +152,49 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
         )?;
         return Ok(0);
     }
-    let collection = wait_for_collection(session, &run, &mut record, true, wait.timeout);
-    finish(
-        collection,
-        &run,
-        &record,
-        true,
-        wait.require_success,
-        output,
-    )
+    let collection = wait_for_collection(session, run, record, true, wait.timeout, None);
+    finish(collection, run, record, true, wait.require_success, output)
+}
+
+fn resume(session: &Session, workspace: &Dir, selector: &str, wait: Wait, output: &Output) -> Result<u8> {
+    let meta = open_metadata(workspace)?.ok_or_else(|| Error::local("No Enumeray workspace exists here"))?;
+    verify_workspace(&meta, session)?;
+    let run = select(&workspace.child("runs")?, selector)?;
+    let _lock = run.lock("record.lock")?;
+    let mut record = run.json("run.json")?;
+    verify_saved(&run, &record, session)?;
+    session.verify()?;
+    let key = required_id(&record, "idempotency_key")?.to_owned();
+    let admission = (|| {
+        match record["phase"].as_str() {
+            Some("accepted") => return Ok(()),
+            Some("prepared") => match submit_prepared(session, &run, &mut record, &key) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.code == "blob_expired" => {},
+                Err(error) => return Err(error),
+            },
+            _ => {},
+        }
+        let share = required_string(&record, "share")?;
+        let description = crate::access::describe(session, share)?;
+        let version = preflight(&description, &Options::default())?;
+        if record["version_id"] != version {
+            return Err(Error::new(1, "version_changed", "The active version has changed"));
+        }
+        let bytes = data_tree::inventory(&record["inputs"], false)?.iter()
+            .filter_map(|entry| entry.file.as_ref().map(|file| file.size)).sum();
+        let ceiling = required_number(&description, "max_input_bytes")?.min(data_tree::MAX_TOTAL);
+        if bytes > ceiling {
+            return Err(data_tree::limit_error(bytes, ceiling));
+        }
+        output.submission_notice(required_string(&record, "local_id")?, required_string(&description["publisher"], "email")?)?;
+        upload_inputs(session, &run, &mut record)?;
+        submit_prepared(session, &run, &mut record, &key)
+    })();
+    if let Err(error) = admission {
+        return Err(error.with_details(event_data(&run, &record, true)));
+    }
+    finish_submission(session, &run, &mut record, wait, output)
 }
 
 pub fn init(session: &Session, path: &Path, share: &str, output: &Output) -> Result<u8> {
@@ -180,13 +214,13 @@ pub fn init(session: &Session, path: &Path, share: &str, output: &Output) -> Res
                 .map(|value| (name.clone(), value.clone()))
         })
         .collect();
-    let mut templates = vec![("parameters.json", canonical(&Value::Object(defaults))?)];
+    let mut templates = vec![("parameters.json", Some(canonical(&Value::Object(defaults))?))];
     let files = contract["files"].as_object().expect("checked declaration");
     templates.extend(
         files
             .iter()
             .filter(|(_, slot)| slot["required"] != false)
-            .map(|(name, _)| (name.as_str(), Vec::new())),
+            .map(|(name, slot)| (name.as_str(), (data_tree::declared_kind(slot) == Kind::File).then(Vec::new))),
     );
     if let Some(workspace) = Dir::open_optional(path)? {
         check_init(&workspace, session, share, &templates)?;
@@ -211,10 +245,17 @@ pub fn init(session: &Session, path: &Path, share: &str, output: &Output) -> Res
         if existing.contains(name) {
             preserved.push(path.clone());
         } else {
-            inputs.write_new(name, &contents, Mode::RUSR | Mode::WUSR)?;
+            if let Some(contents) = contents {
+                inputs.write_new(name, &contents, Mode::RUSR | Mode::WUSR)?;
+            } else {
+                inputs.mkdir(name)?;
+            }
             created.push(path.clone());
         }
-        if name != "parameters.json" && inputs.file(name)?.metadata()?.len() == 0 {
+        if name != "parameters.json" && match files[name]["kind"].as_str() {
+            Some("directory") => inputs.child(name)?.names()?.is_empty(),
+            _ => inputs.file(name)?.metadata()?.len() == 0,
+        } {
             missing.push(path);
         }
     }
@@ -242,8 +283,8 @@ fn check_init<'a>(
     workspace: &Dir,
     session: &Session,
     share: &str,
-    templates: &[(&'a str, Vec<u8>)],
-) -> Result<(bool, BTreeSet<&'a str>)> {
+    templates: &[(&'a str, Option<Vec<u8>>)],
+) -> Result<(bool, std::collections::BTreeSet<&'a str>)> {
     let mut bound = false;
     if let Some(meta) = open_metadata(workspace)?
         && let Some(binding) = verify_workspace(&meta, session)?
@@ -255,14 +296,16 @@ fn check_init<'a>(
         }
         bound = true;
     }
-    let mut existing = BTreeSet::new();
+    let mut existing = std::collections::BTreeSet::new();
     if workspace.stat("inputs")?.is_some() {
         let inputs = workspace.child("inputs")?;
-        for (name, _) in templates {
+        for (name, contents) in templates {
             if inputs.stat(*name)?.is_some() {
-                inputs
-                    .file(name)
-                    .map_err(|_| input::bad_path("Unsafe existing template", name))?;
+                if contents.is_some() {
+                    inputs.file(name).map_err(|_| input::bad_path("Unsafe existing template", name))?;
+                } else {
+                    inputs.child(name).map_err(|_| input::bad_path("Unsafe existing template", name))?;
+                }
                 existing.insert(*name);
             }
         }
@@ -300,26 +343,60 @@ fn prepare_request(record: &mut Value, entries: Vec<Value>) {
     record["phase"] = json!("prepared");
 }
 
-fn upload_file(session: &Session, run: &Dir, record: &mut Value) -> Result<()> {
-    let transfer = run.json("upload.json")?;
-    let key = required_id(&transfer, "key")?;
-    let reservation = &transfer["reservation"];
-    let mut entry = record["inputs"][0].clone();
-    let name = required_string(&entry, "path")?;
-    let inputs = run.child("inputs")?;
-    let frozen = inputs.file(name)?;
-    if frozen.metadata()?.len() != required_number(&entry, "size")? {
-        return Err(Error::corruption());
+fn reservation(record: &Value, entry: &Value) -> Value {
+    json!({"target": {"kind": "input", "share": record["share"], "version_id": record["version_id"]},
+           "size": entry["size"], "sha256": entry["sha256"]})
+}
+
+fn save_reservations(run: &Dir, record: &Value) -> Result<()> {
+    let transfers = run.mkdir("input-transfers")?;
+    for (index, entry) in record["inputs"].as_array().expect("frozen inventory is an array").iter().enumerate() {
+        if entry["kind"] == "file" {
+            transfers.mkdir(&index.to_string())?.write_json("reservation.json", &json!({
+                "key": local::unique(), "reservation": reservation(record, entry),
+            }))?;
+        }
     }
-    let blob = crate::sharing::publish_file(
-        |method, path| Ok(session.request(method, path)),
-        key,
-        reservation,
-        frozen,
-    )?;
-    entry["blob_id"] = json!(blob);
-    prepare_request(record, vec![entry]);
-    run.write_json("run.json", record)
+    Ok(())
+}
+
+fn upload_inputs(session: &Session, run: &Dir, record: &mut Value) -> Result<()> {
+    let raw = record["inputs"].as_array().ok_or_else(Error::corruption)?;
+    let entries = data_tree::inventory(&record["inputs"], false)?;
+    let inputs = run.child("inputs")?;
+    let transfers = run.ensure("input-transfers")?;
+    let mut attached = raw.clone();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(file) = &entry.file else { continue };
+        let journal = transfers.ensure(index.to_string())?;
+        let saved = if index == 0 && run.stat("upload.json")?.is_some() {
+            run.json("upload.json")?
+        } else {
+            journal.json("reservation.json")?
+        };
+        let expected = reservation(record, &raw[index]);
+        if saved["reservation"] != expected {
+            return Err(Error::corruption());
+        }
+        let (parent, name) = split(entry.path);
+        let folder = directory_at(&inputs, parent, false)?;
+        let frozen = folder.file(name)?;
+        if frozen.metadata()?.len() != file.size {
+            return Err(Error::corruption());
+        }
+        let blob = transfer::upload(|method, path| Ok(session.request(method, path)),
+            required_id(&saved, "key")?, &expected, frozen, &journal)?;
+        attached[index]["blob_id"] = json!(blob);
+    }
+    if record["phase"] == "prepared" {
+        if record["request"]["entries"] != json!(attached) {
+            return Err(Error::corruption());
+        }
+    } else {
+        prepare_request(record, attached);
+        run.write_json("run.json", record)?;
+    }
+    Ok(())
 }
 
 fn workspace_binding(session: &Session, share: &str) -> Value {

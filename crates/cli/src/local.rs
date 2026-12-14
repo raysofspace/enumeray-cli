@@ -3,6 +3,7 @@ use rustix::fs::{self, AtFlags, FlockOperation, Mode, OFlags};
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
@@ -521,19 +522,22 @@ pub fn input_contract(inputs: &Value) -> bool {
     };
     inputs.as_object().is_some_and(|item| item.len() == 2)
         && crate::parameters::valid_declaration(&inputs["parameters"])
-        && files.len() <= 1
+        && {
+            let mut keys = BTreeSet::new();
+            files.keys().all(|name| keys.insert(folded(name)))
+        }
         && files.iter().all(|(name, slot)| {
             portable(name).is_ok()
                 && !name.contains('/')
                 && folded(name) != "parameters.json"
                 && slot.as_object().is_some_and(|fields| {
                     fields.iter().all(|(key, value)| match key.as_str() {
-                        "kind" => value == "file",
+                        "kind" => value == "file" || value == "directory",
                         "required" => value.is_boolean(),
                         "label" => value.as_str().is_some_and(|text| {
                             !text.trim().is_empty() && text.chars().count() <= 120
                         }),
-                        "accept" => file_extensions(value),
+                        "accept" => slot["kind"] != "directory" && file_extensions(value),
                         _ => false,
                     })
                 })

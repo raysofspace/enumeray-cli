@@ -1,26 +1,21 @@
+use crate::data_tree::{SnapshotPlan, declared_kind, limit_error};
 use crate::local::{self, Dir, canonical, decode, required_number, same_file};
 use crate::{Error, Result, parameters};
 use rustix::fs::{self, Mode, Stat};
 use serde_json::{Value, json};
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-pub const MAX_FILE: u64 = 167_772_160_000;
+pub use crate::data_tree::MAX_FILE;
 
 pub struct Plan {
     pub parameters: Value,
     pub sources: Value,
-    file: Option<Source>,
+    tree: Option<SnapshotPlan>,
+    tree_names: Vec<String>,
     parameter_file: Option<Stat>,
     root: Option<Dir>,
     names: Vec<String>,
-}
-
-struct Source {
-    name: String,
-    file: File,
-    stat: Stat,
 }
 
 pub fn inspect(
@@ -60,9 +55,40 @@ pub fn inspect(
     let files = contract["files"].as_object().expect("checked declaration");
     let mut supplied = json!({});
     let mut parameter_file = None;
-    let mut file = None;
-    for name in &names {
+    let tree_names: Vec<_> = names
+        .iter()
+        .filter(|name| name.as_str() != "parameters.json")
+        .cloned()
+        .collect();
+    for name in &tree_names {
+        if !files.contains_key(name) {
+            return Err(bad_path("Undeclared input entry", name));
+        }
+    }
+    let tree = root
+        .as_ref()
+        .map(|directory| SnapshotPlan::inspect(directory, &tree_names))
+        .transpose()?;
+    for (name, slot) in files {
+        match tree.as_ref().and_then(|tree| tree.kind(name)) {
+            Some(kind) if kind != declared_kind(slot) => {
+                return Err(bad_path("Input entry has the wrong kind", name));
+            }
+            None if slot["required"] != false => {
+                return Err(bad_path("Required input entry is missing", name));
+            }
+            _ => {}
+        }
+    }
+    let ceiling = required_number(description, "max_input_bytes")?.min(crate::data_tree::MAX_TOTAL);
+    if let Some(tree) = &tree
+        && tree.bytes > ceiling
+    {
+        return Err(limit_error(tree.bytes, ceiling));
+    }
+    if names.iter().any(|name| name == "parameters.json") {
         let directory = root.as_ref().expect("the listing has a root");
+        let name = "parameters.json";
         let opened = directory
             .file(name)
             .map_err(|_| bad_path("Expected a safe regular input file", name))?;
@@ -71,48 +97,26 @@ pub fn inspect(
         if stat.st_dev != directory.identity()?.st_dev {
             return Err(bad_path("Input file crosses a mount boundary", name));
         }
-        if name == "parameters.json" {
-            let mut bytes = Vec::new();
-            (&opened)
-                .take(local::JSON_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > local::JSON_LIMIT
-                || !directory
-                    .stat(name)?
-                    .is_some_and(|after| same_file(&stat, &after))
-            {
-                return Err(bad_path("Parameter file changed or is too large", name));
-            }
-            supplied = decode(&bytes).map_err(|_| bad_path("Invalid parameter JSON", name))?;
-            parameter_file = Some(stat);
-        } else if files.contains_key(name) {
-            let ceiling = required_number(description, "max_input_bytes")?.min(MAX_FILE);
-            let size = u64::try_from(stat.st_size)
-                .map_err(|_| bad_path("Invalid input file length", name))?;
-            if size > ceiling {
-                return Err(Error::new(2, "limit_exceeded", "Input file exceeds the byte limit")
-                    .with_details(json!({"input_path": name, "total_bytes": size, "max_input_bytes": ceiling})));
-            }
-            file = Some(Source {
-                name: name.clone(),
-                file: opened,
-                stat,
-            });
-        } else {
-            return Err(bad_path("Undeclared input file", name));
+        let mut bytes = Vec::new();
+        (&opened)
+            .take(local::JSON_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > local::JSON_LIMIT
+            || !directory
+                .stat(name)?
+                .is_some_and(|after| same_file(&stat, &after))
+        {
+            return Err(bad_path("Parameter file changed or is too large", name));
         }
-    }
-    if let Some((name, slot)) = files.iter().next()
-        && slot["required"] != false
-        && file.is_none()
-    {
-        return Err(bad_path("Required input file is missing", name));
+        supplied = decode(&bytes).map_err(|_| bad_path("Invalid parameter JSON", name))?;
+        parameter_file = Some(stat);
     }
     let (parameters, sources) = parameter_values(&contract["parameters"], supplied, sets)?;
     Ok(Plan {
         parameters,
         sources,
-        file,
+        tree,
+        tree_names,
         parameter_file,
         root,
         names,
@@ -215,30 +219,10 @@ pub fn bad_path(message: &'static str, path: &str) -> Error {
 impl Plan {
     pub fn freeze(self, target: &Dir) -> Result<Value> {
         target.write_new("parameters.json", &canonical(&self.parameters)?, Mode::RUSR)?;
-        let mut inventory = Vec::new();
-        if let Some(mut item) = self.file {
-            let directory = self.root.as_ref().expect("the file has a source directory");
-            let mut frozen = target.create_file(&item.name, Mode::RUSR)?;
-            let expected_size = item.stat.st_size as u64;
-            let (size, digest) = crate::submission::copy_hashed(
-                (&mut item.file).take(expected_size + 1),
-                &mut frozen,
-            )?;
-            let after =
-                fs::fstat(&item.file).map_err(|_| Error::local("Could not verify frozen input"))?;
-            if !same_file(&item.stat, &after)
-                || size != expected_size
-                || !directory
-                    .stat(&item.name)?
-                    .is_some_and(|actual| same_file(&item.stat, &actual))
-            {
-                return Err(bad_path("Input changed while freezing", &item.name));
-            }
-            frozen.sync_all()?;
-            target.sync()?;
-            inventory
-                .push(json!({"kind": "file", "path": item.name, "size": size, "sha256": digest}));
-        }
+        let inventory = match (&self.root, self.tree) {
+            (Some(source), Some(tree)) => tree.freeze(source, target, &self.tree_names)?,
+            _ => Vec::new(),
+        };
         if let Some(root) = self.root {
             let parameters = root.stat("parameters.json")?;
             let unchanged = match (&self.parameter_file, &parameters) {
