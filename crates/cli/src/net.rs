@@ -296,11 +296,7 @@ impl Request {
             .builder
             .header("X-Part-SHA256", digest)
             .header("Content-Type", "application/octet-stream");
-        let deadline = self.collection_deadline;
-        let response = self.send_bulk(&[200], Some(bytes))?;
-        let body = read_bulk_json(response, JSON_LIMIT);
-        check_collection_deadline(deadline)?;
-        body
+        self.transfer_json_bounded(&[200], JSON_LIMIT, Some(bytes))
     }
 
     pub(crate) fn range(mut self, start: u64, end: u64) -> Self {
@@ -412,8 +408,21 @@ impl Request {
     }
 
     pub(crate) fn collection_observation(self, max: usize) -> Result<Value> {
+        self.transfer_json_bounded(&[200], max, None)
+    }
+
+    pub(crate) fn transfer_json(self, statuses: &[u16]) -> Result<Value> {
+        self.transfer_json_bounded(statuses, JSON_LIMIT, None)
+    }
+
+    fn transfer_json_bounded(
+        self,
+        statuses: &[u16],
+        max: usize,
+        bytes: Option<Bytes>,
+    ) -> Result<Value> {
         let deadline = self.collection_deadline;
-        let response = self.send_bulk(&[200], None)?;
+        let response = self.send_bulk(statuses, bytes)?;
         let body = read_bulk_json(response, max);
         check_collection_deadline(deadline)?;
         body
@@ -475,6 +484,9 @@ impl Request {
     }
 
     pub fn json_bounded(self, statuses: &[u16], max: usize) -> Result<Value> {
+        if self.worker.is_some() {
+            return self.transfer_json_bounded(statuses, max, None);
+        }
         let collection = self.collection_deadline;
         let body = read_json_bounded(self.send(statuses)?, max);
         collection.map(collection_remaining).transpose()?;
@@ -530,6 +542,9 @@ fn read_json_bounded(response: Response, max: usize) -> Result<Value> {
 }
 
 fn read_bulk_json(mut response: BulkResponse, max: usize) -> Result<Value> {
+    if response.status() == StatusCode::NO_CONTENT {
+        return Ok(Value::Null);
+    }
     let mut body = Vec::new();
     let mut buffer = [0; 8 * 1024];
     while body.len() <= max {

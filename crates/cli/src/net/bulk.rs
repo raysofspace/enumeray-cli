@@ -53,6 +53,19 @@ impl Transport {
         worker: Option<TransferAuthority>,
     ) -> Result<BulkResponse> {
         let request = request.build().map_err(|_| Error::network())?;
+        // The blocking builder already holds the canonical request body. Use
+        // its exact bytes while moving the request to progress-aware I/O.
+        let bytes = match bytes {
+            Some(bytes) => Some(bytes),
+            None => request
+                .body()
+                .map(|body| {
+                    body.as_bytes()
+                        .map(Bytes::copy_from_slice)
+                        .ok_or_else(|| Error::local("A transfer control request must be buffered"))
+                })
+                .transpose()?,
+        };
         let mut bulk = Request::new(request.method().clone(), request.url().clone());
         *bulk.headers_mut() = request.headers().clone();
         *bulk.version_mut() = request.version();
@@ -80,7 +93,7 @@ impl Transport {
             request
                 .headers_mut()
                 .insert(CONTENT_LENGTH, (bytes.len() as u64).into());
-            *request.body_mut() = Some(reqwest::Body::wrap(Part { bytes, activity }));
+            *request.body_mut() = Some(reqwest::Body::wrap(UploadBody { bytes, activity }));
         }
         limits.check()?;
         limits
@@ -129,13 +142,13 @@ impl Limits {
 }
 
 // Reqwest pulls the next frame as its request writer can accept it. There is
-// no eager producer queue, and both the part length and its bytes are fixed.
-struct Part {
+// no eager producer queue, and the request length and bytes are fixed.
+struct UploadBody {
     bytes: Bytes,
     activity: watch::Sender<Instant>,
 }
 
-impl Body for Part {
+impl Body for UploadBody {
     type Data = Bytes;
     type Error = Infallible;
 
@@ -213,7 +226,11 @@ mod tests {
     use reqwest::Method;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::mpsc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
     use std::thread;
 
     fn loopback(idle: Duration) -> Transport {
@@ -224,8 +241,12 @@ mod tests {
     }
 
     fn observation(url: &str, transport: &Transport) -> ClientRequest {
+        request(Method::GET, url, transport)
+    }
+
+    fn request(method: Method, url: &str, transport: &Transport) -> ClientRequest {
         ClientRequest {
-            builder: reqwest::blocking::Client::new().get(url),
+            builder: reqwest::blocking::Client::new().request(method, url),
             bulk: transport.clone(),
             worker: None,
             authority: None,
@@ -450,6 +471,87 @@ mod tests {
                 assert_eq!(error.code, "network_error");
                 assert!(error.retryable());
                 assert_eq!(error.retry_after, Some(Duration::from_secs(2)));
+            },
+        );
+    }
+
+    #[test]
+    fn reservation_preserves_canonical_bytes_and_a_truncated_conflict_is_retryable() {
+        let body = serde_json::json!({"target": {"kind": "input"}, "size": 7});
+        let exact = crate::local::canonical(&body).unwrap();
+        serve(
+            |mut request, headers| {
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.starts_with("post /api/v2/uploads http/1.1\r\n"));
+                assert!(headers.contains("content-type: application/json\r\n"));
+                assert!(headers.contains("idempotency-key: original-key\r\n"));
+                assert!(headers.contains(&format!("content-length: {}\r\n", exact.len())));
+                let mut received = vec![0; exact.len()];
+                request.read_exact(&mut received).unwrap();
+                assert_eq!(received, exact);
+                request.get_mut().write_all(b"HTTP/1.1 409 Conflict\r\nRetry-After: 2\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{").unwrap();
+            },
+            |url| {
+                let transfer = loopback(Duration::from_secs(2));
+                let error = request(Method::POST, &format!("{url}api/v2/uploads"), &transfer)
+                    .key("original-key")
+                    .value(&body)
+                    .unwrap()
+                    .transfer_json(&[201])
+                    .unwrap_err();
+                assert_eq!(error.code, "network_error");
+                assert!(error.retryable());
+                assert_eq!(error.retry_after, Some(Duration::from_secs(2)));
+            },
+        );
+    }
+
+    #[test]
+    fn worker_interrupt_stops_an_active_delivery_json_response() {
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let worker = TransferAuthority::fixture(
+            "fixture",
+            Arc::new(AtomicBool::new(true)),
+            Arc::clone(&interrupted),
+        );
+        let (started, reading) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        serve(
+            move |mut request, headers| {
+                assert!(headers.contains("x-lease-id: original-lease\r\n"));
+                let mut body = [0; 2];
+                request.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"{}");
+                request
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{",
+                    )
+                    .unwrap();
+                started.send(()).unwrap();
+                let _ = stalled.recv_timeout(Duration::from_secs(4));
+            },
+            |url| {
+                let transfer = loopback(Duration::from_secs(3));
+                thread::scope(|scope| {
+                    let stopped = scope.spawn(move || {
+                        reading.recv_timeout(Duration::from_secs(2)).unwrap();
+                        thread::sleep(Duration::from_millis(25));
+                        interrupted.store(true, Ordering::Release);
+                        Instant::now()
+                    });
+                    let result = request(Method::PUT, &url, &transfer)
+                        .for_worker(worker)
+                        .lease("original-lease")
+                        .value(&serde_json::json!({}))
+                        .unwrap()
+                        .json(&[200]);
+                    release.send(()).unwrap();
+                    assert!(stopped.join().unwrap().elapsed() < Duration::from_secs(2));
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code, "interrupted");
+                    assert_eq!(error.status, 130);
+                });
             },
         );
     }

@@ -374,8 +374,11 @@ fn seal(
                 }
             }
             last_attempt = Some(Instant::now());
-            let current: Progress =
-                read_as(request.send(Method::POST, &endpoint)?.json(&[200, 202])?)?;
+            let current: Progress = read_as(
+                request
+                    .send(Method::POST, &endpoint)?
+                    .transfer_json(&[200, 202])?,
+            )?;
             current.validate(size, &digest, Some(identity))?;
             if current.state == UploadState::Open {
                 return Err(Error::corruption());
@@ -423,7 +426,7 @@ fn open_upload(
                 .send(Method::POST, "/uploads")?
                 .key(key)
                 .value(body)?
-                .json(&[201])
+                .transfer_json(&[201])
         })
     };
     let reserved: Progress = read_as(match reserve(&journal.key, &reservation) {
@@ -468,7 +471,7 @@ fn inspect(
     let progress: Progress = read_as(
         request
             .send(Method::GET, &format!("/uploads/{}", identity.upload_id))?
-            .json(&[200])?,
+            .transfer_json(&[200])?,
     )?;
     progress.validate(size, digest, Some(identity))?;
     Ok(progress)
