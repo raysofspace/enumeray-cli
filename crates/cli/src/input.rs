@@ -28,30 +28,9 @@ pub fn inspect(
     if !local::input_contract(contract) {
         return Err(Error::invalid("Unsupported input declaration"));
     }
-    let root = match selected {
-        Some(path) => {
-            let path = local::resolve(&workspace.path, path);
-            check_root_path(&path, workspace, state_root)?;
-            Some(
-                Dir::open(&path, false)
-                    .map_err(|_| Error::invalid("Expected an existing safe --inputs directory"))?,
-            )
-        }
-        None if workspace.stat("inputs")?.is_some() => {
-            check_root_path(&workspace.path.join("inputs"), workspace, state_root)?;
-            Some(
-                workspace
-                    .child("inputs")
-                    .map_err(|_| bad_path("Expected a safe input directory", "inputs"))?,
-            )
-        }
-        None => None,
-    };
+    let root = open_input_root(workspace, selected, state_root)?;
     let names = match &root {
-        Some(root) => {
-            check_open_root(root, workspace, state_root)?;
-            root.names()?
-        }
+        Some(root) => root.names()?,
         None => Vec::new(),
     };
     let files = contract["files"].as_object().expect("checked declaration");
@@ -126,6 +105,61 @@ pub fn inspect(
     })
 }
 
+fn open_input_root(
+    workspace: &Dir,
+    selected: Option<&Path>,
+    state_root: &Path,
+) -> Result<Option<Dir>> {
+    let path = match selected {
+        Some(path) => local::resolve(&workspace.path, path),
+        None if workspace.stat("inputs")?.is_some() => workspace.path.join("inputs"),
+        None => return Ok(None),
+    };
+    check_root_path(&path, workspace, state_root)?;
+    let protected = [
+        directory_child(workspace, "runs")?,
+        directory_child(workspace, ".enumeray")?,
+        Dir::open_optional(state_root)?,
+    ];
+    let root = if selected.is_some() {
+        Dir::open_checked(&path, false, |opened, _| {
+            for private in protected.iter().flatten() {
+                if private.same_directory(opened)? {
+                    return Err(state_overlap());
+                }
+            }
+            check_other_workspace_runs(opened, &opened.path)
+        })
+        .map_err(|error| {
+            if error.code == "invalid_input" {
+                error
+            } else {
+                Error::invalid("Expected an existing safe --inputs directory")
+            }
+        })?
+    } else {
+        workspace
+            .child("inputs")
+            .map_err(|_| bad_path("Expected a safe input directory", "inputs"))?
+    };
+    if root.contains_directory(workspace)? {
+        return Err(state_overlap());
+    }
+    for private in protected.iter().flatten() {
+        if private.contains_directory(&root)? || root.contains_directory(private)? {
+            return Err(state_overlap());
+        }
+    }
+    for ancestor in root.path.ancestors() {
+        check_other_workspace_runs(&root, ancestor)?;
+    }
+    Ok(Some(root))
+}
+
+fn state_overlap() -> Error {
+    Error::invalid("The input directory overlaps Enumeray state")
+}
+
 fn check_root_path(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()> {
     for control in [
         &workspace.path.join("runs"),
@@ -133,9 +167,7 @@ fn check_root_path(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()
         state_root,
     ] {
         if path.starts_with(control) || control.starts_with(path) {
-            return Err(Error::invalid(
-                "The input directory overlaps Enumeray state",
-            ));
+            return Err(state_overlap());
         }
     }
     for ancestor in path.ancestors() {
@@ -146,41 +178,25 @@ fn check_root_path(path: &Path, workspace: &Dir, state_root: &Path) -> Result<()
                 ".enumeray" | ".ssh" | ".git" | ".hg" | ".svn"
             )
         }) {
-            return Err(Error::invalid(
-                "The input directory overlaps Enumeray state",
-            ));
+            return Err(state_overlap());
         }
     }
     Ok(())
 }
 
-fn check_open_root(root: &Dir, workspace: &Dir, state_root: &Path) -> Result<()> {
-    let protected = [
-        directory_child(workspace, "runs")?,
-        directory_child(workspace, ".enumeray")?,
-        Dir::open_optional(state_root)?,
-    ];
-    for private in protected.into_iter().flatten() {
-        if private.contains_directory(root)? || root.contains_directory(&private)? {
-            return Err(Error::invalid(
-                "The input directory overlaps Enumeray state",
-            ));
-        }
-    }
-    for ancestor in root.path.ancestors() {
-        let name = ancestor.file_name().and_then(|name| name.to_str());
-        if name.map(local::folded).as_deref() == Some("runs")
-            && let Some(parent) = ancestor.parent()
-            && let Some(parent) = Dir::open_optional(parent)?
-            && let Some(runs) = directory_child(&parent, "runs")?
-            && runs.contains_directory(root)?
-            && parent.stat(".enumeray")?.is_some()
-            && parent.child(".enumeray")?.stat("workspace.json")?.is_some()
-        {
-            return Err(Error::invalid(
-                "The input directory overlaps another workspace's runs",
-            ));
-        }
+fn check_other_workspace_runs(root: &Dir, ancestor: &Path) -> Result<()> {
+    let name = ancestor.file_name().and_then(|name| name.to_str());
+    if name.map(local::folded).as_deref() == Some("runs")
+        && let Some(parent) = ancestor.parent()
+        && let Some(parent) = Dir::open_optional(parent)?
+        && let Some(runs) = directory_child(&parent, "runs")?
+        && runs.contains_directory(root)?
+        && parent.stat(".enumeray")?.is_some()
+        && parent.child(".enumeray")?.stat("workspace.json")?.is_some()
+    {
+        return Err(Error::invalid(
+            "The input directory overlaps another workspace's runs",
+        ));
     }
     Ok(())
 }
@@ -323,6 +339,29 @@ mod tests {
             "parameters": {"type": "object", "additionalProperties": false, "properties": {}},
         }});
 
+        let fresh_alias = fixture.stat("Workspace").unwrap().is_some();
+        let fresh = fixture.ensure("Workspace").unwrap();
+        fresh
+            .write_new("readings.csv", b"fixture", Mode::RUSR)
+            .unwrap();
+        let plan = inspect(
+            &workspace,
+            Some(&fresh.path),
+            &state.path,
+            &description,
+            &[],
+        );
+        if fresh_alias {
+            let error = plan.err().expect("a fresh workspace alias was accepted");
+            assert_eq!(error.code, "invalid_input");
+            assert!(error.message.contains("overlaps"));
+        } else {
+            assert!(
+                plan.is_ok(),
+                "an independent workspace sibling was rejected"
+            );
+        }
+
         for (root, reserved, spelling) in [
             (&workspace, "runs", "RuNs"),
             (&other, "runs", "RuNs"),
@@ -344,6 +383,11 @@ mod tests {
                 let error = plan.err().expect("a reserved directory alias was accepted");
                 assert_eq!(error.code, "invalid_input");
                 assert!(error.message.contains("overlaps"));
+                let missing = input.join("missing");
+                let error = inspect(&workspace, Some(&missing), &state.path, &description, &[])
+                    .err()
+                    .expect("an alias through a reserved directory was accepted");
+                assert!(error.message.contains("overlaps"));
                 assert_eq!(
                     control
                         .child("existing-run")
@@ -358,15 +402,6 @@ mod tests {
                 assert!(plan.is_ok(), "an independent input directory was rejected");
                 assert!(control.stat("existing-run").unwrap().is_none());
             }
-        }
-
-        if fixture.stat("Workspace").unwrap().is_some() {
-            let ancestor = fixture.path.join("Workspace");
-            let error = inspect(&workspace, Some(&ancestor), &state.path, &description, &[])
-                .err()
-                .expect("an ancestor of a reserved directory was accepted");
-            assert_eq!(error.code, "invalid_input");
-            assert!(error.message.contains("overlaps"));
         }
 
         workspace
