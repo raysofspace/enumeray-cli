@@ -14,6 +14,7 @@ mod transfer;
 mod worker_session;
 
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -54,7 +55,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Error {
     status: u8,
     code: String,
-    message: &'static str,
+    message: Cow<'static, str>,
     retryable: bool,
     retry_after: Option<Duration>,
     request_id: Option<String>,
@@ -67,7 +68,7 @@ impl Error {
         Self {
             status,
             code: code.to_owned(),
-            message,
+            message: Cow::Borrowed(message),
             retryable: false,
             retry_after: None,
             request_id: None,
@@ -170,7 +171,7 @@ impl Error {
                 .and_then(|message| message.split_once(" bytes, exceeding the "))
             && let (Ok(size), Ok(ceiling)) = (size.parse::<u64>(), ceiling.parse::<u64>())
         {
-            error.message = "Input inventory exceeds the byte limit";
+            error.message = "Input inventory exceeds the byte limit".into();
             error.details = Box::new(json!({"total_bytes": size, "max_input_bytes": ceiling}));
         }
         if status == 413
@@ -183,16 +184,16 @@ impl Error {
                 })
                 .and_then(|value| value.parse::<u64>().ok())
         {
-            error.message = "The file exceeds the service byte limit";
-            error.details = Box::new(json!({"max_file_bytes": ceiling}));
+            error.message =
+                format!("The file exceeds the service limit of {ceiling} bytes.").into();
         }
         if status == 503 && code == "unavailable" {
             error.message = match service_message {
                 "Storage budget is temporarily exhausted. Retry the original request." => {
-                    "Storage budget is temporarily exhausted. Retry the original request."
+                    "Storage budget is temporarily exhausted. Retry the original request.".into()
                 }
                 "Bulk transfer capacity is busy. Retry the original request." => {
-                    "Bulk transfer capacity is busy. Retry the original request."
+                    "Bulk transfer capacity is busy. Retry the original request.".into()
                 }
                 _ => error.message,
             };
@@ -246,15 +247,20 @@ impl Error {
         self
     }
 
+    fn with_recovery_action(mut self, action: &str) -> Self {
+        if self.retryable() {
+            let reason = self
+                .message
+                .trim_end_matches(". Retry the original request.");
+            self.message = format!("{}. {action}", reason.trim_end_matches('.')).into();
+        }
+        self
+    }
+
     fn data(&self) -> Value {
         let mut data = self.details.as_object().cloned().unwrap_or_default();
         data.insert("code".into(), json!(self.code));
-        let message = if data.remove("max_file_bytes").is_some() {
-            json!(self.to_string())
-        } else {
-            json!(self.message)
-        };
-        data.insert("message".into(), message);
+        data.insert("message".into(), json!(self.message));
         data.insert("retryable".into(), json!(self.retryable));
         if let Some(id) = &self.request_id {
             data.insert("request_id".into(), json!(id));
@@ -265,7 +271,7 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str(self.message)?;
+        out.write_str(&self.message)?;
         match self.code.as_str() {
             "binding_mismatch" => {
                 if let (Some(service), Some(account)) = (
@@ -295,8 +301,6 @@ impl fmt::Display for Error {
                     self.details["max_input_bytes"].as_u64(),
                 ) {
                     write!(out, ". Found {size} bytes with a limit of {ceiling} bytes.")?;
-                } else if let Some(ceiling) = self.details["max_file_bytes"].as_u64() {
-                    write!(out, ". The limit is {ceiling} bytes.")?;
                 }
             }
             "release_unavailable" => {
@@ -1130,16 +1134,15 @@ mod tests {
                 failure.data()["message"]
                     .as_str()
                     .unwrap()
-                    .contains("The limit is 48 bytes")
+                    .contains("48 bytes")
             );
-            assert!(failure.to_string().contains("The limit is 48 bytes"));
+            assert!(failure.to_string().contains("48 bytes"));
             assert!(!failure.retryable());
         }
         let unknown = Error::service(
             413,
             &json!({"code": "limit_exceeded", "message": "The input file exceeds its 48 bytes limit. Private text."}),
         );
-        assert!(unknown.data()["max_file_bytes"].is_null());
         assert!(!unknown.to_string().contains("Private text"));
     }
 
@@ -1154,6 +1157,11 @@ mod tests {
         assert_eq!(
             failure.to_string(),
             "Storage budget is temporarily exhausted. Retry the original request."
+        );
+        let recovery = failure.with_recovery_action("Resume with `enumeray submit --resume r123`.");
+        assert_eq!(
+            recovery.data()["message"],
+            "Storage budget is temporarily exhausted. Resume with `enumeray submit --resume r123`."
         );
     }
 }

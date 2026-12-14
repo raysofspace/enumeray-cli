@@ -589,7 +589,7 @@ fn synchronize(
 
 fn recovery_message(mut error: Error) -> Error {
     if error.status != 130 {
-        error.message = SIGN_IN;
+        error.message = SIGN_IN.into();
     }
     error
 }

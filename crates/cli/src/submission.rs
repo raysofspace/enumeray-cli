@@ -141,11 +141,7 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
         submit_prepared(session, &run, &mut record, &idempotency_key)
     })();
     if let Err(error) = admission {
-        let mut data = error.details.as_object().cloned().unwrap_or_default();
-        if let Value::Object(run) = event_data(&run, &record, true) {
-            data.extend(run);
-        }
-        return Err(error.with_details(Value::Object(data)));
+        return Err(submission_error(error, &run, &record));
     }
     let accepted = Instant::now();
     finish_submission(session, &run, &mut record, options.wait, accepted, output)
@@ -235,11 +231,7 @@ fn resume(
         submit_prepared(session, &run, &mut record, &key)
     })();
     if let Err(error) = admission {
-        let mut data = error.details.as_object().cloned().unwrap_or_default();
-        if let Value::Object(run) = event_data(&run, &record, true) {
-            data.extend(run);
-        }
-        return Err(error.with_details(Value::Object(data)));
+        return Err(submission_error(error, &run, &record));
     }
     let accepted = accepted.unwrap_or_else(Instant::now);
     finish_submission(session, &run, &mut record, wait, accepted, output)
@@ -947,6 +939,18 @@ fn event_data(run: &Dir, record: &Value, submit: bool) -> Value {
     event
 }
 
+fn submission_error(mut error: Error, run: &Dir, record: &Value) -> Error {
+    let mut data = error.details.as_object().cloned().unwrap_or_default();
+    if let Value::Object(event) = event_data(run, record, true) {
+        data.extend(event);
+    }
+    if let Ok(id) = resolve_local_id(record) {
+        error =
+            error.with_recovery_action(&format!("Resume with `enumeray submit --resume {id}`."));
+    }
+    error.with_details(Value::Object(data))
+}
+
 fn finish(
     result: Result<bool>,
     run: &Dir,
@@ -977,7 +981,13 @@ fn finish(
             output.emit("pending", event)?;
             Ok(3)
         }
-        Err(error) => Err(error.with_details(event)),
+        Err(mut error) => {
+            if let Ok(id) = resolve_local_id(record) {
+                error = error
+                    .with_recovery_action(&format!("Resume with `enumeray collect {id} --wait`."));
+            }
+            Err(error.with_details(event))
+        }
     }
 }
 
