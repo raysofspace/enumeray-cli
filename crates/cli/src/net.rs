@@ -13,6 +13,7 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -465,7 +466,7 @@ impl Request {
             && error.retryable()
             && body["error"]["message"].as_str() == Some(VERIFICATION_RETRY_MESSAGE)
         {
-            error.message = VERIFICATION_RETRY_MESSAGE;
+            error.message = Cow::Borrowed(VERIFICATION_RETRY_MESSAGE);
         }
         error.retry_after = retry_after;
         Err(error)
