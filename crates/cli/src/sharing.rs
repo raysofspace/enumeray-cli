@@ -1,8 +1,10 @@
 use crate::access;
-use crate::local::{self, Dir, canonical, hash, required_id, required_number, required_string};
+use crate::data_tree::{self, Kind, SnapshotPlan, directory_at, split};
+use crate::local::{self, Dir, canonical, required_id, required_number, required_string};
 use crate::net::{self, Session};
 use crate::publication::{self, Program, Release};
 use crate::submission::copy_hashed;
+use crate::transfer::{self, Blob};
 use crate::worker_session::{Validity, Worker};
 use crate::{Error, Output, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,7 +14,7 @@ use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Child, Command, ExitStatus, Stdio};
@@ -23,15 +25,15 @@ use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const SUPERVISOR: &str = "enumeray-local-supervisor";
-const PART_SIZE: usize = 16 * 1024 * 1024;
 const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
-const FILE_LIMIT: u64 = 10_000 * PART_SIZE as u64;
+const FILE_LIMIT: u64 = data_tree::MAX_FILE;
 
 pub fn serve(
     session: &Session,
     project: &Dir,
     name: Option<&str>,
     invite: Option<&str>,
+    max_input_bytes: Option<Option<u64>>,
     output: &Output,
 ) -> Result<u8> {
     let project_meta = project.ensure(".enumeray")?;
@@ -82,9 +84,20 @@ pub fn serve(
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&interrupted))?;
     let worker = Worker::issue(session, share, worker_id)?;
-    let lease = json!({"lease_id": worker.lease, "ready": false});
+    let mut lease = json!({"lease_id": worker.lease, "ready": false});
+    if let Some(limit) = max_input_bytes {
+        lease["max_input_bytes"] = json!(limit);
+    }
     home.write_json("lease.json", &lease)?;
-    worker.renew(&lease)?;
+    for attempt in 0.. {
+        match worker.renew(&lease) {
+            Ok(_) => break,
+            Err(error) if error.retryable() && attempt < 2 => {
+                thread::sleep(Duration::from_millis(200))
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let authority = Arc::new(AtomicBool::new(true));
     let maintenance = worker.maintain(Arc::clone(&authority));
     let result = (|| {
@@ -578,33 +591,35 @@ impl ExecutionContext<'_> {
             if parameters != submitted["parameters"] {
                 return Err(Error::local("Assignment omitted effective parameters"));
             }
-            let input = assigned_input(&declaration["files"], &submitted["entries"])?;
+            let input = assigned_inputs(&declaration["files"], &submitted["entries"])?;
+            let scratch = job.ensure("downloads")?;
             prepare_execution(&job, &parameters, |inputs| {
-                if let Some(input) = &input {
-                    let response = self
-                        .worker
-                        .request(Method::GET, &format!("/blobs/{}", input.blob))?
-                        .send(&[200])?;
-                    let headers = response.headers();
-                    if response.content_length() != Some(input.size)
-                        || headers
-                            .get("x-blob-sha256")
-                            .and_then(|value| value.to_str().ok())
-                            != Some(input.digest)
-                        || headers
-                            .get("content-type")
-                            .and_then(|value| value.to_str().ok())
-                            != Some("application/octet-stream")
-                    {
-                        return Err(Error::corruption());
+                for entry in &input {
+                    let (parent, name) = split(entry.path);
+                    let folder = directory_at(inputs, parent, false)?;
+                    if let Some(file) = &entry.file {
+                        transfer::download(
+                            |method, path| self.worker.request(method, path),
+                            &scratch,
+                            Blob {
+                                id: file.blob.expect("validated blob ID"),
+                                size: file.size,
+                                digest: file.digest,
+                            },
+                            &folder,
+                            name,
+                            None,
+                            || {
+                                if !same_directory(&folder, &directory_at(inputs, parent, false)?)?
+                                {
+                                    return Err(Error::local("Worker input destination changed"));
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    } else {
+                        folder.ensure(name)?;
                     }
-                    let mut frozen = inputs.create_file(input.path, Mode::RUSR)?;
-                    let (size, digest) = copy_hashed(response.take(input.size + 1), &mut frozen)?;
-                    if size != input.size || digest != input.digest {
-                        return Err(Error::corruption());
-                    }
-                    frozen.sync_all()?;
-                    inputs.sync()?;
                 }
                 Ok(())
             })?;
@@ -763,52 +778,34 @@ impl ExecutionContext<'_> {
     }
 }
 
-struct AssignedInput<'a> {
-    path: &'a str,
-    blob: &'a str,
-    size: u64,
-    digest: &'a str,
-}
-
-fn assigned_input<'a>(slots: &Value, entries: &'a Value) -> Result<Option<AssignedInput<'a>>> {
-    let entries = entries
-        .as_array()
-        .ok_or_else(|| Error::local("Invalid assignment input inventory"))?;
-    let Some(entry) = entries.first() else {
-        let required = slots
-            .as_object()
-            .is_some_and(|slots| slots.values().any(|slot| slot["required"] != false));
-        return if required {
-            Err(Error::local("Assignment omitted a required input"))
+fn assigned_inputs<'a>(slots: &Value, entries: &'a Value) -> Result<Vec<data_tree::Entry<'a>>> {
+    let inventory = data_tree::inventory(entries, true)?;
+    let roots = inventory.iter().filter(|entry| !entry.path.contains('/'));
+    let declared = slots
+        .as_object()
+        .ok_or_else(|| Error::local("Invalid input declaration"))?;
+    for entry in roots.clone() {
+        let slot = declared
+            .get(entry.path)
+            .ok_or_else(|| Error::local("Assignment contains an undeclared input"))?;
+        let kind = if entry.file.is_some() {
+            Kind::File
         } else {
-            Ok(None)
+            Kind::Directory
         };
-    };
-    let path = required_string(entry, "path")?;
-    let digest = required_string(entry, "sha256")?;
-    let size = required_number(entry, "size")?;
-    if entries.len() != 1
-        || entry["kind"] != "file"
-        || !slots
-            .as_object()
-            .is_some_and(|slots| slots.contains_key(path))
-        || path.contains('/')
-        || size > FILE_LIMIT
-        || digest.len() != 64
-        || !local::lower_hex(digest)
-        || !entry.as_object().is_some_and(|entry| entry.len() == 5)
-    {
-        return Err(Error::local(
-            "Assignment input does not match the pinned declaration",
-        ));
+        if data_tree::declared_kind(slot) != kind || local::folded(entry.path) == "parameters.json"
+        {
+            return Err(Error::local(
+                "Assignment input does not match the pinned declaration",
+            ));
+        }
     }
-    local::portable(path)?;
-    Ok(Some(AssignedInput {
-        path,
-        blob: required_id(entry, "blob_id")?,
-        size,
-        digest,
-    }))
+    if declared.iter().any(|(path, slot)| {
+        slot["required"] != false && !roots.clone().any(|entry| entry.path == path)
+    }) {
+        return Err(Error::local("Assignment omitted a required input"));
+    }
+    Ok(inventory)
 }
 
 fn prepare_execution(
@@ -821,10 +818,17 @@ fn prepare_execution(
             "Execution directory already exists without a launch record",
         ));
     }
-    let staging = job.mkdir(".prepare")?;
+    let staging = job.ensure(".prepare")?;
     let result = (|| {
-        let inputs = staging.mkdir("inputs")?;
-        inputs.write_new("parameters.json", &canonical(parameters)?, Mode::RUSR)?;
+        let inputs = staging.ensure("inputs")?;
+        let effective = canonical(parameters)?;
+        if inputs.stat("parameters.json")?.is_some() {
+            if inputs.read("parameters.json", crate::parameters::MAX_BYTES)? != effective {
+                return Err(Error::corruption());
+            }
+        } else {
+            inputs.write_new("parameters.json", &effective, Mode::RUSR)?;
+        }
         fill(&inputs)?;
         staging.mkdir("outputs")?;
         staging.mkdir("work")?;
@@ -834,7 +838,7 @@ fn prepare_execution(
         staging.mkdir("state")?;
         job.rename(".prepare", job, "execution")
     })();
-    if result.is_err() && job.stat(".prepare")?.is_some() {
+    if result.as_ref().is_err_and(|error| !error.retryable()) && job.stat(".prepare")?.is_some() {
         std::fs::remove_dir_all(&staging.path)?;
         job.sync()?;
     }
@@ -1480,147 +1484,117 @@ fn publish_outputs(
     outputs: &Dir,
     assignment: &Value,
 ) -> Result<Value> {
-    let declarations = release.manifest["outputs"]
+    let snapshot = if job.stat("output-snapshot")?.is_some() {
+        job.child("output-snapshot")?
+    } else {
+        let staged = format!(".output-{}", local::unique());
+        let snapshot = job.mkdir(&staged)?;
+        let captured = snapshot_outputs(release, outputs, &snapshot, assignment);
+        if let Err(error) = captured {
+            let _ = std::fs::remove_dir_all(&snapshot.path);
+            return Err(error);
+        }
+        job.rename(&staged, job, "output-snapshot")?;
+        job.child("output-snapshot")?
+    };
+    let mut result = snapshot.json("inventory.json")?;
+    let inventory = data_tree::inventory(&result["entries"], false)?;
+    let bytes = snapshot.child("bytes")?;
+    let uploads = job.ensure("uploads")?;
+    let run = required_id(&assignment["run"], "run_id")?;
+    let assigned = required_id(assignment, "assignment_id")?;
+    let mut pairs = Vec::new();
+    for (index, entry) in inventory.iter().enumerate() {
+        let Some(file) = &entry.file else { continue };
+        let (parent, name) = split(entry.path);
+        let reservation = json!({"target": {"kind": "output", "run_id": run, "assignment_id": assigned},
+                                 "size": file.size, "sha256": file.digest});
+        let key = saved_key(&uploads, &format!("{index}.json"), &reservation)?;
+        let source = directory_at(&bytes, parent, false)?.file(name)?;
+        let blob = transfer::upload(
+            |method, path| worker.request(method, path),
+            &key,
+            &reservation,
+            source,
+            &uploads,
+        )?;
+        pairs.push((index, blob));
+    }
+    for (index, blob) in pairs {
+        result["entries"][index]["blob_id"] = json!(blob);
+    }
+    Ok(result)
+}
+
+fn snapshot_outputs(
+    release: &Release,
+    outputs: &Dir,
+    snapshot: &Dir,
+    assignment: &Value,
+) -> Result<()> {
+    let slots = release.manifest["outputs"]
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
     let mut complete = assignment["run"]["state"] == "succeeded";
     let cap = required_number(&assignment["run"], "max_output_bytes")?;
+    let target = snapshot.mkdir("bytes")?;
     let mut entries = Vec::new();
     let mut total = 0u64;
-    let uploads = job.ensure("uploads")?;
-    for (index, (name, declaration)) in declarations.iter().enumerate() {
-        let Some(stat) = outputs.stat(name)? else {
+    for name in outputs.names()? {
+        if !slots.contains_key(&name) {
+            eprintln!("Ignored undeclared output {}", crate::terminal_line(&name));
+        }
+    }
+    for (name, declaration) in slots {
+        if outputs.stat(name)?.is_none() {
             if declaration["required"] != false {
+                eprintln!("Missing required output {}", crate::terminal_line(name));
                 complete = false;
             }
             continue;
-        };
-        if !local::regular(&stat) || stat.st_dev != outputs.identity()?.st_dev {
-            complete = false;
-            continue;
         }
-        let maximum = cap.saturating_sub(total).min(167_772_160_000);
-        let Some((snapshot, size, sha256)) =
-            snapshot_output(&uploads, outputs, name, &stat, maximum)?
-        else {
-            complete = false;
-            continue;
-        };
-        let run = required_id(&assignment["run"], "run_id")?;
-        let assigned = required_id(assignment, "assignment_id")?;
-        let reservation = json!({"target": {"kind": "output", "run_id": run, "assignment_id": assigned}, "size": size, "sha256": sha256});
-        let key = saved_key(&uploads, &format!("{index}.json"), &reservation)?;
-        let blob = publish_file(
-            |method, path| worker.request(method, path),
-            &key,
-            &reservation,
-            snapshot,
-        )?;
-        total += size;
-        entries.push(
-            json!({"path": name, "kind": "file", "size": size, "sha256": sha256, "blob_id": blob}),
-        );
-    }
-    Ok(json!({"complete": complete, "entries": entries}))
-}
-
-fn snapshot_output(
-    snapshot_dir: &Dir,
-    outputs: &Dir,
-    name: &str,
-    before: &rustix::fs::Stat,
-    cap: u64,
-) -> Result<Option<(File, u64, String)>> {
-    let original_size =
-        u64::try_from(before.st_size).map_err(|_| Error::local("Invalid output size"))?;
-    if original_size > cap {
-        return Ok(None);
-    }
-    let source = outputs.file(name)?;
-    let opened = rustix::fs::fstat(&source)
-        .map_err(|_| Error::local("Could not check the opened output file"))?;
-    if !local::same_file(before, &opened) {
-        return Ok(None);
-    }
-    let mut snapshot = snapshot_dir.private_scratch()?;
-    let (size, sha256) = copy_hashed((&source).take(original_size + 1), &mut snapshot)?;
-    let after = rustix::fs::fstat(&source)
-        .map_err(|_| Error::local("Could not check the frozen output file"))?;
-    if size != original_size
-        || !local::same_file(before, &after)
-        || !outputs
-            .stat(name)?
-            .is_some_and(|visible| local::same_file(before, &visible))
-    {
-        return Ok(None);
-    }
-    snapshot.rewind()?;
-    Ok(Some((snapshot, size, sha256)))
-}
-
-pub fn publish_file(
-    request: impl Fn(Method, &str) -> Result<net::Request>,
-    key: &str,
-    reservation: &Value,
-    mut source: impl Read,
-) -> Result<String> {
-    let upload = request(Method::POST, "/uploads")?
-        .key(key)
-        .value(reservation)?
-        .json(&[201])?;
-    let upload_id = required_id(&upload, "upload_id")?;
-    let blob_id = required_id(&upload, "blob_id")?;
-    if upload["size"] != reservation["size"]
-        || upload["sha256"] != reservation["sha256"]
-        || upload["part_size"] != PART_SIZE
-    {
-        return Err(Error::local(
-            "The service reserved a different file fingerprint",
-        ));
-    }
-    let mut remaining = required_number(reservation, "size")?;
-    let mut part = 1u32;
-    while remaining > 0 {
-        let size = remaining.min(PART_SIZE as u64) as usize;
-        let mut bytes = vec![0; size];
-        source.read_exact(&mut bytes)?;
-        let digest = hash(&bytes);
-        let reply = request(Method::PUT, &format!("/uploads/{upload_id}/parts/{part}"))?
-            .part(bytes, &digest)
-            .json(&[200])?;
-        if reply["part"] != part || reply["size"] != size || reply["sha256"] != digest {
-            return Err(Error::local(
-                "The service did not acknowledge the exact file part",
-            ));
+        let roots = [name.to_owned()];
+        let candidate = SnapshotPlan::inspect(outputs, &roots);
+        let frozen = candidate.and_then(|candidate| {
+            if candidate.kind(name) != Some(data_tree::declared_kind(declaration))
+                || candidate.bytes > cap.saturating_sub(total)
+                || entries.len() + candidate.len() > data_tree::MAX_ENTRIES
+            {
+                return Err(Error::invalid("Output declaration or limit did not match"));
+            }
+            let staging = snapshot.mkdir(&format!(".slot-{}", local::unique()))?;
+            let files = candidate.freeze(outputs, &staging, &roots);
+            if files.is_ok() {
+                staging.rename(name, &target, name)?;
+            }
+            std::fs::remove_dir_all(&staging.path)?;
+            Ok((files?, candidate.bytes))
+        });
+        match frozen {
+            Ok((paths, bytes)) => {
+                total += bytes;
+                entries.extend(paths);
+            }
+            Err(error) => {
+                complete = false;
+                eprintln!(
+                    "Could not retain output {}. {error}",
+                    crate::terminal_line(name)
+                );
+            }
         }
-        part += 1;
-        remaining -= size as u64;
     }
-    let mut verified =
-        request(Method::POST, &format!("/uploads/{upload_id}/complete"))?.json(&[200, 202])?;
-    for _ in 0..100 {
-        if verified["state"] == "verified" {
-            break;
-        }
-        thread::sleep(Duration::from_millis(200));
-        verified = request(Method::GET, &format!("/uploads/{upload_id}"))?.json(&[200])?;
-    }
-    if verified["state"] != "verified"
-        || verified["size"] != reservation["size"]
-        || verified["sha256"] != reservation["sha256"]
-        || verified["upload_id"] != upload_id
-        || verified["blob_id"] != blob_id
-    {
-        return Err(Error::local(
-            "The service did not verify the exact file object",
-        ));
-    }
-    Ok(blob_id.to_owned())
+    entries.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+    snapshot.write_json(
+        "inventory.json",
+        &json!({"complete": complete, "entries": entries}),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local::hash;
 
     #[test]
     fn smoke_pass_requires_a_timely_flush_of_the_positive_proof() {
@@ -2019,21 +1993,17 @@ mod tests {
         outputs
             .write_new("result", b"verified bytes", PRIVATE)
             .unwrap();
-        let initial = outputs.stat("result").unwrap().unwrap();
-        let (mut frozen, size, sha256) =
-            snapshot_output(&uploads, &outputs, "result", &initial, 100)
-                .unwrap()
-                .unwrap();
+        let roots = ["result".to_owned()];
+        let initial = SnapshotPlan::inspect(&outputs, &roots).unwrap();
+        let entries = initial.freeze(&outputs, &uploads, &roots).unwrap();
         outputs.remove_file("result").unwrap();
         outputs
             .write_new("result", b"replacement", PRIVATE)
             .unwrap();
-        assert!(uploads.names().unwrap().is_empty());
-        let mut bytes = Vec::new();
-        frozen.read_to_end(&mut bytes).unwrap();
-        assert_eq!(size, 14);
+        let bytes = uploads.read("result", 100).unwrap();
+        assert_eq!(entries[0]["size"], 14);
         assert_eq!(bytes, b"verified bytes");
-        assert_eq!(sha256, hash(&bytes));
+        assert_eq!(entries[0]["sha256"], hash(&bytes));
         std::fs::remove_dir_all(test_dir.path).unwrap();
     }
 

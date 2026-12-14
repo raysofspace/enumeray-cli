@@ -6,8 +6,6 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;
 
-pub use crate::data_tree::MAX_FILE;
-
 pub struct Plan {
     pub parameters: Value,
     pub sources: Value,

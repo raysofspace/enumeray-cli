@@ -41,7 +41,7 @@ pub fn limit_error(size: u64, ceiling: u64) -> Error {
     Error::new(
         2,
         "limit_exceeded",
-        format!("Input inventory has {size} bytes, exceeding the {ceiling} bytes limit"),
+        "Input inventory exceeds the byte limit",
     )
     .with_details(json!({"total_bytes": size, "max_input_bytes": ceiling}))
 }

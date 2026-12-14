@@ -1,6 +1,7 @@
 mod access;
 mod auth;
 mod auth_store;
+mod collection;
 mod data_tree;
 mod input;
 mod local;
@@ -26,7 +27,7 @@ const HELP: &str = "enumeray [--json] [-C DIR] <command>
 Development build, API major 2.
 
   auth login|status|logout   Manage the active account
-  share [PATH] [--name NAME] [--with EMAIL]
+  share [PATH] [--name NAME] [--with EMAIL] [--max-input-bytes BYTES|default]
                              Publish and serve a local program
   shares                     List accessible published shares
   describe SHARE             Show a published share's contract
@@ -35,7 +36,10 @@ Development build, API major 2.
                              Submit to a published share
   submit [SHARE] --validate-only [--inputs DIR] [--set KEY=JSON] [--expect-version ID]
                              Check inputs and report effective parameters
-  collect RUN [--wait]       Verify and save a workspace run's results
+  submit --resume RUN [--wait]
+                             Resume the saved request and input transfers
+  collect RUN [--wait] [--output DIR | --file PATH]
+                             Verify and save a workspace run's results
   access invite SHARE EMAIL  Create a private invitation file
   access list SHARE          List invitations and grants
   access accept --invite-file PATH
@@ -431,6 +435,7 @@ enum Command {
         path: PathBuf,
         name: Option<String>,
         invite: Option<String>,
+        max_input_bytes: Option<Option<u64>>,
     },
     Shares,
     Describe(String),
@@ -449,10 +454,7 @@ enum Command {
         path: PathBuf,
     },
     Submit(submission::Options),
-    Collect {
-        run: String,
-        wait: bool,
-    },
+    Collect(submission::Collect),
 }
 
 struct Arguments {
@@ -547,23 +549,44 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
         }
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
         [verb, rest @ ..] if *verb == "collect" => {
-            let mut selected = None;
+            let mut options = submission::Collect {
+                selector: String::new(),
+                wait: false,
+                file: None,
+                output: None,
+            };
             let mut literal = false;
-            let mut wait = false;
-            for argument in rest {
+            let mut arguments = rest.iter();
+            while let Some(argument) = arguments.next() {
+                if !literal {
+                    if let Some(path) = path_option(argument, "--output", &mut arguments)? {
+                        if options.output.replace(path.into()).is_some() {
+                            return Err(Error::usage());
+                        }
+                        continue;
+                    }
+                    if let Some(path) = value_option(argument, "--file", &mut arguments)? {
+                        let path = path.to_str().ok_or_else(Error::usage)?;
+                        local::portable(path)?;
+                        if options.file.replace(path.to_owned()).is_some() {
+                            return Err(Error::usage());
+                        }
+                        continue;
+                    }
+                }
                 match argument.to_str() {
                     Some("--") if !literal => literal = true,
-                    Some("--wait") if !literal && !wait => wait = true,
-                    Some(run) if selected.is_none() && submission::is_selector(run) => {
-                        selected = Some(run.to_owned());
+                    Some("--wait") if !literal && !options.wait => options.wait = true,
+                    Some(run) if options.selector.is_empty() && submission::is_selector(run) => {
+                        options.selector = run.to_owned()
                     }
                     _ => return Err(Error::usage()),
                 }
             }
-            Command::Collect {
-                run: selected.ok_or_else(Error::usage)?,
-                wait,
+            if options.selector.is_empty() || (options.output.is_some() && options.file.is_some()) {
+                return Err(Error::usage());
             }
+            Command::Collect(options)
         }
 
         _ => return Err(Error::usage()),
@@ -577,6 +600,16 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
     let mut literal = false;
     while let Some(argument) = rest.next() {
         if !literal {
+            if let Some(run) = value_option(argument, "--resume", &mut rest)? {
+                let run = run
+                    .to_str()
+                    .filter(|run| submission::is_selector(run))
+                    .ok_or_else(Error::usage)?;
+                if options.resume.replace(run.to_owned()).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
             if let Some(path) = path_option(argument, "--invite-file", &mut rest)? {
                 if options.invite_file.replace(path.into()).is_some() {
                     return Err(Error::usage());
@@ -646,6 +679,13 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
     }
     if (!options.wait.enabled && (options.wait.timeout.is_some() || options.wait.require_success))
         || (options.validate_only && (options.wait.enabled || options.invite_file.is_some()))
+        || (options.resume.is_some()
+            && (options.share.is_some()
+                || options.invite_file.is_some()
+                || options.input_root.is_some()
+                || options.expected_version.is_some()
+                || !options.sets.is_empty()
+                || options.validate_only))
     {
         return Err(Error::usage());
     }
@@ -715,6 +755,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
     let mut path = None;
     let mut name = None;
     let mut invite = None;
+    let mut max_input_bytes = None;
     let mut literal = false;
     while let Some(arg) = rest.next() {
         if !literal {
@@ -731,6 +772,31 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
                     ));
                 }
                 if name.replace(value.to_owned()).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(value) = value_option(arg, "--max-input-bytes", &mut rest)? {
+                let value = value.to_str().ok_or_else(Error::usage)?;
+                let limit = if value == "default" {
+                    None
+                } else {
+                    Some(
+                        value
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|limit| {
+                                *limit <= data_tree::MAX_TOTAL
+                                    && value.bytes().all(|byte| byte.is_ascii_digit())
+                            })
+                            .ok_or_else(|| {
+                                Error::invalid(
+                                    "Expected --max-input-bytes from 0 to 1099511627776 or default",
+                                )
+                            })?,
+                    )
+                };
+                if max_input_bytes.replace(limit).is_some() {
                     return Err(Error::usage());
                 }
                 continue;
@@ -753,6 +819,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
         path: path.unwrap_or_else(|| PathBuf::from(".")),
         name,
         invite,
+        max_input_bytes,
     })
 }
 
@@ -826,13 +893,19 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
     }
     let session = net::load_session()?;
     match args.command {
-        Command::Share { path, name, invite } => {
+        Command::Share {
+            path,
+            name,
+            invite,
+            max_input_bytes,
+        } => {
             let project = local::Dir::open(&local::resolve(&root.path, &path), false)?;
             sharing::serve(
                 &session,
                 &project,
                 name.as_deref(),
                 invite.as_deref(),
+                max_input_bytes,
                 output,
             )
         }
@@ -850,7 +923,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             submission::init(&session, &local::resolve(&root.path, &path), &share, output)
         }
         Command::Submit(options) => submission::submit(&session, &root, options, output),
-        Command::Collect { run, wait } => submission::collect(&session, &root, &run, wait, output),
+        Command::Collect(options) => submission::collect(&session, &root, options, output),
         _ => unreachable!(),
     }
 }
@@ -945,7 +1018,7 @@ fn main() -> ExitCode {
             Command::Revoke { .. } => "access revoke",
             Command::Init { .. } => "init",
             Command::Submit(_) => "submit",
-            Command::Collect { .. } => "collect",
+            Command::Collect(_) => "collect",
         },
         Err(_) => invocation_command(&values),
     };
