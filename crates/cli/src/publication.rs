@@ -415,6 +415,14 @@ impl Inventory {
             return Err(Error::local("A source file changed while staging"));
         }
         let executable = before.st_mode & 0o111 != 0;
+        if target.is_none()
+            && (before.st_mode & 0o7000 != 0 || (executable && before.st_mode & 0o100 == 0))
+        {
+            return Err(
+                Error::local("A staged source file has invalid execution permissions")
+                    .with_details(json!({"path": path})),
+            );
+        }
         let mode = if executable {
             Mode::RUSR | Mode::XUSR
         } else {
@@ -879,6 +887,7 @@ pub fn file_tree(root: &Dir, slots: &Value, parameters: bool) -> Result<Snapshot
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn stage_reuses_only_a_verified_existing_digest() {
@@ -922,6 +931,14 @@ mod tests {
             );
             directory.remove_file("notes.txt").unwrap();
         }
+        Release::open(&releases, &original.digest).unwrap();
+
+        let entrypoint = installed_source.path.join("run");
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o410)).unwrap();
+        assert!(stage(&project, &releases).is_err());
+        assert!(Release::open(&releases, &original.digest).is_err());
+        assert!(original.revalidate().is_err());
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o500)).unwrap();
         Release::open(&releases, &original.digest).unwrap();
 
         installed_source.remove_file("run").unwrap();
