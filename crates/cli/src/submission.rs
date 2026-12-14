@@ -177,7 +177,13 @@ fn resume(
     let meta = open_metadata(workspace)?
         .ok_or_else(|| Error::local("No Enumeray workspace exists here"))?;
     verify_workspace(&meta, session)?;
-    let (run, snapshot, loaded) = select(&workspace.child("runs")?, selector)?;
+    let run = select(&workspace.child("runs")?, selector)?;
+    // Load the selected record after resolving ambiguity across workspace references.
+    let snapshot = run.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+    let loaded = Instant::now();
+    if !matches_run_reference(&snapshot, selector)? {
+        return Err(Error::invalid("The run reference changed while opening"));
+    }
     // The accepted snapshot supplies the receipt even when collection cannot take the lock.
     let accepted_snapshot = (snapshot["phase"] == "accepted").then_some(loaded);
     let initial_deadline = accepted_snapshot
@@ -569,7 +575,7 @@ pub fn collect(
         .ok_or_else(|| Error::local("No Enumeray workspace exists here"))?;
     verify_workspace(&meta, session)?;
     let runs = workspace.child("runs")?;
-    let (run, _, _) = select(&runs, &options.selector)?;
+    let run = select(&runs, &options.selector)?;
     let _lock = run.lock("record.lock")?;
     let mut record = run.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
     verify_saved(&run, &record, session, None)?;
@@ -668,24 +674,26 @@ fn plan_collision(runs: &Dir, name: &str, local_id: &str) -> Result<bool> {
     Ok(false)
 }
 
-fn select(runs: &Dir, selector: &str) -> Result<(Dir, Value, Instant)> {
+fn select(runs: &Dir, selector: &str) -> Result<Dir> {
     let mut found = None;
     for name in runs.names()? {
         let dir = runs.child(&name)?;
-        let record = dir.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
-        let loaded = Instant::now();
-        if selector.eq_ignore_ascii_case(resolve_local_id(&record)?)
-            || record["alias"]
-                .as_str()
-                .is_some_and(|alias| selector.eq_ignore_ascii_case(alias))
-        {
+        let record = dir.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+        if matches_run_reference(&record, selector)? {
             if found.is_some() {
                 return Err(Error::invalid("Run selection is ambiguous"));
             }
-            found = Some((dir, record, loaded));
+            found = Some(dir);
         }
     }
     found.ok_or_else(|| Error::invalid("No matching run in this workspace"))
+}
+
+fn matches_run_reference(record: &Value, selector: &str) -> Result<bool> {
+    Ok(selector.eq_ignore_ascii_case(resolve_local_id(record)?)
+        || record["alias"]
+            .as_str()
+            .is_some_and(|alias| selector.eq_ignore_ascii_case(alias)))
 }
 
 fn verify_saved(

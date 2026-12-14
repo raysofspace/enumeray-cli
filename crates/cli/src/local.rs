@@ -508,14 +508,17 @@ impl Dir {
     }
 
     pub(crate) fn live_json(&self, name: &str) -> Result<Value> {
-        // The supervisor publishes its launch states by atomic replacement.
-        // If a publish races stat/open, reopen without relaxing the file checks.
+        self.live_json_bounded(name, JSON_LIMIT)
+    }
+
+    pub(crate) fn live_json_bounded(&self, name: &str, max: usize) -> Result<Value> {
+        // If an atomic record replacement races stat/open, retry the same file checks.
         for _ in 0..4 {
             if let Some(file) = self.checked_regular(name, OFlags::RDONLY)? {
                 if !self.same_data_mount(&file)? {
                     return Err(Error::invalid("Live record crosses a mount boundary"));
                 }
-                return decode(&Self::read_limited(file, JSON_LIMIT)?);
+                return decode(&Self::read_limited(file, max)?);
             }
         }
         Err(Error::local("Live record changed repeatedly while opening"))
