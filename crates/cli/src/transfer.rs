@@ -65,20 +65,12 @@ impl<'a> Retry<'a> {
         }
     }
 
-    pub(crate) fn run<T>(self, operation: impl FnMut() -> Result<T>) -> Result<T> {
+    pub(crate) fn run<T>(self, mut operation: impl FnMut() -> Result<T>) -> Result<T> {
         let mut failures = 0;
-        self.run_with_failures(&mut failures, operation)
-    }
-
-    fn run_with_failures<T>(
-        self,
-        failures: &mut u32,
-        mut operation: impl FnMut() -> Result<T>,
-    ) -> Result<T> {
         loop {
             self.check()?;
             match operation() {
-                Err(error) if error.retryable() => self.after_failure(failures, error)?,
+                Err(error) if error.retryable() => self.after_failure(&mut failures, error)?,
                 outcome => return outcome,
             }
         }
@@ -410,8 +402,7 @@ fn wait_for_verification(
             UploadState::Verified => return Ok(()),
             UploadState::Verifying => {
                 retry.pause(Duration::from_millis(250))?;
-                state =
-                    retry.run_with_failures(&mut failures, || observe(Method::GET, &inspect))?;
+                state = retry.run(|| observe(Method::GET, &inspect))?;
                 if state == UploadState::Open && !completion_uncertain {
                     // The exact receipt set is still sealed. This verifier ended
                     // without a digest verdict, so retry completion on the same upload.
@@ -438,8 +429,7 @@ fn wait_for_verification(
                 retry.after_failure(&mut failures, error)?;
                 // The exact same POST might already have started a verifier.
                 // Inspect before replaying and count this attempt only once.
-                state =
-                    retry.run_with_failures(&mut failures, || observe(Method::GET, &inspect))?;
+                state = retry.run(|| observe(Method::GET, &inspect))?;
                 completion_uncertain = true;
             }
             Err(error) => return Err(error),
@@ -988,9 +978,9 @@ mod tests {
     }
 
     #[test]
-    fn healthy_verifier_pending_and_a_transient_poll_do_not_exhaust_the_budget() {
+    fn healthy_verifier_polls_interrupt_consecutive_observation_failures() {
         let mut healthy = 0;
-        let mut interrupted_poll = false;
+        let mut failed = 0;
         wait_for_verification(
             UPLOAD,
             verification_progress(UploadState::Verifying),
@@ -999,8 +989,8 @@ mod tests {
             |method, path| {
                 assert_eq!(method, Method::GET);
                 assert_eq!(path, format!("/uploads/{UPLOAD}"));
-                if healthy == 2 && !interrupted_poll {
-                    interrupted_poll = true;
+                if healthy == failed {
+                    failed += 1;
                     return Err(Error::network());
                 }
                 healthy += 1;
@@ -1012,7 +1002,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(interrupted_poll);
+        assert_eq!(failed, 7);
         assert_eq!(healthy, 7);
     }
 
