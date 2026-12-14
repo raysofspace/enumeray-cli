@@ -382,6 +382,7 @@ fn compatible(left: &Value, right: &Value) -> Result<bool> {
         "max_output_bytes",
         "description",
         "state",
+        "cancellation",
         "result",
     ];
     let settled = ["started_at", "finished_at", "expires_at"];
