@@ -96,7 +96,7 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
     let runs = workspace.ensure("runs")?;
     let staged_name = format!(".run-{}", Uuid::new_v4());
     let idempotency_key = local::unique();
-    let (run, mut record) = {
+    let (run, mut record, admission_lock) = {
         let _lock = meta.wait_for_lock("workspace.lock")?;
         let previous = verify_workspace(&meta, session)?;
         let references = RunReference::read(&runs)?;
@@ -111,7 +111,7 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
             "parameters": plan.parameters, "inputs": [], "receipt": null, "observation": null,
             "collection": "absent", "request": null
         });
-        let result: Result<Dir> = (|| {
+        let result: Result<(Dir, File)> = (|| {
             record["inputs"] = plan.freeze(&build.mkdir_data_directory("inputs")?)?;
             let entries = record["inputs"]
                 .as_array()
@@ -123,20 +123,18 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
                 prepare_request(&mut record, directories);
             }
             build.write_json("run.json", &record)?;
-            let run = meta
-                .install_owned_directory(&staged_name, &build, &runs, &name)?
-                .ok_or_else(|| Error::local("The run directory appeared while freezing inputs"))?;
+            let (run, lock) = publish_frozen_run(&meta, &staged_name, &build, &runs, &name)?;
             if previous.is_none() {
                 meta.write_json("workspace.json", &workspace_binding(session, share))?;
             }
-            Ok(run)
+            Ok((run, lock))
         })();
         if result.is_err() {
             let _ = meta.discard_staged_directory(&staged_name, &build);
         }
-        (result?, record)
+        let (run, lock) = result?;
+        (run, record, lock)
     };
-    let admission_lock = run.lock("record.lock")?;
     output
         .submission_notice(resolve_local_id(&record)?, publisher)
         .map_err(|error| error.with_details(event_data(&run, &record, true)))?;
@@ -152,6 +150,21 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
     drop(admission_lock);
     let accepted = Instant::now();
     finish_submission(session, &run, &mut record, options.wait, accepted, output)
+}
+
+fn publish_frozen_run(
+    meta: &Dir,
+    staged_name: &str,
+    build: &Dir,
+    runs: &Dir,
+    name: &str,
+) -> Result<(Dir, File)> {
+    // A concurrent resume can find the alias as soon as the directory is published.
+    let lock = build.lock("record.lock")?;
+    let run = meta
+        .install_owned_directory(staged_name, build, runs, name)?
+        .ok_or_else(|| Error::local("The run directory appeared while freezing inputs"))?;
+    Ok((run, lock))
 }
 
 fn finish_submission(
@@ -1657,6 +1670,50 @@ fn finish(
 mod tests {
     use super::*;
     use crate::net::collection_remaining;
+
+    #[test]
+    fn frozen_run_alias_stays_private_when_the_record_lock_is_held() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let name = local::unique();
+        let workspace = parent.mkdir(&name).unwrap();
+        let meta = workspace.mkdir(".enumeray").unwrap();
+        let runs = workspace.mkdir("runs").unwrap();
+        let staged_name = ".run-123";
+        let run_name = "20261211T090000_r123";
+        let staged = meta.mkdir(staged_name).unwrap();
+        staged
+            .write_json(
+                "run.json",
+                &json!({"schema_version": 1, "local_id": "r123", "alias": "Meter"}),
+            )
+            .unwrap();
+
+        let before_publication = staged.lock("record.lock").unwrap();
+        assert!(publish_frozen_run(&meta, staged_name, &staged, &runs, run_name).is_err());
+        let hidden = runs.stat(run_name).unwrap().is_none();
+        drop(before_publication);
+        if !hidden {
+            parent.discard_staged_directory(&name, &workspace).unwrap();
+        }
+        assert!(
+            hidden,
+            "the run alias must stay private until fresh admission owns the record lock"
+        );
+
+        let (run, admission_lock) =
+            publish_frozen_run(&meta, staged_name, &staged, &runs, run_name).unwrap();
+        let alias = select(&RunReference::read(&runs).unwrap(), Some("Meter"))
+            .unwrap()
+            .name
+            .clone();
+        let reopened = runs.child(&alias).unwrap();
+        assert!(reopened.same_directory(&run).unwrap());
+        assert!(reopened.try_lock("record.lock").unwrap().is_none());
+        drop(admission_lock);
+        assert!(reopened.try_lock("record.lock").unwrap().is_some());
+        parent.discard_staged_directory(&name, &workspace).unwrap();
+    }
 
     #[test]
     fn invalid_result_observation_preserves_the_saved_run() {
