@@ -874,11 +874,7 @@ impl ExecutionContext<'_> {
                         "Run {} delivery is pending. {error}",
                         current["run"]["run_id"]
                     );
-                    let jitter = Uuid::new_v4().as_u128() % (delay.as_millis() + 1);
-                    let wait = Duration::from_millis(jitter as u64)
-                        .max(error.retry_after.unwrap_or_default());
-                    transfer::Retry::worker(self.worker.transfer_authority()).pause(wait)?;
-                    delay = (delay * 2).min(Duration::from_secs(10));
+                    wait_to_retry(self.worker, &mut delay, &error)?;
                     retry = true;
                 }
                 Err(error) => return Err(error),
@@ -1122,9 +1118,6 @@ fn local_program<'a>(
     let inputs = directory_at(tree, "inputs")?;
     let outputs = directory_at(tree, "outputs")?;
     let work = directory_at(tree, "work")?;
-    let logs = directory_at(tree, "logs")?;
-    let stdout = logs.append_file("stdout")?;
-    let stderr = logs.append_file("stderr")?;
     let mut program = release
         .runtime
         .command(&release.dir.path.join(&release.entrypoint), job)?;
@@ -1135,8 +1128,6 @@ fn local_program<'a>(
         .current_dir(&work.path)
         .process_group(0)
         .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
         .env_clear()
         .env("TOOL_RUN_ID", id)
         .env("TOOL_RUN_DIR", &tree.path)
@@ -1226,7 +1217,13 @@ fn smoke_trial(
         Ok(())
     })?;
     let tree = directory_at(&job, "execution")?;
+    let logs = directory_at(&tree, "logs")?;
     let mut launch = local_program(release, &job, &tree, id)?;
+    launch
+        .program
+        .command
+        .stdout(logs.append_file("stdout")?)
+        .stderr(logs.append_file("stderr")?);
     worker.validity()?.check()?;
     if interrupted.load(Ordering::Acquire) {
         return Err(Error::new(
@@ -1267,7 +1264,6 @@ fn smoke_trial(
         check()?;
         let mut child = launch.spawn()?;
         wait_for_trial(&mut child, &check)?;
-        let logs = directory_at(&tree, "logs")?;
         logs.data_file("stdout")?.sync_all()?;
         logs.data_file("stderr")?.sync_all()?;
         let outputs = directory_at(&tree, "outputs")?;
@@ -1425,10 +1421,14 @@ fn trial_leader(child: &mut Child) -> Result<Option<ExitStatus>> {
 }
 
 fn trial_group_settled(group: Pid) -> Result<bool> {
+    process_group_settled(group).map_err(|_| unknown_trial())
+}
+
+fn process_group_settled(group: Pid) -> rustix::io::Result<bool> {
     match test_kill_process_group(group) {
         Ok(()) | Err(rustix::io::Errno::PERM) => Ok(false),
         Err(rustix::io::Errno::SRCH) => Ok(true),
-        Err(_) => Err(unknown_trial()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1553,7 +1553,14 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     }
     let tree = directory_at(&job, "execution")?;
     let logs = directory_at(&tree, "logs")?;
+    let stdout = logs.append_file("stdout")?;
+    let stderr = logs.append_file("stderr")?;
     let mut launch = local_program(&release, &job, &tree, &id)?;
+    launch
+        .program
+        .command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let assignment = job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
     if assignment["assignment_id"] != journal["assignment_id"]
         || assignment["digest"] != digest
@@ -1592,26 +1599,72 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     let began = local::now()?;
     validity.check()?;
     match launch.spawn() {
-        Ok(mut process) => {
+        Ok(process) => {
             journal["state"] = json!("running");
             journal["started_at"] = json!(began);
             journal["process_id"] = json!(process.id());
             job.write_json("launch.json", &journal)?;
-            journal["state"] = json!(if process.wait()?.success() {
-                "succeeded"
-            } else {
-                "failed"
-            });
+            journal["state"] = json!(
+                if settle_local_process(process, stdout, stderr)?.success() {
+                    "succeeded"
+                } else {
+                    "failed"
+                }
+            );
         }
         Err(_) => {
             journal["state"] = json!("failed");
             journal["started_at"] = Value::Null;
         }
     }
-    logs.data_file("stdout")?.sync_all()?;
-    logs.data_file("stderr")?.sync_all()?;
     journal["finished_at"] = json!(local::now()?);
     job.write_json("launch.json", &journal)
+}
+
+fn settle_local_process(mut child: Child, stdout: File, stderr: File) -> Result<ExitStatus> {
+    let group = i32::try_from(child.id())
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| Error::local("The started job has no valid process group"))?;
+    let output = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::local("Missing stdout pipe"))?;
+    let diagnostics = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::local("Missing stderr pipe"))?;
+    thread::scope(|scope| {
+        let output = scope.spawn(move || drain_log(output, stdout));
+        let diagnostics = scope.spawn(move || drain_log(diagnostics, stderr));
+        let status = child.wait()?;
+        // After reaping the leader, a numeric PGID is safe only for an
+        // absence check. Never signal that group by this number.
+        while !process_group_settled(group)
+            .map_err(|_| Error::local("Could not establish that the local job group settled"))?
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        for drain in [output, diagnostics] {
+            drain
+                .join()
+                .map_err(|_| Error::local("A local log reader stopped unexpectedly"))??;
+        }
+        Ok(status)
+    })
+}
+
+fn drain_log(mut stream: impl Read, mut file: File) -> std::io::Result<()> {
+    std::io::copy(&mut stream, &mut file)?;
+    file.sync_all()
+}
+
+fn wait_to_retry(worker: &Worker, delay: &mut Duration, error: &Error) -> Result<()> {
+    let jitter = Uuid::new_v4().as_u128() % (delay.as_millis() + 1);
+    let wait = Duration::from_millis(jitter as u64).max(error.retry_after.unwrap_or_default());
+    transfer::Retry::worker(worker.transfer_authority()).pause(wait)?;
+    *delay = (*delay * 2).min(Duration::from_secs(10));
+    Ok(())
 }
 
 fn report(
@@ -1627,10 +1680,24 @@ fn report(
         .ok_or_else(|| Error::local("The execution revision is exhausted"))?;
     let body =
         json!({"revision": revision, "state": state, "started_at": start, "finished_at": finish});
-    let updated = worker
-        .request(Method::PUT, &format!("{endpoint}/execution"))?
-        .value(&body)?
-        .json_bounded(&[200], data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
+    let path = format!("{endpoint}/execution");
+    let mut delay = Duration::from_millis(250);
+    let updated = loop {
+        let result = worker
+            .transfer_request(Method::PUT, &path)?
+            .value(&body)?
+            .json_bounded(&[200], data_tree::MAX_ASSIGNMENT_JSON_BYTES);
+        match result {
+            Err(error)
+                if error.retryable() || error.http_status.is_some_and(|status| status >= 500) =>
+            {
+                // A failed reply can follow an already committed revision.
+                // Preserve both the live lease and the original report.
+                wait_to_retry(worker, &mut delay, &error)?;
+            }
+            response => break response?,
+        }
+    };
     if updated["assignment_id"] != observation["assignment_id"]
         || updated["revision"] != revision
         || updated["run"]["state"] != state

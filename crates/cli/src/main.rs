@@ -55,6 +55,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub struct Error {
     status: u8,
+    http_status: Option<u16>,
     code: String,
     message: Cow<'static, str>,
     local_io_failure: bool,
@@ -69,6 +70,7 @@ impl Error {
     fn new(status: u8, code: &str, message: &'static str) -> Self {
         Self {
             status,
+            http_status: None,
             code: code.to_owned(),
             message: Cow::Borrowed(message),
             local_io_failure: false,
@@ -175,6 +177,7 @@ impl Error {
             .filter(|code| accepted.contains(code))
             .unwrap_or("service_error");
         let mut error = Self::new(1, code, message);
+        error.http_status = Some(status);
         let service_message = object["message"].as_str().unwrap_or_default();
         if code == "limit_exceeded"
             && let Some(measurement) = service_message.strip_prefix("Input inventory has ")
