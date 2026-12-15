@@ -29,7 +29,8 @@ const HELP: &str = "enumeray [--json] [-C DIR] <command>
 Development build, API major 2.
 
   auth login|status|logout   Manage the active account
-  share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT] [--max-input-bytes BYTES|default]
+  share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT] [--max-queued LIMIT|unlimited]
+                             [--max-input-bytes BYTES|default]
                              Publish and serve a local program
   shares                     List accessible published shares
   describe SHARE             Show a published share's contract
@@ -413,6 +414,11 @@ impl Output {
                         terminal_line(data["name"].as_str().unwrap_or("")),
                         data["version_id"].as_str().unwrap_or("")
                     )?;
+                    if let Some(limit) = data["max_queued"].as_u64() {
+                        writeln!(stdout, "Waiting runs allowed {limit}")?;
+                    } else {
+                        writeln!(stdout, "Waiting runs unlimited")?;
+                    }
                     if let Some(bytes) = data["max_input_bytes"].as_u64() {
                         writeln!(stdout, "Input file bytes allowed per run {bytes}")?;
                     }
@@ -542,8 +548,7 @@ enum Command {
         path: PathBuf,
         name: Option<String>,
         invite: Option<String>,
-        max_parallel: Option<NonZeroU32>,
-        max_input_bytes: Option<Option<u64>>,
+        limits: sharing::Limits,
     },
     Shares,
     Describe(String),
@@ -920,8 +925,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
     let mut path = None;
     let mut name = None;
     let mut invite = None;
-    let mut max_input_bytes = None;
-    let mut max_parallel = None;
+    let mut limits = sharing::Limits::default();
     let mut literal = false;
     while let Some(arg) = rest.next() {
         if !literal {
@@ -950,7 +954,29 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
                     .ok_or_else(|| {
                         Error::invalid("Expected --max-parallel from 1 to 4294967295")
                     })?;
-                if max_parallel.replace(count).is_some() {
+                if limits.parallel.replace(count).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(value) = value_option(arg, "--max-queued", &mut rest)? {
+                let value = value.to_str().ok_or_else(Error::usage)?;
+                let limit = if value == "unlimited" {
+                    None
+                } else {
+                    Some(
+                        value
+                            .parse::<NonZeroU32>()
+                            .ok()
+                            .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
+                            .ok_or_else(|| {
+                                Error::invalid(
+                                    "Expected --max-queued from 1 to 4294967295 or unlimited",
+                                )
+                            })?,
+                    )
+                };
+                if limits.queued.replace(limit).is_some() {
                     return Err(Error::usage());
                 }
                 continue;
@@ -975,7 +1001,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
                             })?,
                     )
                 };
-                if max_input_bytes.replace(limit).is_some() {
+                if limits.input_bytes.replace(limit).is_some() {
                     return Err(Error::usage());
                 }
                 continue;
@@ -998,8 +1024,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
         path: path.unwrap_or_else(|| PathBuf::from(".")),
         name,
         invite,
-        max_parallel,
-        max_input_bytes,
+        limits,
     })
 }
 
@@ -1077,8 +1102,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             path,
             name,
             invite,
-            max_parallel,
-            max_input_bytes,
+            limits,
         } => {
             let project = local::Dir::open(&local::resolve(&root.path, &path), false)?;
             sharing::serve(
@@ -1086,8 +1110,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
                 &project,
                 name.as_deref(),
                 invite.as_deref(),
-                max_parallel,
-                max_input_bytes,
+                limits,
                 output,
             )
         }

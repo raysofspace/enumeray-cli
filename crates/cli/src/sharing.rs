@@ -37,13 +37,19 @@ const OUTPUT_SNAPSHOT: &str = "output-snapshot";
 const OUTPUT_SNAPSHOT_OWNER: &str = "output-snapshot-owner.json";
 const OUTPUT_SNAPSHOT_MARKER: &str = "owner";
 
+#[derive(Default)]
+pub struct Limits {
+    pub parallel: Option<NonZeroU32>,
+    pub queued: Option<Option<NonZeroU32>>,
+    pub input_bytes: Option<Option<u64>>,
+}
+
 pub fn serve(
     session: &Session,
     project: &Dir,
     name: Option<&str>,
     invite: Option<&str>,
-    max_parallel: Option<NonZeroU32>,
-    max_input_bytes: Option<Option<u64>>,
+    limits: Limits,
     output: &Output,
 ) -> Result<u8> {
     let project_meta = project.ensure(".enumeray")?;
@@ -52,7 +58,7 @@ pub fn serve(
     let _project_lock = project_meta.lock("project.lock")?;
     let (binding, home) = prepare_binding(session, &project_meta)?;
     let _worker_lock = home.lock("worker.lock")?;
-    let max_parallel = parallel_limit(&home, max_parallel)?;
+    let max_parallel = parallel_limit(&home, limits.parallel)?;
     let releases = home.ensure("releases")?;
     let runs = home.ensure("runs")?;
     let share = required_string(&binding, "share")?;
@@ -103,7 +109,10 @@ pub fn serve(
         Arc::clone(&interrupted),
     )?;
     let mut lease = json!({"lease_id": worker.lease, "ready": false});
-    if let Some(limit) = max_input_bytes {
+    if let Some(limit) = limits.queued {
+        lease["max_queued"] = json!(limit);
+    }
+    if let Some(limit) = limits.input_bytes {
         lease["max_input_bytes"] = json!(limit);
     }
     home.write_json("lease.json", &lease)?;
