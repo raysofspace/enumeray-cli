@@ -328,7 +328,7 @@ impl Delivery {
                 {
                     wait_to_retry(worker, &mut delay, &error, || self.stopped())?;
                 }
-                Err(error) if error.code == "recovery_closed" => return Ok(false),
+                Err(error) if super::run_write_fenced(&error) => return Ok(false),
                 Err(error) => return Err(error),
             }
         }

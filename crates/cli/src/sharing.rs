@@ -582,6 +582,10 @@ fn recovery_closed(assignment: &Value) -> bool {
     assignment["run"]["recovery"]["closed_at"].is_string()
 }
 
+fn run_write_fenced(error: &Error) -> bool {
+    matches!(error.code.as_str(), "recovery_closed" | "run_expired")
+}
+
 struct RunTask<'scope> {
     occupied: Arc<AtomicBool>,
     thread: thread::ScopedJoinHandle<'scope, Result<()>>,
@@ -835,7 +839,10 @@ impl ExecutionContext<'_> {
                 "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent",
                 "input_identity_sha256": input_identity});
             let checked = self.worker.validity()?;
-            current = self.worker.inspect(&endpoint)?;
+            current = match self.worker.inspect(&endpoint) {
+                Err(error) if run_write_fenced(&error) => return Ok(false),
+                result => result?,
+            };
             if current["assignment_id"] != assignment_id
                 || current["run"]["run_id"] != run_id
                 || current["digest"] != self.release.digest
@@ -856,6 +863,28 @@ impl ExecutionContext<'_> {
                 return Err(Error::local(
                     "The assignment no longer permits its first launch",
                 ));
+            }
+            if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            if recovering_refusal && current["run"]["state"] == "unknown" {
+                // The verified refusal is evidence the assigned job is still
+                // waiting for its first spawn. Order that evidence with closure
+                // before relying on the earlier assignment read.
+                current = match report(
+                    self.worker,
+                    &endpoint,
+                    &current,
+                    "queued",
+                    &Value::Null,
+                    &Value::Null,
+                    false,
+                ) {
+                    Ok(fresh) if !recovery_closed(&fresh) => fresh,
+                    Ok(_) => return Ok(false),
+                    Err(error) if run_write_fenced(&error) => return Ok(false),
+                    Err(error) => return Err(error),
+                };
             }
             if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
                 return Ok(false);
@@ -936,7 +965,7 @@ impl ExecutionContext<'_> {
                         current = fresh;
                         closed = recovery_closed(&current);
                     }
-                    Err(error) if error.code == "recovery_closed" => closed = true,
+                    Err(error) if run_write_fenced(&error) => closed = true,
                     Err(error) => return Err(error),
                 }
             }
@@ -973,6 +1002,10 @@ impl ExecutionContext<'_> {
                             }
                         }
                         Err(error) if error.retryable() => continue,
+                        Err(error) if run_write_fenced(&error) => {
+                            closed = true;
+                            continue;
+                        }
                         Err(error) => return Err(error),
                     }
                     let budget = &current["run"]["execution_budget"];
@@ -999,7 +1032,7 @@ impl ExecutionContext<'_> {
                                     continue;
                                 }
                             }
-                            Err(error) if error.code == "recovery_closed" => {
+                            Err(error) if run_write_fenced(&error) => {
                                 closed = true;
                                 continue;
                             }
@@ -1060,7 +1093,7 @@ impl ExecutionContext<'_> {
                     current = fresh;
                     closed = recovery_closed(&current);
                 }
-                Err(error) if error.code == "recovery_closed" => closed = true,
+                Err(error) if run_write_fenced(&error) => closed = true,
                 Err(error) => return Err(error),
             }
         }
@@ -1091,7 +1124,7 @@ impl ExecutionContext<'_> {
             })();
             match outcome {
                 Ok(()) => return Ok(true),
-                Err(error) if error.code == "recovery_closed" => return Ok(false),
+                Err(error) if run_write_fenced(&error) => return Ok(false),
                 Err(error) if error.retryable() => {
                     eprintln!(
                         "Run {} delivery is pending. {error}",
