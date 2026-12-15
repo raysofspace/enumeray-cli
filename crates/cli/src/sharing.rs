@@ -8,7 +8,7 @@ use crate::publication::{self, Program, Release};
 use crate::submission::copy_hashed;
 use crate::transfer::{self, Blob};
 use crate::worker_session::{Validity, Worker};
-use crate::{Error, Output, Result};
+use crate::{Error, Output, Result, terminal_line};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Method;
 use rustix::fs::{Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, fstat};
@@ -36,6 +36,7 @@ const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
 const OUTPUT_SNAPSHOT: &str = "output-snapshot";
 const OUTPUT_SNAPSHOT_OWNER: &str = "output-snapshot-owner.json";
 const OUTPUT_SNAPSHOT_MARKER: &str = "owner";
+const OUTPUT_WARNING_REPORTED: &str = "limit-warning-reported";
 
 #[derive(Default)]
 pub struct Limits {
@@ -2299,6 +2300,68 @@ fn open_frozen_output_tree(snapshot: &Dir, expected: &[data_tree::Entry<'_>]) ->
     Ok(bytes)
 }
 
+fn verify_frozen_output_files(
+    bytes: &Dir,
+    inventory: &[data_tree::Entry<'_>],
+    retry: transfer::Retry<'_>,
+) -> Result<Vec<Option<Stat>>> {
+    let access_error = |error| snapshot_read_error(error, output_tree_integrity);
+    inventory
+        .iter()
+        .map(|entry| {
+            let Some(file) = &entry.file else {
+                return Ok(None);
+            };
+            let (parent, name) = split(entry.path);
+            let folder = directory_at(bytes, parent).map_err(access_error)?;
+            let source = folder.data_file(name).map_err(access_error)?;
+            let identity = transfer::verified_fingerprint(
+                &folder,
+                name,
+                source,
+                file.size,
+                file.digest,
+                retry,
+            )?
+            .ok_or_else(output_tree_integrity)?;
+            Ok(Some(identity))
+        })
+        .collect()
+}
+
+fn report_output_limit(
+    snapshot: &Dir,
+    result: &mut Value,
+    run: &str,
+    emit: impl FnOnce(&str),
+) -> Result<()> {
+    let Some(warning) = result
+        .as_object_mut()
+        .ok_or_else(output_snapshot_integrity)?
+        .remove("limit_warning")
+    else {
+        return Ok(());
+    };
+    let summary = warning.as_str().ok_or_else(output_snapshot_integrity)?;
+    if !snapshot
+        .stat(output_tree::OMISSIONS)?
+        .as_ref()
+        .is_some_and(local::regular)
+    {
+        return Err(output_snapshot_integrity());
+    }
+    if snapshot.stat(OUTPUT_WARNING_REPORTED)?.is_none() {
+        let path = snapshot.path.join(output_tree::OMISSIONS);
+        emit(&format!(
+            "Run {run} {} Private diagnostics {}",
+            terminal_line(summary),
+            terminal_line(&path.to_string_lossy())
+        ));
+        let _ = snapshot.write_new(OUTPUT_WARNING_REPORTED, b"", PRIVATE);
+    }
+    Ok(())
+}
+
 fn publish_outputs(
     worker: &Worker,
     release: &Release,
@@ -2307,17 +2370,20 @@ fn publish_outputs(
     prepared: Option<&Value>,
 ) -> Result<(Value, bool)> {
     let run = required_id(&assignment["run"], "run_id")?;
-    let mut warning = None;
+    let mut captured = false;
     let (snapshot, mut result) = open_output_snapshot(job, prepared.is_some(), |snapshot| {
-        let (result, limits) = snapshot_outputs(release, job, snapshot, assignment)?;
-        warning = Some(limits);
-        Ok(result)
+        captured = true;
+        snapshot_outputs(release, job, snapshot, assignment)
     })?;
-    if let Some(warning) = warning {
-        warning.report(run, &snapshot);
-    }
+    report_output_limit(&snapshot, &mut result, run, |warning| {
+        eprintln!("{warning}")
+    })?;
     let inventory = data_tree::inventory(&result["entries"], false)?;
     let bytes = open_frozen_output_tree(&snapshot, &inventory)?;
+    let retry = transfer::Retry::worker(worker.transfer_authority());
+    let verified = (!captured && prepared.is_none())
+        .then(|| verify_frozen_output_files(&bytes, &inventory, retry))
+        .transpose()?;
     if let Some(prepared) = prepared {
         let expected = data_tree::inventory(&prepared["entries"], true)?;
         if prepared["complete"] != result["complete"]
@@ -2363,6 +2429,13 @@ fn publish_outputs(
         let source = directory_at(&bytes, parent)
             .and_then(|folder| folder.data_file(name))
             .map_err(|error| snapshot_read_error(error, output_tree_integrity))?;
+        if let Some(identity) = verified
+            .as_ref()
+            .and_then(|entries| entries[index].as_ref())
+            && !local::same_file(identity, &fstat(&source).map_err(io::Error::from)?)
+        {
+            return Err(output_tree_integrity());
+        }
         let blob = transfer::upload(
             |method, path| worker.transfer_request(method, path),
             &key,
@@ -2370,7 +2443,7 @@ fn publish_outputs(
             source,
             &uploads,
             expected_blob,
-            transfer::Retry::worker(worker.transfer_authority()),
+            retry,
         )?;
         restored |= blob.restored;
         pairs.push((index, blob.id));
@@ -2393,7 +2466,7 @@ fn snapshot_outputs(
     job: &Dir,
     snapshot: &Dir,
     assignment: &Value,
-) -> Result<(Value, output_tree::LimitWarning)> {
+) -> Result<Value> {
     let slots = release.manifest["outputs"]
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
@@ -2412,7 +2485,12 @@ fn snapshot_outputs(
         }
         outputs = Some(source);
     }
-    output_tree::freeze(outputs.as_ref(), snapshot, slots, cap, succeeded)
+    let (mut result, limits) =
+        output_tree::freeze(outputs.as_ref(), snapshot, slots, cap, succeeded)?;
+    if let Some(summary) = limits.summary() {
+        result["limit_warning"] = json!(summary);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -2446,7 +2524,7 @@ mod tests {
     }
 
     #[test]
-    fn reopened_output_inventory_requires_its_empty_directory() {
+    fn reopened_output_inventory_rechecks_bytes_and_empty_directories() {
         let temp = std::env::temp_dir().canonicalize().unwrap();
         let root = Dir::open(&temp, false)
             .unwrap()
@@ -2466,6 +2544,13 @@ mod tests {
                 .same_directory(&bytes)
                 .unwrap()
         );
+        let changed_bytes = |payload: &[u8]| {
+            std::fs::write(bytes.path.join("report"), payload).unwrap();
+            let reopened = open_frozen_output_tree(&root, &expected).unwrap();
+            verify_frozen_output_files(&reopened, &expected, transfer::Retry::default())
+        };
+        assert!(matches!(changed_bytes(b"evil"), Err(error) if error.code == "integrity_error"));
+        assert!(changed_bytes(b"data").unwrap()[1].is_some());
         std::fs::remove_dir(bytes.path.join("empty")).unwrap();
         let missing = open_frozen_output_tree(&root, &expected);
         bytes.write_new("empty", b"", PRIVATE).unwrap();
@@ -2535,12 +2620,21 @@ mod tests {
             .unwrap()
             .mkdir(&local::unique())
             .unwrap();
-        let inventory = json!({"complete": true, "entries": []});
+        let source = parent.mkdir("source").unwrap();
+        source.write_new("omitted", b"x", PRIVATE).unwrap();
+        let slots = json!({"omitted": {"required": false}});
         for state in ["published", "staged"] {
             let job = parent.mkdir(state).unwrap();
             let capture = |snapshot: &Dir| -> Result<Value> {
-                snapshot.mkdir("bytes")?;
-                Ok(inventory.clone())
+                let (mut result, limits) = output_tree::freeze(
+                    Some(&source),
+                    snapshot,
+                    slots.as_object().unwrap(),
+                    0,
+                    true,
+                )?;
+                result["limit_warning"] = json!(limits.summary());
+                Ok(result)
             };
             let original = if state == "published" {
                 open_output_snapshot(&job, false, capture).unwrap().0
@@ -2552,13 +2646,32 @@ mod tests {
                 snapshot
             };
             let reopened_job = Dir::open(&job.path, false).unwrap();
-            let (resumed, saved_inventory) = open_output_snapshot(&reopened_job, false, |_| {
+            let (resumed, mut saved_inventory) = open_output_snapshot(&reopened_job, false, |_| {
                 panic!("a recorded snapshot must not be recaptured")
             })
             .unwrap();
             assert!(resumed.same_directory(&original).unwrap());
             assert_eq!(resumed.path, job.path.join(OUTPUT_SNAPSHOT));
-            assert_eq!(saved_inventory, inventory);
+            let mut repeated = saved_inventory.clone();
+            let mut emitted = Vec::new();
+            report_output_limit(&resumed, &mut saved_inventory, "known-run", |line| {
+                emitted.push(line.to_owned());
+            })
+            .unwrap();
+            report_output_limit(&resumed, &mut repeated, "known-run", |line| {
+                emitted.push(line.to_owned());
+            })
+            .unwrap();
+            assert_eq!(saved_inventory, json!({"complete": false, "entries": []}));
+            assert_eq!(emitted.len(), 1);
+            assert!(emitted[0].starts_with("Run known-run reached the output limits (0 bytes)."));
+            assert!(
+                emitted[0].ends_with(resumed.path.join(output_tree::OMISSIONS).to_str().unwrap())
+            );
+            assert_eq!(
+                local::decode(&resumed.read_data(output_tree::OMISSIONS, 512).unwrap()).unwrap(),
+                json!({"path":"omitted", "reason":"byte_limit"})
+            );
             assert_eq!(
                 job.names().unwrap(),
                 [OUTPUT_SNAPSHOT, OUTPUT_SNAPSHOT_OWNER]

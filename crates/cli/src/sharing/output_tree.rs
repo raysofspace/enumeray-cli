@@ -9,7 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 
-const OMISSIONS: &str = "omissions.jsonl";
+pub(super) const OMISSIONS: &str = "omissions.jsonl";
 
 struct Capture<'a> {
     snapshot: &'a Dir,
@@ -44,7 +44,7 @@ pub(super) struct LimitWarning {
 }
 
 impl LimitWarning {
-    pub(super) fn report(&self, run: &str, snapshot: &Dir) {
+    pub(super) fn summary(&self) -> Option<String> {
         let mut limits = Vec::new();
         if self.entry_limit {
             limits.push(format!("{} entries", data_tree::MAX_ENTRIES));
@@ -52,19 +52,18 @@ impl LimitWarning {
         if self.byte_limit {
             limits.push(format!("{} bytes", self.cap));
         }
-        if !limits.is_empty() {
-            eprintln!(
-                "Run {run} reached the output limits ({}). Eligible {} entries and {} bytes. \
-                 Retained {} entries and {} bytes. Omitted {} entries. Private diagnostics {}",
+        (!limits.is_empty()).then(|| {
+            format!(
+                "reached the output limits ({}). Eligible {} entries and {} bytes. \
+                 Retained {} entries and {} bytes. Omitted {} entries.",
                 limits.join(", "),
                 self.eligible_entries,
                 self.eligible_bytes,
                 self.retained_entries,
                 self.retained_bytes,
                 self.eligible_entries - self.retained_entries,
-                terminal_line(&snapshot.path.join(OMISSIONS).to_string_lossy()),
-            );
-        }
+            )
+        })
     }
 }
 

@@ -1393,9 +1393,21 @@ fn wait_for_collection(
                 deadline,
                 || output_missing = true,
             );
-            // Finish recording the install even if its deadline just elapsed.
+            // Once the budget is spent, record the install only if the lock is free.
+            let _record_lock = match collection_lock(run, "record.lock", deadline) {
+                Ok(lock) => lock,
+                Err(error) if transfer::deadline_reached(&error) => {
+                    let Some(lock) = run.try_lock("record.lock")? else {
+                        return match installed {
+                            Err(error) if !transfer::deadline_reached(&error) => Err(error),
+                            _ => Ok(None),
+                        };
+                    };
+                    lock
+                }
+                Err(error) => return Err(error),
+            };
             // A status refresh can have merged a newer observation during I/O.
-            let _record_lock = run.wait_for_lock("record.lock")?;
             reload_accepted(run, record)?;
             let complete =
                 save_collection_result(run, record, selected.is_some(), output_missing, installed)?;

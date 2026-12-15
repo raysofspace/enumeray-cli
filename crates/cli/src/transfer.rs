@@ -843,18 +843,30 @@ pub(crate) fn check_local_until(
 
 fn matches_local(root: &Dir, name: &str, blob: &Blob<'_>, retry: Retry<'_>) -> Result<bool> {
     retry.check()?;
-    let mut file = root.data_file(name).map_err(|_| file_conflict())?;
+    let file = root.data_file(name).map_err(|_| file_conflict())?;
+    Ok(verified_fingerprint(root, name, file, blob.size, blob.digest, retry)?.is_some())
+}
+
+pub(crate) fn verified_fingerprint(
+    root: &Dir,
+    name: &str,
+    mut file: File,
+    size: u64,
+    digest: &str,
+    retry: Retry<'_>,
+) -> Result<Option<fs::Stat>> {
     let before = file_stat(&file)?;
-    if file.metadata()?.len() != blob.size {
-        return Ok(false);
+    if file.metadata()?.len() != size {
+        return Ok(None);
     }
-    let checksum = hash_exact(&mut file, blob.size, retry)?;
+    let checksum = hash_exact(&mut file, size, retry)?;
     retry.check()?;
-    Ok(checksum.as_deref() == Some(blob.digest)
+    let matches = checksum.as_deref() == Some(digest)
         && local::same_file(&before, &file_stat(&file)?)
         && root
             .stat(name)?
-            .is_some_and(|current| local::same_file(&before, &current)))
+            .is_some_and(|current| local::same_file(&before, &current));
+    Ok(matches.then_some(before))
 }
 
 fn hash_exact(source: &mut File, length: u64, retry: Retry<'_>) -> Result<Option<String>> {

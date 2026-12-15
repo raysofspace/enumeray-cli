@@ -603,26 +603,31 @@ impl Dir {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            match fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                    let locked = map_fs(fs::fstat(&file))?;
-                    if !self
-                        .stat(name)?
-                        .is_some_and(|visible| same_file(&locked, &visible))
-                    {
-                        return Err(Error::local("The collection lock changed while waiting"));
-                    }
-                    return Ok(Some(file));
-                }
-                Err(rustix::io::Errno::WOULDBLOCK) => {
-                    thread::sleep(remaining.min(Duration::from_millis(20)));
-                }
-                Err(error) => return map_fs(Err(error)),
+            if self.try_acquire_lock(name, &file)? {
+                return Ok((Instant::now() < deadline).then_some(file));
             }
+            thread::sleep(remaining.min(Duration::from_millis(20)));
         }
+    }
+
+    pub(crate) fn try_lock(&self, name: &str) -> Result<Option<File>> {
+        let file = self.open_lock(name)?;
+        Ok(self.try_acquire_lock(name, &file)?.then_some(file))
+    }
+
+    fn try_acquire_lock(&self, name: &str, file: &File) -> Result<bool> {
+        match fs::flock(file, FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(false),
+            result => map_fs(result)?,
+        }
+        let locked = map_fs(fs::fstat(file))?;
+        if !self
+            .stat(name)?
+            .is_some_and(|visible| same_file(&locked, &visible))
+        {
+            return Err(Error::local("The collection lock changed while waiting"));
+        }
+        Ok(true)
     }
 
     pub fn sync(&self) -> Result<()> {
