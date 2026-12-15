@@ -80,6 +80,20 @@ findings and recheck the final candidate revisions before integration.
 Spawn a fresh reviewer for the combined milestone exit criteria before
 advancing the handoff.
 
+## Handle a Codex safety stop
+
+Treat a safety stop as a checkpoint for the affected slice. End automatic
+retries for that slice. Preserve the candidate commits and record the service
+and CLI SHAs, the last passing check and any outstanding assertion in the
+service `PROGRESS.md`. A required assertion stays open until evidence covers
+it on the candidate pair.
+
+Review the notice and any available findings. Use Codex's Resume option only
+after confirming the work can safely continue and the maintainer's holds and
+approvals allow it. For recurring stops, give the maintainer the exact notice,
+turn times and intended check for Codex Feedback. Keep credentials and user
+data out of that report.
+
 ## Boundaries
 
 Keep the smallest working change. Each new crate, dependency, persisted field,
