@@ -36,6 +36,99 @@ pub(crate) fn result_entries(result: &Value) -> Result<Vec<Entry<'_>>> {
     data_tree::inventory(&result["entries"], true)
 }
 
+pub(crate) fn validate_observation(run: &Value) -> Result<()> {
+    let fields = [
+        "run_id",
+        "share",
+        "version_id",
+        "publisher",
+        "description",
+        "max_output_bytes",
+        "observation_revision",
+        "state",
+        "cancellation",
+        "accepted_at",
+        "started_at",
+        "finished_at",
+        "execution_budget",
+        "logs_closed",
+        "result",
+        "recovery",
+        "expires_at",
+    ];
+    let publisher = &run["publisher"];
+    let recovery = &run["recovery"];
+    let budget = &run["execution_budget"];
+    if !has_fields(run, &fields)
+        || !["run_id", "version_id"]
+            .iter()
+            .all(|field| run[*field].as_str().is_some_and(local::uuid))
+        || !run["share"].as_str().is_some_and(local::share_ref)
+        || !has_fields(publisher, &["user_id", "email"])
+        || !publisher["user_id"].as_str().is_some_and(local::uuid)
+        || !publisher["email"].as_str().is_some_and(|email| {
+            email.trim_matches([' ', '\t']) == email && crate::access::mailbox(email).is_ok()
+        })
+        || !run["description"]
+            .as_str()
+            .is_some_and(|text| text.chars().count() <= 4096)
+        || !run["max_output_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes <= data_tree::MAX_TOTAL)
+        || !run["observation_revision"]
+            .as_u64()
+            .is_some_and(|revision| revision <= 9_007_199_254_740_991)
+        || !matches!(
+            run["state"].as_str(),
+            Some("queued" | "running" | "unknown" | "succeeded" | "failed" | "cancelled")
+        )
+        || !matches!(
+            run["cancellation"].as_str(),
+            Some("none" | "requested" | "unsupported" | "confirmed" | "superseded")
+        )
+        || !valid_timestamp(&run["accepted_at"])
+        || !["started_at", "finished_at", "expires_at"]
+            .iter()
+            .all(|field| nullable_timestamp(&run[*field]))
+        || !run["logs_closed"].is_boolean()
+        || (!recovery.is_null()
+            && !(has_fields(recovery, &["reason", "deadline", "closed_at"])
+                && matches!(
+                    recovery["reason"].as_str(),
+                    Some("worker_unavailable" | "execution_or_delivery")
+                )
+                && valid_timestamp(&recovery["deadline"])
+                && nullable_timestamp(&recovery["closed_at"])))
+        || (!budget.is_null()
+            && !(has_fields(budget, &["seconds", "deadline", "requested_at"])
+                && budget["seconds"]
+                    .as_u64()
+                    .is_some_and(|seconds| (1..=u64::from(u32::MAX)).contains(&seconds))
+                && nullable_timestamp(&budget["deadline"])
+                && nullable_timestamp(&budget["requested_at"])))
+    {
+        return Err(Error::local(
+            "The run observation is incompatible with the protocol",
+        ));
+    }
+    if !run["result"].is_null() {
+        result_entries(&run["result"]).map_err(|_| {
+            Error::new(
+                1,
+                "integrity_error",
+                "The finalized result inventory is invalid",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn has_fields(value: &Value, fields: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == fields.len() && fields.iter().all(|field| object.contains_key(*field))
+    })
+}
+
 pub fn install(
     session: &Session,
     run: &Dir,
@@ -436,7 +529,10 @@ fn existing_record(root: &Dir, record: &Value) -> Result<bool> {
 fn compatible(left: &Value, right: &Value) -> Result<bool> {
     let lr = required_number(left, "observation_revision").map_err(|_| conflict())?;
     let rr = required_number(right, "observation_revision").map_err(|_| conflict())?;
-    if ![left, right].into_iter().all(valid_finalized_observation) {
+    if ![left, right]
+        .into_iter()
+        .all(|run| validate_observation(run).is_ok() && valid_finalized_observation(run))
+    {
         return Ok(false);
     }
     if lr == rr {
@@ -460,12 +556,7 @@ fn compatible(left: &Value, right: &Value) -> Result<bool> {
         "result",
     ];
     let settled = ["started_at", "finished_at", "expires_at"];
-    let same_fields = older
-        .as_object()
-        .zip(newer.as_object())
-        .is_some_and(|(before, after)| before.keys().eq(after.keys()));
-    Ok(same_fields
-        && !older["result"].is_null()
+    Ok(!older["result"].is_null()
         && fixed.iter().all(|key| older[*key] == newer[*key])
         && settled
             .iter()
@@ -505,6 +596,10 @@ fn valid_timestamp(value: &Value) -> bool {
     value
         .as_str()
         .is_some_and(|value| value.ends_with('Z') && OffsetDateTime::parse(value, &Rfc3339).is_ok())
+}
+
+fn nullable_timestamp(value: &Value) -> bool {
+    value.is_null() || valid_timestamp(value)
 }
 
 #[cfg(test)]

@@ -500,13 +500,15 @@ pub(crate) fn collection_remaining(deadline: Instant) -> Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
-        .ok_or_else(|| {
-            Error::new(
-                3,
-                "collection_deadline",
-                "The collection wait budget has expired",
-            )
-        })
+        .ok_or_else(collection_expired)
+}
+
+pub(crate) fn collection_expired() -> Error {
+    Error::new(
+        3,
+        "collection_deadline",
+        "The collection wait budget has expired",
+    )
 }
 
 pub(crate) fn check_collection_deadline(deadline: Option<Instant>) -> Result<()> {

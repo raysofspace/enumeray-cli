@@ -590,6 +590,7 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
                         | "access"
                         | "init"
                         | "submit"
+                        | "status"
                         | "collect"
                 )
             ) && help_flag(flag) =>
