@@ -545,7 +545,15 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
             if directory.stat("delivered.json")?.is_some() {
                 continue;
             }
-            let assignment = worker.inspect(&format!("/worker/assignments/{id}"))?;
+            let assignment = match worker.inspect(&format!("/worker/assignments/{id}")) {
+                Err(error)
+                    if error.code == "run_expired"
+                        && settled_local_execution(&directory, &journal, &id)? =>
+                {
+                    continue;
+                }
+                result => result?,
+            };
             if assignment["assignment_id"] != journal["assignment_id"] {
                 return Err(Error::local("The journaled assignment did not reconcile"));
             }
@@ -578,12 +586,64 @@ fn execution_terminal(state: &Value) -> bool {
     matches!(state.as_str(), Some("succeeded" | "failed" | "cancelled"))
 }
 
+fn settled_local_execution(job: &Dir, assignment: &Value, id: &str) -> Result<bool> {
+    if job.stat("launch.json")?.is_none() {
+        return Ok(false);
+    }
+    let launch = job.live_json("launch.json")?;
+    let assignment_id = required_id(assignment, "assignment_id")?;
+    let digest = required_string(assignment, "digest")?;
+    Ok(launch["schema_version"] == 1
+        && execution_terminal(&launch["state"])
+        && assignment["run"]["run_id"] == id
+        && launch["run_id"] == id
+        && launch["assignment_id"] == assignment_id
+        && launch["digest"] == digest
+        && launch["finished_at"]
+            .as_str()
+            .is_some_and(|value| OffsetDateTime::parse(value, &Rfc3339).is_ok()))
+}
+
 fn recovery_closed(assignment: &Value) -> bool {
     assignment["run"]["recovery"]["closed_at"].is_string()
 }
 
 fn run_write_fenced(error: &Error) -> bool {
     matches!(error.code.as_str(), "recovery_closed" | "run_expired")
+}
+
+fn invalid_prelaunch() -> Error {
+    Error::local("No matching prelaunch evidence for the original assignment")
+}
+
+fn check_before_first_launch(assignment: &Value) -> Result<()> {
+    let run = &assignment["run"];
+    if recovery_closed(assignment) {
+        return Err(Error::new(1, "recovery_closed", "Run recovery is closed"));
+    }
+    if !matches!(run["state"].as_str(), Some("queued" | "unknown"))
+        || !run["started_at"].is_null()
+        || !run["finished_at"].is_null()
+    {
+        return Err(invalid_prelaunch());
+    }
+    Ok(())
+}
+
+fn check_prelaunch_revision(refusal: &Value, assignment: &Value) -> Result<u64> {
+    check_before_first_launch(assignment)?;
+    let recorded = if refusal.get("queued_revision").is_some() {
+        required_number(refusal, "queued_revision")?
+    } else {
+        0
+    };
+    let current = required_number(assignment, "revision")?;
+    // At most the last saved attempt can still be uncommitted. The service
+    // must verify any nonzero revision against its exact historical report.
+    if current > recorded || recorded - current > 1 {
+        return Err(invalid_prelaunch());
+    }
+    Ok(current)
 }
 
 struct RunTask<'scope> {
@@ -705,6 +765,63 @@ impl ExecutionContext<'_> {
         }))
     }
 
+    fn saved_prelaunch_refusal(&self, job: &Dir, assignment: &Value) -> Result<Value> {
+        let saved = job.json("prelaunch-refusal.json")?;
+        let predecessor = required_id(&saved, "lease_id")?;
+        let mut expected = self.prelaunch_refusal(job, assignment, predecessor)?;
+        if let Some(revision) = saved.get("queued_revision") {
+            expected["queued_revision"] = revision.clone();
+        }
+        if saved != expected || predecessor == self.worker.lease {
+            return Err(invalid_prelaunch());
+        }
+        check_prelaunch_revision(&saved, assignment)?;
+        Ok(saved)
+    }
+
+    fn recheck_prelaunch(
+        &self,
+        job: &Dir,
+        endpoint: &str,
+        previous: &Value,
+        refusal: Option<&mut Value>,
+    ) -> Result<(Value, Validity)> {
+        let checked = self.worker.validity()?;
+        let mut current = self.worker.inspect(endpoint)?;
+        check_same_assignment(previous, &current)?;
+        check_before_first_launch(&current)?;
+        if let Some(refusal) = refusal {
+            let revision = check_prelaunch_revision(refusal, &current)?;
+            if revision != 0 {
+                let body = queued_prelaunch_report(revision);
+                let replay = send_execution_report(self.worker, endpoint, &body)?;
+                check_same_assignment(&current, &replay)?;
+                check_before_first_launch(&replay)?;
+                if check_prelaunch_revision(refusal, &replay)? != revision {
+                    return Err(invalid_prelaunch());
+                }
+                current = replay;
+            }
+            if current["run"]["state"] == "unknown" {
+                let next = next_execution_revision(&current)?;
+                // This revision determines the exact queued request for this
+                // bound refusal. An interrupted reply can be replayed by a new lease.
+                refusal["queued_revision"] = json!(next);
+                job.write_json("prelaunch-refusal.json", refusal)?;
+                let body = queued_prelaunch_report(next);
+                current = send_execution_report(self.worker, endpoint, &body)?;
+                check_same_assignment(previous, &current)?;
+                check_before_first_launch(&current)?;
+                if current["revision"] != next || current["run"]["state"] != "queued" {
+                    return Err(invalid_prelaunch());
+                }
+            }
+        } else if current["run"]["state"] != "queued" {
+            return Err(invalid_prelaunch());
+        }
+        Ok((current, checked))
+    }
+
     fn execute(
         &self,
         job: &Dir,
@@ -764,21 +881,12 @@ impl ExecutionContext<'_> {
             if closed || self.interrupted.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            let recovering_refusal = !newly_claimed;
-            if recovering_refusal {
-                let saved = job.json("prelaunch-refusal.json")?;
-                let predecessor = required_id(&saved, "lease_id")?;
-                if predecessor == self.worker.lease
-                    || !matches!(current["run"]["state"].as_str(), Some("queued" | "unknown"))
-                    || current["revision"] != 0
-                    || !current["run"]["started_at"].is_null()
-                    || saved != self.prelaunch_refusal(job, &current, predecessor)?
-                {
-                    return Err(Error::local(
-                        "No matching prelaunch refusal for the original assignment",
-                    ));
-                }
-            } else if current["run"]["state"] != "queued" {
+            let mut refusal = if newly_claimed {
+                None
+            } else {
+                Some(self.saved_prelaunch_refusal(job, &current)?)
+            };
+            if newly_claimed && current["run"]["state"] != "queued" {
                 return Err(Error::local(
                     "A new claim is not queued for its first launch",
                 ));
@@ -806,7 +914,8 @@ impl ExecutionContext<'_> {
             }
             let input = assigned_inputs(&declaration["files"], &submitted["entries"])?;
             let scratch = job.ensure("downloads")?;
-            let input_identity = prepare_execution(job, &parameters, |inputs| {
+            let mut reconciled = None;
+            let prepared = prepare_execution(job, &parameters, |inputs| {
                 for entry in &input {
                     let (parent, name) = split(entry.path);
                     let folder = directory_at(inputs, parent)?;
@@ -833,69 +942,42 @@ impl ExecutionContext<'_> {
                         folder.ensure(name)?;
                     }
                 }
-                verify_staged_inputs(inputs, &input, &parameters)
-            })?;
-            let mut intent = json!({"schema_version": 1, "run_id": run_id, "assignment_id": assignment_id,
-                "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent",
-                "input_identity_sha256": input_identity});
-            let checked = self.worker.validity()?;
-            current = match self.worker.inspect(&endpoint) {
+                let identity = verify_staged_inputs(inputs, &input, &parameters)?;
+                if let Some(refusal) = refusal.as_mut() {
+                    // A lost acknowledgement leaves staging reusable on the
+                    // next lease, without an unexplained execution directory.
+                    reconciled =
+                        Some(self.recheck_prelaunch(job, &endpoint, &current, Some(refusal))?);
+                }
+                Ok(identity)
+            });
+            let input_identity = match prepared {
                 Err(error) if run_write_fenced(&error) => return Ok(false),
                 result => result?,
             };
-            if current["assignment_id"] != assignment_id
-                || current["run"]["run_id"] != run_id
-                || current["digest"] != self.release.digest
-                || current["submission"]
-                    != job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?["submission"]
-            {
-                return Err(Error::local("The assignment changed before launch"));
-            }
-            if recovery_closed(&current) {
-                return Ok(false);
-            }
-            if current["run"]["state"] != "queued"
-                && !(recovering_refusal
-                    && current["run"]["state"] == "unknown"
-                    && current["revision"] == 0
-                    && current["run"]["started_at"].is_null())
-            {
-                return Err(Error::local(
-                    "The assignment no longer permits its first launch",
-                ));
-            }
-            if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
-                return Ok(false);
-            }
-            if recovering_refusal && current["run"]["state"] == "unknown" {
-                // The verified refusal is evidence the assigned job is still
-                // waiting for its first spawn. Order that evidence with closure
-                // before relying on the earlier assignment read.
-                current = match report(
-                    self.worker,
-                    &endpoint,
-                    &current,
-                    "queued",
-                    &Value::Null,
-                    &Value::Null,
-                    false,
-                ) {
-                    Ok(fresh) if !recovery_closed(&fresh) => fresh,
-                    Ok(_) => return Ok(false),
+            let mut intent = json!({"schema_version": 1, "run_id": run_id, "assignment_id": assignment_id,
+                "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent",
+                "input_identity_sha256": input_identity});
+            let (fresh, checked) = if let Some(reconciled) = reconciled {
+                reconciled
+            } else {
+                job.write_json("launch.json", &intent)?;
+                match self.recheck_prelaunch(job, &endpoint, &current, None) {
                     Err(error) if run_write_fenced(&error) => return Ok(false),
-                    Err(error) => return Err(error),
-                };
-            }
+                    result => result?,
+                }
+            };
+            current = fresh;
             if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
                 return Ok(false);
             }
             let validity = checked.earliest(self.worker.validity()?);
             validity.check()?;
-            if recovering_refusal {
+            if refusal.is_some() {
+                job.write_json("launch.json", &intent)?;
                 job.remove_file("prelaunch-refusal.json")?;
                 job.sync()?;
             }
-            job.write_json("launch.json", &intent)?;
             if current["run"]["cancellation"] == "requested" {
                 intent["state"] = json!("cancelled");
                 intent["started_at"] = Value::Null;
@@ -2089,32 +2171,13 @@ fn report(
     finish: &Value,
     budget_expired: bool,
 ) -> Result<Value> {
-    let revision = required_number(observation, "revision")?
-        .checked_add(1)
-        .ok_or_else(|| Error::local("The execution revision is exhausted"))?;
+    let revision = next_execution_revision(observation)?;
     let mut body =
         json!({"revision": revision, "state": state, "started_at": start, "finished_at": finish});
     if budget_expired {
         body["budget_expired"] = json!(true);
     }
-    let path = format!("{endpoint}/execution");
-    let mut delay = Duration::from_millis(250);
-    let updated = loop {
-        let result = worker
-            .transfer_request(Method::PUT, &path)?
-            .value(&body)?
-            .json_bounded(&[200], data_tree::MAX_ASSIGNMENT_JSON_BYTES);
-        match result {
-            Err(error)
-                if error.retryable() || error.http_status.is_some_and(|status| status >= 500) =>
-            {
-                // A failed reply can follow an already committed revision.
-                // Preserve both the live lease and the original report.
-                wait_to_retry(worker, &mut delay, &error, || false)?;
-            }
-            response => break response?,
-        }
-    };
+    let updated = send_execution_report(worker, endpoint, &body)?;
     if updated["assignment_id"] != observation["assignment_id"]
         || updated["revision"] != revision
         || updated["run"]["state"] != state
@@ -2124,6 +2187,37 @@ fn report(
         ));
     }
     Ok(updated)
+}
+
+fn next_execution_revision(observation: &Value) -> Result<u64> {
+    required_number(observation, "revision")?
+        .checked_add(1)
+        .ok_or_else(|| Error::local("The execution revision is exhausted"))
+}
+
+fn queued_prelaunch_report(revision: u64) -> Value {
+    json!({"revision": revision, "state": "queued", "started_at": null, "finished_at": null})
+}
+
+fn send_execution_report(worker: &Worker, endpoint: &str, body: &Value) -> Result<Value> {
+    let path = format!("{endpoint}/execution");
+    let mut delay = Duration::from_millis(250);
+    loop {
+        let result = worker
+            .transfer_request(Method::PUT, &path)?
+            .value(body)?
+            .json_bounded(&[200], data_tree::MAX_ASSIGNMENT_JSON_BYTES);
+        match result {
+            Err(error)
+                if error.retryable() || error.http_status.is_some_and(|status| status >= 500) =>
+            {
+                // A failed reply can follow an already committed revision.
+                // Preserve both the live lease and the original report.
+                wait_to_retry(worker, &mut delay, &error, || false)?;
+            }
+            response => return response,
+        }
+    }
 }
 
 fn settle_result(
