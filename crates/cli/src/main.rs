@@ -352,21 +352,21 @@ impl fmt::Display for Error {
                 let observation = &self.details["observation"];
                 if let Some(message) = submission::empty_result_outage_message(observation) {
                     write!(out, "\n  {message}")?;
-                    if let (Some(state), Some(path)) =
-                        (observation["state"].as_str(), self.details["path"].as_str())
-                    {
-                        let completeness = if observation["result"]["complete"] == true {
-                            "complete"
-                        } else {
-                            "incomplete"
-                        };
-                        write!(
-                            out,
-                            "\n  Execution {}, result {completeness} at {}",
-                            terminal_line(state),
-                            terminal_line(path)
-                        )?;
-                    }
+                }
+                if let (Some(state), Some(path)) =
+                    (observation["state"].as_str(), self.details["path"].as_str())
+                {
+                    let completeness = if observation["result"]["complete"] == true {
+                        "complete"
+                    } else {
+                        "incomplete"
+                    };
+                    write!(
+                        out,
+                        "\n  Execution {}, result {completeness} at {}",
+                        terminal_line(state),
+                        terminal_line(path)
+                    )?;
                 }
             }
             "release_unavailable" => {
@@ -1581,6 +1581,27 @@ mod tests {
             failure.data()["message"],
             "The collected run did not succeed with a complete result"
         );
+        for execution in ["failed", "succeeded"] {
+            let data = json!({"path": "/tmp/workspace/runs/r123", "observation": {
+                "state": execution, "result": {"complete": false, "entries": []}
+            }});
+            let failure = Error::new(
+                1,
+                "success_required",
+                "The collected run did not succeed with a complete result",
+            )
+            .with_details(data.clone());
+            let human = failure.to_string();
+            assert!(human.contains(&format!(
+                "Execution {execution}, result incomplete at /tmp/workspace/runs/r123"
+            )));
+            assert!(!human.contains(closed));
+            assert_eq!(failure.data()["observation"], data["observation"]);
+            assert_eq!(
+                failure.data()["message"],
+                "The collected run did not succeed with a complete result"
+            );
+        }
     }
 
     #[test]
