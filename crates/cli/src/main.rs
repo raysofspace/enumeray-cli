@@ -154,6 +154,8 @@ impl Error {
             "version_changed",
             "run_expired",
             "queue_full",
+            "cancellation_unsupported",
+            "invalid_transition",
             "invalid_request",
             "invalid_input",
             "stale_revision",
@@ -181,6 +183,9 @@ impl Error {
             .unwrap_or("service_error");
         let mut error = Self::new(1, code, message);
         error.http_status = Some(status);
+        if code == "cancellation_unsupported" {
+            error.message = "The assigned job does not support cancellation".into();
+        }
         let service_message = object["message"].as_str().unwrap_or_default();
         if code == "limit_exceeded"
             && let Some(measurement) = service_message.strip_prefix("Input inventory has ")
