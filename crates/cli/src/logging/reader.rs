@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Seek, Write};
+use std::os::fd::AsFd;
 use std::time::Duration;
 
 const PAGE_LIMIT: usize = if cfg!(enumeray_log_fixture) { 3 } else { 100 };
@@ -115,13 +116,7 @@ fn read_run(
             if output.json {
                 return Err(error);
             }
-            report_human_error(
-                error,
-                diagnostic,
-                local_id.is_none(),
-                payload_started,
-                Diagnostic::write,
-            )
+            report_human_error(error, diagnostic, payload_started, Diagnostic::write)
         }
     }
 }
@@ -129,14 +124,12 @@ fn read_run(
 fn report_human_error(
     error: Error,
     diagnostic: Option<Diagnostic>,
-    retained: bool,
     payload_started: bool,
     write: impl FnOnce(Diagnostic, &str) -> Result<()>,
 ) -> Result<u8> {
-    let diagnostic = diagnostic.or_else(|| retained.then_some(Diagnostic::Tty));
-    let failed = diagnostic.is_some_and(|sink| write(sink, &format!("enumeray: {error}")).is_err());
+    let diagnostic = diagnostic.unwrap_or(Diagnostic::Tty);
     // The usual stderr error cannot mix with payload before any has been emitted.
-    if retained && !payload_started && failed {
+    if write(diagnostic, &format!("enumeray: {error}")).is_err() && !payload_started {
         return Err(error);
     }
     Ok(error.status)
@@ -457,21 +450,32 @@ impl Text {
         }
     }
 
-    fn write(&mut self, mut bytes: &[u8], out: &mut impl Write) -> Result<()> {
-        if !self.terminal {
-            while !bytes.is_empty() {
-                match out.write(bytes) {
-                    Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-                    Ok(written) => {
-                        self.raw_started = true;
-                        bytes = &bytes[written..];
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error.into()),
+    fn write_raw(
+        &mut self,
+        mut bytes: &[u8],
+        mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    ) -> Result<()> {
+        while !bytes.is_empty() {
+            match write(bytes) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(written) => {
+                    self.raw_started = true;
+                    bytes = &bytes[written..];
                 }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
             }
-            out.flush()?;
-            return Ok(());
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8], out: &mut (impl Write + AsFd)) -> Result<()> {
+        if !self.terminal {
+            // Buffered stdout can accept a short fragment before a failing flush.
+            // Count only writes to the redirected descriptor itself.
+            return self.write_raw(bytes, |bytes| {
+                rustix::io::write(out.as_fd(), bytes).map_err(Into::into)
+            });
         }
         let mut combined = std::mem::take(&mut self.suffix);
         combined.extend_from_slice(bytes);
@@ -501,8 +505,10 @@ impl Text {
     }
 
     fn finish(&mut self, out: &mut impl Write) -> Result<()> {
-        escaped_bytes(&self.suffix, out)?;
-        out.flush()?;
+        if self.terminal {
+            escaped_bytes(&self.suffix, out)?;
+            out.flush()?;
+        }
         Ok(())
     }
 }
@@ -526,14 +532,47 @@ mod tests {
             suffix: Vec::new(),
         };
         let mut unavailable = &mut [][..];
-        assert!(text.write(b"output", &mut unavailable).is_err());
+        assert!(
+            text.write_raw(b"output", |bytes| unavailable.write(bytes))
+                .is_err()
+        );
         assert!(!text.raw_started);
 
         let mut one_byte = [0];
         let mut partial = &mut one_byte[..];
-        assert!(text.write(b"output", &mut partial).is_err());
+        assert!(
+            text.write_raw(b"output", |bytes| partial.write(bytes))
+                .is_err()
+        );
         assert!(text.raw_started);
         assert_eq!(one_byte, [b'o']);
+    }
+
+    #[test]
+    fn raw_log_write_bypasses_the_std_output_buffer() {
+        struct BufferedDescriptor(io::BufWriter<File>);
+        impl AsFd for BufferedDescriptor {
+            fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+                self.0.get_ref().as_fd()
+            }
+        }
+        impl Write for BufferedDescriptor {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+        let mut out = BufferedDescriptor(io::BufWriter::new(File::open("/dev/null").unwrap()));
+        let mut text = Text {
+            terminal: false,
+            raw_started: false,
+            suffix: Vec::new(),
+        };
+        assert!(text.write(b"short chunk", &mut out).is_err());
+        assert!(!text.raw_started);
+        assert!(out.0.buffer().is_empty());
     }
 
     #[test]
@@ -545,7 +584,7 @@ mod tests {
         };
         for payload_started in [false, true] {
             let error = retained_log_error(Error::network(), run, &options, false);
-            let result = report_human_error(error, None, true, payload_started, |sink, _| {
+            let result = report_human_error(error, None, payload_started, |sink, _| {
                 assert!(matches!(sink, Diagnostic::Tty));
                 Err(Error::local("No controlling terminal"))
             });
@@ -558,6 +597,18 @@ mod tests {
                 assert!(error.message.contains(run));
             }
         }
+    }
+
+    #[test]
+    fn workspace_raw_log_first_page_failure_is_reported_without_controlling_terminal() {
+        let mut attempted = false;
+        let failure = report_human_error(Error::network(), None, false, |sink, _| {
+            assert!(matches!(sink, Diagnostic::Tty));
+            attempted = true;
+            Err(Error::local("No controlling terminal"))
+        });
+        assert!(attempted);
+        assert_eq!(failure.unwrap_err().code, "network_error");
     }
 
     #[test]
