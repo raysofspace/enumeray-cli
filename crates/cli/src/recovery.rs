@@ -209,6 +209,11 @@ impl<'a> Collector<'a> {
         let records = state.ensure(&key)?;
         check_private(&records)?;
         let saved = read_binding(&records)?;
+        if let Some(saved) = &saved {
+            saved
+                .binding
+                .check_account(&self.session.transport.origin, &self.session.user_id)?;
+        }
         let existing = Dir::open_optional(destination).map_err(|_| conflict())?;
         if existing.is_none() && saved.is_some() {
             return Err(conflict());
@@ -445,6 +450,17 @@ struct Binding {
 }
 
 impl Binding {
+    fn check_account(&self, service: &str, user_id: &str) -> Result<()> {
+        if self.service != service || self.account != user_id {
+            return Err(Error::binding_mismatch(
+                "The recovery journal belongs to another account or service",
+                &json!({"service": self.service, "user_id": self.account}),
+                "user_id",
+            ));
+        }
+        Ok(())
+    }
+
     fn new(session: &Session, root: &Dir, observation: &Value) -> Result<Self> {
         Ok(Self {
             service: session.transport.origin.clone(),
@@ -656,9 +672,22 @@ impl Staging {
         let stage = match journal.stage.open(root, records)? {
             Some(stage) => stage,
             None => {
-                let parent = journal.stage.placement.open(root, records)?;
+                let mut parent = journal.stage.placement.open(root, records)?;
                 let name = journal.stage.name()?;
-                let directory = parent.mkdir_data_directory(&name)?;
+                let directory = if matches!(journal.stage.placement, StageParent::Sibling) {
+                    match parent.mkdir_data_directory_if_permitted(&name)? {
+                        Some(directory) => directory,
+                        None => {
+                            // The destination may be writable even when its parent is not.
+                            journal.stage.placement = StageParent::MountRoot;
+                            journal.publish(state, records, true)?;
+                            parent = journal.stage.placement.open(root, records)?;
+                            parent.mkdir_data_directory(&name)?
+                        }
+                    }
+                } else {
+                    parent.mkdir_data_directory(&name)?
+                };
                 check_private(&directory)?;
                 Self {
                     parent,
@@ -744,6 +773,49 @@ mod tests {
         assert!(recovery_manifest(&observation).is_err());
     }
 
+    fn fixture_binding(root: &Dir) -> Binding {
+        Binding {
+            service: "https://disposable.example.test".into(),
+            account: "550e8400-e29b-41d4-a716-446655440001".into(),
+            run_id: "550e8400-e29b-41d4-a716-446655440002".into(),
+            version_id: "550e8400-e29b-41d4-a716-446655440003".into(),
+            destination: root.path.clone(),
+            identity: identity(root).unwrap(),
+            inventory: digest(b"disposable fixture inventory"),
+        }
+    }
+
+    #[test]
+    fn recovery_falls_back_to_the_destination_when_its_sibling_is_unwritable() {
+        use std::os::unix::fs::PermissionsExt;
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let name = local::unique();
+        let fixture = parent.mkdir(&name).unwrap();
+        let read_only = fixture.mkdir("read-only-parent").unwrap();
+        let root = read_only.mkdir("destination").unwrap();
+        let state = fixture.mkdir("state").unwrap();
+        let records = state.mkdir("destination-key").unwrap();
+        let mut reserved =
+            Journal::reserve(&root, &state, &records, fixture_binding(&root), false).unwrap();
+        // Force the placement selected when protected state is on another mount.
+        reserved.stage.placement = StageParent::Sibling;
+        reserved.publish(&state, &records, true).unwrap();
+        std::fs::set_permissions(&read_only.path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let staged = Staging::register(&root, &state, &records, reserved);
+        std::fs::set_permissions(&read_only.path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let staged = staged.unwrap();
+        assert_eq!(staged.directory.path.parent(), Some(root.path.as_path()));
+        assert!(matches!(
+            read_binding(&records).unwrap().unwrap().stage.placement,
+            StageParent::MountRoot
+        ));
+        parent.discard_staged_directory(&name, &fixture).unwrap();
+    }
+
     #[test]
     fn recovery_staging_survives_reopen_and_rejects_replaced_storage() {
         let base = std::env::temp_dir().canonicalize().unwrap();
@@ -753,15 +825,7 @@ mod tests {
         let root = fixture.mkdir("destination").unwrap();
         let state = fixture.mkdir("protected-state").unwrap();
         let records = state.mkdir("destination-key").unwrap();
-        let binding = Binding {
-            service: "https://disposable.example.test".into(),
-            account: "550e8400-e29b-41d4-a716-446655440001".into(),
-            run_id: "550e8400-e29b-41d4-a716-446655440002".into(),
-            version_id: "550e8400-e29b-41d4-a716-446655440003".into(),
-            destination: root.path.clone(),
-            identity: identity(&root).unwrap(),
-            inventory: digest(b"disposable fixture inventory"),
-        };
+        let binding = fixture_binding(&root);
         // An interrupted record write happened outside the per-destination directory.
         state
             .write_private_file(".binding-orphan", b"incomplete")
@@ -777,6 +841,13 @@ mod tests {
         assert!(stage.directory.same_directory(&created).unwrap());
         assert!(root.raw_names().unwrap().is_empty());
         let saved = read_binding(&records).unwrap().unwrap();
+        let mismatch = saved
+            .binding
+            .check_account("https://different.example.test", &saved.binding.account)
+            .unwrap_err();
+        assert_eq!(mismatch.code, "binding_mismatch");
+        assert_eq!(mismatch.details["service"], saved.binding.service);
+        assert_eq!(mismatch.details["user_id"], saved.binding.account);
         let reopened = saved.stage.open(&root, &records).unwrap().unwrap();
         assert!(reopened.directory.same_directory(&stage.directory).unwrap());
         stage
