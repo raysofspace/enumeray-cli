@@ -31,6 +31,7 @@ Development build, API major 2.
   auth login|status|logout   Manage the active account
   share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT] [--max-queued LIMIT|unlimited]
                              [--max-input-bytes BYTES|default]
+                             [--max-output-bytes BYTES|default]
                              Publish and serve a local program
   shares                     List accessible published shares
   describe SHARE             Show a published share's contract
@@ -421,6 +422,9 @@ impl Output {
                     }
                     if let Some(bytes) = data["max_input_bytes"].as_u64() {
                         writeln!(stdout, "Input file bytes allowed per run {bytes}")?;
+                    }
+                    if let Some(bytes) = data["max_output_bytes"].as_u64() {
+                        writeln!(stdout, "Output file bytes allowed per run {bytes}")?;
                     }
                 }
                 "result" if self.command == "help" => writeln!(stdout, "{HELP}")?,
@@ -920,6 +924,21 @@ fn path_option<'a>(
     Ok(path)
 }
 
+fn share_byte_limit(value: &OsStr, diagnostic: &'static str) -> Result<Option<u64>> {
+    let value = value.to_str().ok_or_else(Error::usage)?;
+    if value == "default" {
+        return Ok(None);
+    }
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|limit| {
+            *limit <= data_tree::MAX_TOTAL && value.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map(Some)
+        .ok_or_else(|| Error::invalid(diagnostic))
+}
+
 fn parse_share(args: &[&OsStr]) -> Result<Command> {
     let mut rest = args.iter();
     let mut path = None;
@@ -982,26 +1001,21 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
                 continue;
             }
             if let Some(value) = value_option(arg, "--max-input-bytes", &mut rest)? {
-                let value = value.to_str().ok_or_else(Error::usage)?;
-                let limit = if value == "default" {
-                    None
-                } else {
-                    Some(
-                        value
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|limit| {
-                                *limit <= data_tree::MAX_TOTAL
-                                    && value.bytes().all(|byte| byte.is_ascii_digit())
-                            })
-                            .ok_or_else(|| {
-                                Error::invalid(
-                                    "Expected --max-input-bytes from 0 to 1099511627776 or default",
-                                )
-                            })?,
-                    )
-                };
+                let limit = share_byte_limit(
+                    value,
+                    "Expected --max-input-bytes from 0 to 1099511627776 or default",
+                )?;
                 if limits.input_bytes.replace(limit).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(value) = value_option(arg, "--max-output-bytes", &mut rest)? {
+                let limit = share_byte_limit(
+                    value,
+                    "Expected --max-output-bytes from 0 to 1099511627776 or default",
+                )?;
+                if limits.output_bytes.replace(limit).is_some() {
                     return Err(Error::usage());
                 }
                 continue;

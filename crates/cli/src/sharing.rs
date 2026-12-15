@@ -42,6 +42,7 @@ pub struct Limits {
     pub parallel: Option<NonZeroU32>,
     pub queued: Option<Option<NonZeroU32>>,
     pub input_bytes: Option<Option<u64>>,
+    pub output_bytes: Option<Option<u64>>,
 }
 
 pub fn serve(
@@ -114,6 +115,9 @@ pub fn serve(
     }
     if let Some(limit) = limits.input_bytes {
         lease["max_input_bytes"] = json!(limit);
+    }
+    if let Some(limit) = limits.output_bytes {
+        lease["max_output_bytes"] = json!(limit);
     }
     home.write_json("lease.json", &lease)?;
     for attempt in 0.. {
@@ -2302,9 +2306,16 @@ fn publish_outputs(
     assignment: &Value,
     prepared: Option<&Value>,
 ) -> Result<(Value, bool)> {
+    let run = required_id(&assignment["run"], "run_id")?;
+    let mut warning = None;
     let (snapshot, mut result) = open_output_snapshot(job, prepared.is_some(), |snapshot| {
-        snapshot_outputs(release, job, snapshot, assignment)
+        let (result, limits) = snapshot_outputs(release, job, snapshot, assignment)?;
+        warning = Some(limits);
+        Ok(result)
     })?;
+    if let Some(warning) = warning {
+        warning.report(run, &snapshot);
+    }
     let inventory = data_tree::inventory(&result["entries"], false)?;
     let bytes = open_frozen_output_tree(&snapshot, &inventory)?;
     if let Some(prepared) = prepared {
@@ -2328,7 +2339,6 @@ fn publish_outputs(
     let slots = release.manifest["outputs"]
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
-    let run = required_id(&assignment["run"], "run_id")?;
     let assigned = required_id(assignment, "assignment_id")?;
     let mut pairs = Vec::new();
     let mut restored = false;
@@ -2383,13 +2393,12 @@ fn snapshot_outputs(
     job: &Dir,
     snapshot: &Dir,
     assignment: &Value,
-) -> Result<Value> {
+) -> Result<(Value, output_tree::LimitWarning)> {
     let slots = release.manifest["outputs"]
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
     let cap = required_number(&assignment["run"], "max_output_bytes")?;
     let succeeded = assignment["run"]["state"] == "succeeded";
-    let target = snapshot.mkdir_data_directory("bytes")?;
     let execution = job.child("execution")?;
     let mut outputs = None;
     if job.same_mount_as(&execution)?
@@ -2403,7 +2412,7 @@ fn snapshot_outputs(
         }
         outputs = Some(source);
     }
-    output_tree::freeze(outputs.as_ref(), &target, slots, cap, succeeded)
+    output_tree::freeze(outputs.as_ref(), snapshot, slots, cap, succeeded)
 }
 
 #[cfg(test)]
