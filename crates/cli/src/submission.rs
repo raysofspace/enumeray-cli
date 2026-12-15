@@ -897,11 +897,39 @@ pub(crate) fn render_status(mut out: impl Write, data: &Value, outputs: bool) ->
                 writeln!(out, "  {label} {}", crate::terminal_line(time))?;
             }
         }
+        if let Some(message) = worker_outage_message(&observation["recovery"]) {
+            writeln!(out, "  {message}")?;
+        }
         if !outputs && let Some(expiry) = observation["expires_at"].as_str() {
             writeln!(out, "  Download deadline {}", crate::terminal_line(expiry))?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn worker_outage_message(recovery: &Value) -> Option<&'static str> {
+    if recovery["reason"] != "worker_unavailable" {
+        None
+    } else if recovery["closed_at"].is_string() {
+        Some("Cancelled before launch because the pinned version stayed unavailable")
+    } else if recovery["deadline"].is_string() {
+        Some("Waiting for the pinned version to become available on the worker")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn empty_result_outage_message(observation: &Value) -> Option<&'static str> {
+    let recovery = &observation["recovery"];
+    if recovery["closed_at"].is_string()
+        && observation["result"]["entries"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        worker_outage_message(recovery)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn render_execution_status(out: &mut impl Write, observation: &Value) -> Result<()> {

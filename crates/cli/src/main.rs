@@ -348,6 +348,27 @@ impl fmt::Display for Error {
                     write!(out, ". Found {size} bytes with a limit of {ceiling} bytes.")?;
                 }
             }
+            "success_required" => {
+                let observation = &self.details["observation"];
+                if let Some(message) = submission::empty_result_outage_message(observation) {
+                    write!(out, "\n  {message}")?;
+                    if let (Some(state), Some(path)) =
+                        (observation["state"].as_str(), self.details["path"].as_str())
+                    {
+                        let completeness = if observation["result"]["complete"] == true {
+                            "complete"
+                        } else {
+                            "incomplete"
+                        };
+                        write!(
+                            out,
+                            "\n  Execution {}, result {completeness} at {}",
+                            terminal_line(state),
+                            terminal_line(path)
+                        )?;
+                    }
+                }
+            }
             "release_unavailable" => {
                 if let Some(version) = self.details["version_id"].as_str() {
                     write!(out, " Active version {version}.")?;
@@ -417,7 +438,10 @@ impl Output {
     }
 
     pub fn emit(&self, event: &str, data: Value) -> Result<()> {
-        let mut stdout = io::stdout().lock();
+        self.emit_to(io::stdout().lock(), event, data)
+    }
+
+    fn emit_to(&self, mut stdout: impl Write, event: &str, data: Value) -> Result<()> {
         if self.json {
             serde_json::to_writer(
                 &mut stdout,
@@ -535,17 +559,30 @@ impl Output {
                     let run = local::required_id(receipt, "run_id")?;
                     let version = local::required_id(receipt, "version_id")?;
                     writeln!(stdout, "Service run {run}, version {version}")?;
+                    if let Some(message) =
+                        submission::empty_result_outage_message(&data["observation"])
+                    {
+                        writeln!(stdout, "  {message}")?;
+                    }
                 }
                 "result" | "pending" if self.command == "collect" && data["run_id"].is_string() => {
                     recovery::render(&mut stdout, &data)?;
                 }
-                "result" | "pending" => writeln!(
-                    stdout,
-                    "{} {} ({})",
-                    data["local_id"].as_str().unwrap_or(""),
-                    data["path"].as_str().unwrap_or(""),
-                    data["collection"].as_str().unwrap_or("accepted")
-                )?,
+                "result" | "pending" => {
+                    writeln!(
+                        stdout,
+                        "{} {} ({})",
+                        data["local_id"].as_str().unwrap_or(""),
+                        data["path"].as_str().unwrap_or(""),
+                        data["collection"].as_str().unwrap_or("accepted")
+                    )?;
+                    if self.command == "collect"
+                        && let Some(message) =
+                            submission::empty_result_outage_message(&data["observation"])
+                    {
+                        writeln!(stdout, "  {message}")?;
+                    }
+                }
                 "interrupted" => {}
                 _ => {}
             }
@@ -1469,6 +1506,82 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_worker_outage_appears_in_status_collection_and_waiting_submission() {
+        let mut run: Value =
+            serde_json::from_str(include_str!("../../../spec/verification/meter-run.json"))
+                .unwrap();
+        run["path"] = json!("/tmp/retained-outage-workspace/runs/r7k2a9c5x");
+        run["observation"]["started_at"] = Value::Null;
+        run["observation"]["state"] = json!("queued");
+        run["observation"]["recovery"] = json!({"reason": "worker_unavailable", "deadline": "2026-12-13T09:00:05Z", "closed_at": null});
+        run["observation"]["result"] = Value::Null;
+        run["observation"]["expires_at"] = Value::Null;
+        run["observation"]["finished_at"] = Value::Null;
+        run["observation"]["logs_closed"] = json!(false);
+        run["collection"] = json!("absent");
+        let open = json!({"runs": [&run]});
+
+        run["observation"]["state"] = json!("cancelled");
+        run["observation"]["cancellation"] = json!("confirmed");
+        run["observation"]["recovery"]["closed_at"] = json!("2026-12-13T09:00:06Z");
+        run["observation"]["finished_at"] = json!("2026-12-13T09:00:06Z");
+        run["observation"]["expires_at"] = json!("2026-12-18T09:00:06Z");
+        run["observation"]["logs_closed"] = json!(true);
+        run["observation"]["result"] = json!({"complete": false, "entries": []});
+        run["collection"] = json!("verified");
+        let closed = "Cancelled before launch because the pinned version stayed unavailable";
+        let waiting = "Waiting for the pinned version to become available on the worker";
+        let mut ordinary = run.clone();
+        ordinary["observation"]["recovery"]["reason"] = json!("execution_or_delivery");
+        let mut found = Vec::new();
+        for (command, event, data) in [
+            ("status", "status", open),
+            ("status", "result", json!({"runs": [&run]})),
+            ("collect", "result", run.clone()),
+            ("submit", "result", run.clone()),
+            ("collect", "result", ordinary),
+        ] {
+            let mut human = Vec::new();
+            Output {
+                command,
+                json: false,
+            }
+            .emit_to(&mut human, event, data.clone())
+            .unwrap();
+            let human = String::from_utf8(human).unwrap();
+            found.push((
+                human.matches(waiting).count(),
+                human.matches(closed).count(),
+            ));
+            let mut structured = Vec::new();
+            Output {
+                command,
+                json: true,
+            }
+            .emit_to(&mut structured, event, data.clone())
+            .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&structured).unwrap(),
+                json!({"command": command, "event": event, "data": data})
+            );
+        }
+        assert_eq!(found, [(1, 0), (0, 1), (0, 1), (0, 1), (0, 0)]);
+        let failure = Error::new(
+            1,
+            "success_required",
+            "The collected run did not succeed with a complete result",
+        )
+        .with_details(run);
+        let human_failure = failure.to_string();
+        assert!(human_failure.contains(closed));
+        assert!(human_failure.contains("Execution cancelled, result incomplete at /tmp/retained-outage-workspace/runs/r7k2a9c5x"));
+        assert_eq!(
+            failure.data()["message"],
+            "The collected run did not succeed with a complete result"
+        );
+    }
 
     #[test]
     fn server_error_does_not_definitively_reject_the_operation() {

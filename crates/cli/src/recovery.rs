@@ -76,13 +76,8 @@ pub(crate) fn render(out: &mut impl Write, data: &Value) -> Result<()> {
         let email = terminal_line(required_string(&observation["publisher"], "email")?);
         writeln!(out, "  Publisher {email}")?;
     }
-    if observation["recovery"]["reason"] == "worker_unavailable"
-        && observation["recovery"]["closed_at"].is_string()
-    {
-        writeln!(
-            out,
-            "  Cancelled before launch because the pinned version stayed unavailable"
-        )?;
+    if let Some(message) = submission::empty_result_outage_message(observation) {
+        writeln!(out, "  {message}")?;
     }
     writeln!(out, "  Collection {collection} at {destination}")?;
     if let Some(path) = data["file_path"].as_str() {

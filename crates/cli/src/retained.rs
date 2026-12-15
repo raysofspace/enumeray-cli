@@ -189,20 +189,11 @@ pub(crate) fn render_status(out: &mut impl Write, data: &Value) -> Result<()> {
 fn render_recovery(out: &mut impl Write, recovery: &Value) -> Result<()> {
     if let Some(closed) = recovery["closed_at"].as_str() {
         writeln!(out, "  Recovery closed {closed}")?;
-        if recovery["reason"] == "worker_unavailable" {
-            writeln!(
-                out,
-                "  Cancelled before launch because the pinned version stayed unavailable"
-            )?;
-        }
     } else if let Some(deadline) = recovery["deadline"].as_str() {
         writeln!(out, "  Recovery deadline {deadline}")?;
-        if recovery["reason"] == "worker_unavailable" {
-            writeln!(
-                out,
-                "  Waiting for the pinned version to become available on the worker"
-            )?;
-        }
+    }
+    if let Some(message) = submission::worker_outage_message(recovery) {
+        writeln!(out, "  {message}")?;
     }
     Ok(())
 }
