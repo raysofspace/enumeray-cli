@@ -15,6 +15,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -656,10 +657,52 @@ fn watch_status(session: &Session, run: &Dir, mut record: Value, output: &Output
     }
     let interrupted = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
+    let run_id = required_id(&record["receipt"], "run_id")?.to_owned();
+    let session = session.clone();
+    let (next, requests) = mpsc::sync_channel(1);
+    let (send, observations) = mpsc::sync_channel(1);
+    // Keep blocking HTTPS in a read-only task. Only the foreground can merge into the record.
+    thread::Builder::new().spawn(move || {
+        while requests.recv().is_ok() {
+            if send
+                .send(read_observation(&session, &run_id, None))
+                .is_err()
+            {
+                break;
+            }
+        }
+    })?;
+    let step = Duration::from_millis(50);
+    let stopped = || interrupted.load(AtomicOrdering::Acquire);
+    let refresh = |record: &mut Value| -> Result<()> {
+        next.send(()).map_err(|_| Error::network())?;
+        let observation = loop {
+            if stopped() {
+                return Ok(());
+            }
+            match observations.recv_timeout(step) {
+                Ok(result) => break result?,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::network()),
+            }
+        };
+        while !stopped() {
+            if let Some(_lock) = run.lock_until("record.lock", Instant::now() + step)? {
+                if !stopped() {
+                    reload_accepted(run, record)?;
+                    if !stopped() {
+                        merge(run, record, observation)?;
+                    }
+                }
+                break;
+            }
+        }
+        Ok(())
+    };
     let mut last_revision = None;
-    while !interrupted.load(AtomicOrdering::Acquire) {
-        let result = refresh_observation(session, run, &mut record, None);
-        if interrupted.load(AtomicOrdering::Acquire) {
+    while !stopped() {
+        let result = refresh(&mut record);
+        if stopped() {
             break;
         }
         if let Err(error) = result {
@@ -703,17 +746,21 @@ fn refresh_observation(
     deadline: Option<Instant>,
 ) -> Result<()> {
     let run_id = required_id(&record["receipt"], "run_id")?;
+    let observation = read_observation(session, run_id, deadline)?;
+    let _lock = collection_lock(run, "record.lock", deadline)?;
+    reload_accepted(run, record)?;
+    merge(run, record, observation)
+}
+
+fn read_observation(session: &Session, run_id: &str, deadline: Option<Instant>) -> Result<Value> {
     let endpoint = format!("/runs/{run_id}");
-    let observation = transfer::Retry::collection(deadline).run(|| {
+    transfer::Retry::collection(deadline).run(|| {
         let mut request = session.request(Method::GET, &endpoint);
         if let Some(deadline) = deadline {
             request = request.collection_until(deadline);
         }
         request.collection_observation(data_tree::MAX_OBSERVATION_JSON_BYTES)
-    })?;
-    let _lock = collection_lock(run, "record.lock", deadline)?;
-    reload_accepted(run, record)?;
-    merge(run, record, observation)
+    })
 }
 
 fn reload_accepted(run: &Dir, record: &mut Value) -> Result<()> {
