@@ -1041,6 +1041,9 @@ fn verify_saved_record(run: &Dir, record: &Value, session: &Session) -> Result<(
         }
         _ => return Err(Error::corruption()),
     }
+    if !record["observation"].is_null() {
+        validate_observation_for_receipt(receipt, &record["observation"])?;
+    }
     Ok(())
 }
 
@@ -1136,6 +1139,7 @@ fn wait_for_collection(
             // A status refresh can have merged a newer observation during I/O.
             let _record_lock = run.wait_for_lock("record.lock")?;
             reload_accepted(run, record)?;
+            validate_observation_for_receipt(&record["receipt"], &record["observation"])?;
             let complete =
                 save_collection_result(run, record, selected.is_some(), output_missing, installed)?;
             return Ok(complete.then_some(installed_guard));
@@ -1192,9 +1196,8 @@ fn save_collection_result(
     }
 }
 
-fn merge(run: &Dir, record: &mut Value, observation: Value) -> Result<()> {
-    collection::validate_observation(&observation)?;
-    let receipt = &record["receipt"];
+fn validate_observation_for_receipt(receipt: &Value, observation: &Value) -> Result<()> {
+    collection::validate_observation(observation)?;
     if ["run_id", "share", "version_id", "accepted_at"]
         .iter()
         .any(|key| receipt[*key] != observation[*key])
@@ -1203,10 +1206,16 @@ fn merge(run: &Dir, record: &mut Value, observation: Value) -> Result<()> {
             "The run observation does not match its accepted receipt",
         ));
     }
+    Ok(())
+}
+
+fn merge(run: &Dir, record: &mut Value, observation: Value) -> Result<()> {
+    let receipt = &record["receipt"];
+    validate_observation_for_receipt(receipt, &observation)?;
     let revision = required_number(&observation, "observation_revision")?;
     let previous = &record["observation"];
     if !previous.is_null() {
-        collection::validate_observation(previous)?;
+        validate_observation_for_receipt(receipt, previous)?;
         let older = required_number(previous, "observation_revision")?;
         if revision < older || (revision == older && *previous == observation) {
             return Ok(());
@@ -1235,8 +1244,12 @@ fn merge(run: &Dir, record: &mut Value, observation: Value) -> Result<()> {
             ));
         }
     }
-    record["observation"] = observation;
-    run.write_json("run.json", record)
+    let previous = std::mem::replace(&mut record["observation"], observation);
+    if let Err(error) = run.write_json("run.json", record) {
+        record["observation"] = previous;
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn copy_hashed(mut source: impl Read, mut target: impl Write) -> Result<(u64, String)> {
