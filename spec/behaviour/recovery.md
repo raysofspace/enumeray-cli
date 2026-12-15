@@ -11,6 +11,8 @@ response to 60 seconds without progress. A finite operation returns exit 1
 after five consecutive failed attempts. Report the recovery action and
 include the run reference and last trustworthy observation when available.
 Use the service UUID as the run reference for a command using `--run-id`.
+[Retained log output](../interfaces/cli.md#logs) describes when raw redirected
+streams carry only log bytes and JSON is needed for error details.
 
 Waiting and following can wait indefinitely for **healthy** pending
 observations when no [collection deadline](../interfaces/cli.md#limit-the-wait-for-collection)

@@ -610,6 +610,13 @@ In JSON mode, follow both streams with `logs --run-id RUN_ID --follow`.
 Disconnect after a page is consumed, resume from its cursor and require
 each retained offset once in service order.
 
+With both streams redirected and no controlling terminal, induce a missing
+history error after stdout and stderr log bytes have been emitted in human
+`--stream all` mode. Require exact log bytes on both streams and a nonzero
+exit status. Repeat with `--follow --json` and require the error and recovery
+instructions with the service UUID. Before any log bytes have been emitted,
+require a human error on stderr when no controlling terminal is available.
+
 Hold terminal confirmation and drop a committed cancellation reply for
 `cancel --run-id RUN_ID`. Require its retry to report the same run and
 `requested` disposition. Repeat with `--wait`. Confirm termination while
