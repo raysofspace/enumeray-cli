@@ -1,7 +1,7 @@
-use crate::collection::validate_run_summary;
+use crate::collection::{validate_observation, validate_run_summary};
 use crate::local::{required_id, required_string};
 use crate::net::{Session, with_cursor};
-use crate::{Error, Result, terminal_line, transfer};
+use crate::{Error, Result, submission, terminal_line, transfer};
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -12,6 +12,21 @@ pub(crate) fn list(session: &Session) -> Result<Value> {
         transfer::Retry::default().run(|| session.request(Method::GET, path).json(&[200]))
     })?;
     Ok(json!({"runs": runs}))
+}
+
+pub(crate) fn status(session: &Session, run_id: &str) -> Result<Value> {
+    let observation = submission::request_observation(session, run_id, Method::GET, None, None)?;
+    status_result(run_id, observation)
+}
+
+fn status_result(run_id: &str, observation: Value) -> Result<Value> {
+    validate_observation(&observation)?;
+    if observation["run_id"] != run_id {
+        return Err(Error::local(
+            "The observation does not match the selected service run",
+        ));
+    }
+    Ok(json!({"run_id": run_id, "observation": observation}))
 }
 
 fn pages(mut fetch: impl FnMut(&str) -> Result<Value>) -> Result<Vec<Value>> {
@@ -76,10 +91,9 @@ pub(crate) fn render_list(out: &mut impl Write, data: &Value) -> Result<()> {
         let accepted = required_string(run, "accepted_at")?;
         let state = required_string(run, "state")?;
         let recovery = &run["recovery"];
-        let closed = recovery["closed_at"].as_str();
         let result = if run["result_ready"] == true {
             "available"
-        } else if closed.is_some() {
+        } else if recovery["closed_at"].is_string() {
             "unavailable"
         } else {
             "pending"
@@ -88,25 +102,39 @@ pub(crate) fn render_list(out: &mut impl Write, data: &Value) -> Result<()> {
             out,
             "{id} {name} ({share}), accepted {accepted}, execution {state}, result {result}"
         )?;
-        if let Some(closed) = closed {
-            writeln!(out, "  Recovery closed {closed}")?;
-            if recovery["reason"] == "worker_unavailable" {
-                writeln!(
-                    out,
-                    "  Cancelled before launch because the pinned version stayed unavailable"
-                )?;
-            }
-        } else if let Some(deadline) = recovery["deadline"].as_str() {
-            writeln!(out, "  Recovery deadline {deadline}")?;
-            if recovery["reason"] == "worker_unavailable" {
-                writeln!(
-                    out,
-                    "  Waiting for the pinned version to become available on the worker"
-                )?;
-            }
-        }
+        render_recovery(out, recovery)?;
         if let Some(deadline) = run["expires_at"].as_str() {
             writeln!(out, "  Download deadline {deadline}")?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn render_status(out: &mut impl Write, data: &Value) -> Result<()> {
+    let run_id = required_id(data, "run_id")?;
+    let observation = &data["observation"];
+    writeln!(out, "Service run {run_id}")?;
+    submission::render_output_inventory(out, observation)?;
+    submission::render_execution_status(out, observation)?;
+    render_recovery(out, &observation["recovery"])
+}
+
+fn render_recovery(out: &mut impl Write, recovery: &Value) -> Result<()> {
+    if let Some(closed) = recovery["closed_at"].as_str() {
+        writeln!(out, "  Recovery closed {closed}")?;
+        if recovery["reason"] == "worker_unavailable" {
+            writeln!(
+                out,
+                "  Cancelled before launch because the pinned version stayed unavailable"
+            )?;
+        }
+    } else if let Some(deadline) = recovery["deadline"].as_str() {
+        writeln!(out, "  Recovery deadline {deadline}")?;
+        if recovery["reason"] == "worker_unavailable" {
+            writeln!(
+                out,
+                "  Waiting for the pinned version to become available on the worker"
+            )?;
         }
     }
     Ok(())
@@ -211,5 +239,67 @@ mod tests {
         assert!(human.contains("Download deadline 2026-12-16T11:00:06Z"));
         let empty = pages(|_| Ok(json!({"items": [], "next_cursor": null}))).unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn service_status_validates_the_selected_run_and_renders_each_inventory_state() {
+        let record: Value =
+            serde_json::from_str(include_str!("../../../spec/verification/meter-run.json"))
+                .unwrap();
+        let run_id = required_id(&record["observation"], "run_id").unwrap();
+        let mut observation = record["observation"].clone();
+        let original = status_result(run_id, observation.clone()).unwrap();
+        assert_eq!(
+            original,
+            json!({"run_id": run_id, "observation": observation})
+        );
+        assert!(
+            status_result("550e8400-e29b-41d4-a716-446655440004", observation.clone()).is_err()
+        );
+        let mut invalid = observation.clone();
+        invalid["result"]["entries"][0]["size"] = json!("22");
+        assert!(
+            matches!(status_result(run_id, invalid), Err(error) if error.code == "integrity_error")
+        );
+
+        let render = |observation: &Value| {
+            let result = status_result(run_id, observation.clone()).unwrap();
+            let mut out = Vec::new();
+            render_status(&mut out, &result).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let entries = observation["result"]["entries"].as_array_mut().unwrap();
+        entries.push(json!({"kind": "directory", "path": "reports"}));
+        let output = render(&observation);
+        assert!(output.contains(&format!("Service run {run_id}")));
+        assert!(output.contains("Execution succeeded"));
+        assert!(output.contains("Output file bytes allowed 1099511627776"));
+        assert!(output.contains(
+            "Output inventory complete\n  file exceptions.csv (22 bytes)\n  directory reports"
+        ));
+        assert!(output.contains("Download deadline 2027-01-10T09:00:10Z"));
+
+        observation["result"] = json!({"complete": false, "entries": []});
+        assert!(render(&observation).contains("Output inventory incomplete, empty"));
+
+        observation["result"] = Value::Null;
+        observation["state"] = json!("queued");
+        observation["started_at"] = Value::Null;
+        observation["finished_at"] = Value::Null;
+        observation["logs_closed"] = json!(false);
+        observation["expires_at"] = Value::Null;
+        let output = render(&observation);
+        assert!(output.contains("Output inventory pending\n  Download deadline unset"));
+
+        observation["state"] = json!("unknown");
+        observation["recovery"] = json!({"reason": "execution_or_delivery",
+            "deadline": "2026-12-11T11:00:05Z", "closed_at": "2026-12-11T11:00:06Z"});
+        observation["expires_at"] = json!("2026-12-16T11:00:06Z");
+        let output = render(&observation);
+        assert!(
+            output
+                .contains("Output inventory unavailable\n  Download deadline 2026-12-16T11:00:06Z")
+        );
+        assert!(output.contains("Recovery closed 2026-12-11T11:00:06Z"));
     }
 }

@@ -797,7 +797,7 @@ fn refresh_observation(
     merge(run, record, observation)
 }
 
-fn request_observation(
+pub(crate) fn request_observation(
     session: &Session,
     run_id: &str,
     method: Method,
@@ -888,35 +888,8 @@ pub(crate) fn render_status(mut out: impl Write, data: &Value, outputs: bool) ->
         if observation.is_null() {
             continue;
         }
-        let execution = crate::terminal_line(required_string(observation, "state")?);
-        let cancellation = observation["cancellation"].as_str().unwrap_or("none");
-        let logs = if observation["logs_closed"] == true {
-            "closed"
-        } else {
-            "open"
-        };
-        let result = match observation["result"]["complete"].as_bool() {
-            Some(true) => "complete",
-            Some(false) => "incomplete",
-            None if observation["recovery"]["closed_at"].is_string() => "unavailable",
-            None => "pending",
-        };
-        writeln!(
-            out,
-            "  Execution {execution}, cancellation {}, logs {logs}, result {result}",
-            crate::terminal_line(cancellation)
-        )?;
+        render_execution_status(&mut out, observation)?;
         for (value, label) in [
-            (&observation["started_at"], "Started"),
-            (&observation["finished_at"], "Finished"),
-            (
-                &observation["execution_budget"]["deadline"],
-                "Execution deadline",
-            ),
-            (
-                &observation["execution_budget"]["requested_at"],
-                "Budget cancellation requested",
-            ),
             (&observation["recovery"]["deadline"], "Recovery deadline"),
             (&observation["recovery"]["closed_at"], "Recovery closed"),
         ] {
@@ -931,7 +904,45 @@ pub(crate) fn render_status(mut out: impl Write, data: &Value, outputs: bool) ->
     Ok(())
 }
 
-fn render_output_inventory(out: &mut impl Write, observation: &Value) -> Result<()> {
+pub(crate) fn render_execution_status(out: &mut impl Write, observation: &Value) -> Result<()> {
+    let execution = crate::terminal_line(required_string(observation, "state")?);
+    let cancellation = observation["cancellation"].as_str().unwrap_or("none");
+    let logs = if observation["logs_closed"] == true {
+        "closed"
+    } else {
+        "open"
+    };
+    let result = match observation["result"]["complete"].as_bool() {
+        Some(true) => "complete",
+        Some(false) => "incomplete",
+        None if observation["recovery"]["closed_at"].is_string() => "unavailable",
+        None => "pending",
+    };
+    writeln!(
+        out,
+        "  Execution {execution}, cancellation {}, logs {logs}, result {result}",
+        crate::terminal_line(cancellation)
+    )?;
+    for (value, label) in [
+        (&observation["started_at"], "Started"),
+        (&observation["finished_at"], "Finished"),
+        (
+            &observation["execution_budget"]["deadline"],
+            "Execution deadline",
+        ),
+        (
+            &observation["execution_budget"]["requested_at"],
+            "Budget cancellation requested",
+        ),
+    ] {
+        if let Some(time) = value.as_str() {
+            writeln!(out, "  {label} {}", crate::terminal_line(time))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn render_output_inventory(out: &mut impl Write, observation: &Value) -> Result<()> {
     if let Some(limit) = observation["max_output_bytes"].as_u64() {
         writeln!(out, "  Output file bytes allowed {limit}")?;
     }

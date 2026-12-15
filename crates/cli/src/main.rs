@@ -47,6 +47,8 @@ Development build, API major 2.
   runs                       List your retained service runs
   status [RUN] [--watch | --outputs]
                              List, watch or inspect local runs
+  status --run-id RUN_ID --outputs
+                             Inspect a retained service run's output inventory
   logs [RUN] [--follow] [--stream stdout|stderr|all]
                              Read retained logs for a workspace run
   cancel [RUN] [--wait]      Request cancellation of an accepted workspace run
@@ -494,6 +496,9 @@ impl Output {
                     }
                 }
                 "result" if self.command == "runs" => retained::render_list(&mut stdout, &data)?,
+                "result" if self.command == "status" && data["run_id"].is_string() => {
+                    retained::render_status(&mut stdout, &data)?;
+                }
                 "result" | "status" if self.command == "status" => {
                     submission::render_status(&mut stdout, &data, false)?;
                 }
@@ -584,6 +589,7 @@ enum Command {
     },
     Submit(submission::Options),
     Runs,
+    RetainedStatus(String),
     Status(submission::Status),
     Logs(logging::Options),
     Cancel {
@@ -689,7 +695,7 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
         }
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
         [verb, rest @ ..] if *verb == "runs" && positional(rest).is_empty() => Command::Runs,
-        [verb, rest @ ..] if *verb == "status" => Command::Status(parse_status(rest)?),
+        [verb, rest @ ..] if *verb == "status" => parse_status(rest)?,
         [verb, rest @ ..] if *verb == "logs" => Command::Logs(parse_logs(rest)?),
         [verb, rest @ ..] if *verb == "cancel" => {
             let (mut selector, mut wait, mut literal) = (None, false, false);
@@ -861,12 +867,24 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
     Ok(options)
 }
 
-fn parse_status(args: &[&OsStr]) -> Result<submission::Status> {
+fn parse_status(args: &[&OsStr]) -> Result<Command> {
     use submission::StatusMode;
 
     let mut options = submission::Status::default();
+    let mut run_id = None;
     let mut literal = false;
-    for argument in args {
+    let mut arguments = args.iter();
+    while let Some(argument) = arguments.next() {
+        if !literal && let Some(value) = value_option(argument, "--run-id", &mut arguments)? {
+            let id = value
+                .to_str()
+                .filter(|value| local::uuid(value))
+                .ok_or_else(Error::usage)?;
+            if run_id.replace(id.to_owned()).is_some() {
+                return Err(Error::usage());
+            }
+            continue;
+        }
         match argument.to_str() {
             Some("--") if !literal => literal = true,
             Some("--watch") if !literal && options.mode == StatusMode::Summary => {
@@ -881,7 +899,13 @@ fn parse_status(args: &[&OsStr]) -> Result<submission::Status> {
             _ => return Err(Error::usage()),
         }
     }
-    Ok(options)
+    match run_id {
+        Some(id) if options.selector.is_none() && options.mode == StatusMode::Outputs => {
+            Ok(Command::RetainedStatus(id))
+        }
+        Some(_) => Err(Error::usage()),
+        None => Ok(Command::Status(options)),
+    }
 }
 
 fn parse_logs(args: &[&OsStr]) -> Result<logging::Options> {
@@ -1164,14 +1188,20 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             )?;
             return Ok(0);
         }
-        Command::Runs => {
+        command @ (Command::Runs | Command::RetainedStatus(_)) => {
             if let Some(path) = &args.root {
                 let directory = local::resolve(&env::current_dir()?, path);
                 if !std::fs::metadata(directory).is_ok_and(|entry| entry.is_dir()) {
                     return Err(Error::local("Could not access a safe local path"));
                 }
             }
-            return finite(output, retained::list(&net::load_session()?));
+            let session = net::load_session()?;
+            let result = if let Command::RetainedStatus(run_id) = command {
+                retained::status(&session, &run_id)
+            } else {
+                retained::list(&session)
+            };
+            return finite(output, result);
         }
         _ => {}
     }
@@ -1319,7 +1349,7 @@ fn main() -> ExitCode {
             Command::Init { .. } => "init",
             Command::Submit(_) => "submit",
             Command::Runs => "runs",
-            Command::Status(_) => "status",
+            Command::Status(_) | Command::RetainedStatus(_) => "status",
             Command::Logs(_) => "logs",
             Command::Cancel { .. } => "cancel",
             Command::Collect(_) => "collect",

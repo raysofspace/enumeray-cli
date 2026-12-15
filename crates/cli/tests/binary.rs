@@ -2,6 +2,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+const SERVICE_RUN_ID: &str = "550e8400-e29b-41d4-a716-446655440003";
+
 #[test]
 fn identifies_the_development_build() {
     for flag in ["-h", "--help", "--version"] {
@@ -47,6 +49,7 @@ fn sharing_help_needs_neither_a_deployment_nor_a_workspace() {
         vec!["share", "--help"],
         vec!["shares", "-h"],
         vec!["runs", "--help"],
+        vec!["status", "--help"],
         vec!["describe", "--help"],
         vec!["access", "invite", "--help"],
         vec!["access", "accept", "-h"],
@@ -65,7 +68,7 @@ fn sharing_help_needs_neither_a_deployment_nor_a_workspace() {
 }
 
 #[test]
-fn retained_listing_reaches_configuration_from_a_search_only_directory() {
+fn retained_run_commands_reach_configuration_from_a_search_only_directory() {
     let fixture = std::env::temp_dir()
         .canonicalize()
         .unwrap()
@@ -75,41 +78,92 @@ fn retained_listing_reaches_configuration_from_a_search_only_directory() {
     fs::create_dir_all(&directory).unwrap();
     fs::write(&file, b"ordinary file").unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o100)).unwrap();
-    let invoke = |options: &[&str]| {
+    let invoke = |args: &[&str], options: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_enumeray"))
             .current_dir(&directory)
-            .args(["--json", "runs"])
+            .arg("--json")
+            .args(args)
             .args(options)
             .env("ENUMERAY_CONFIG", "relative-config.json")
             .output()
             .unwrap()
     };
-    let ordinary = invoke(&[]);
-    let selected = invoke(&["-C", "."]);
-    let relative = invoke(&["-C", ".."]);
-    let missing = invoke(&["-C", "../missing"]);
-    let not_directory = invoke(&["-C", "../file"]);
+    let joined = format!("--run-id={SERVICE_RUN_ID}");
+    let commands = [
+        vec!["runs"],
+        vec!["status", "--run-id", SERVICE_RUN_ID, "--outputs"],
+        vec!["status", "--outputs", joined.as_str()],
+    ];
+    let invocations = commands.map(|args| {
+        (
+            args[0],
+            [
+                invoke(&args, &[]),
+                invoke(&args, &["-C", "."]),
+                invoke(&args, &["-C", ".."]),
+            ],
+            [
+                invoke(&args, &["-C", "../missing"]),
+                invoke(&args, &["-C", "../file"]),
+            ],
+        )
+    });
     fs::remove_dir(&directory).unwrap();
     fs::remove_file(&file).unwrap();
     fs::remove_dir(&fixture).unwrap();
 
-    for output in [ordinary, selected, relative] {
-        assert_eq!(output.status.code(), Some(2));
-        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(body["command"], "runs");
-        assert_eq!(body["event"], "error");
-        assert_eq!(body["data"]["message"], "ENUMERAY_CONFIG must be absolute");
+    for (command, valid, rejected) in invocations {
+        for output in valid {
+            assert_eq!(output.status.code(), Some(2));
+            let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(body["command"], command);
+            assert_eq!(body["event"], "error");
+            assert_eq!(body["data"]["message"], "ENUMERAY_CONFIG must be absolute");
+        }
+        for output in rejected {
+            assert_eq!(output.status.code(), Some(1));
+            let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(body["command"], command);
+            assert_eq!(body["event"], "error");
+            assert_eq!(body["data"]["code"], "local_error");
+            assert_eq!(
+                body["data"]["message"],
+                "Could not access a safe local path"
+            );
+        }
     }
-    for output in [missing, not_directory] {
-        assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn service_run_status_rejects_bad_selectors_before_deployment_lookup() {
+    let uppercase = SERVICE_RUN_ID.to_uppercase();
+    for args in [
+        vec!["--run-id", "invalid", "--outputs"],
+        vec!["--run-id", uppercase.as_str(), "--outputs"],
+        vec!["--run-id", SERVICE_RUN_ID],
+        vec!["--run-id", SERVICE_RUN_ID, "--watch", "--outputs"],
+        vec!["--run-id", SERVICE_RUN_ID, "--watch"],
+        vec!["LocalAlias", "--run-id", SERVICE_RUN_ID, "--outputs"],
+        vec![
+            "--run-id",
+            SERVICE_RUN_ID,
+            "--run-id",
+            SERVICE_RUN_ID,
+            "--outputs",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_enumeray"))
+            .args(["--json", "status"])
+            .args(args)
+            .env("ENUMERAY_CONFIG", "relative-config.json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stderr.is_empty());
         let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(body["command"], "runs");
+        assert_eq!(body["command"], "status");
         assert_eq!(body["event"], "error");
-        assert_eq!(body["data"]["code"], "local_error");
-        assert_eq!(
-            body["data"]["message"],
-            "Could not access a safe local path"
-        );
+        assert_eq!(body["data"]["code"], "invalid_invocation");
     }
 }
 
