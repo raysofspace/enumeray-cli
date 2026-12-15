@@ -309,7 +309,14 @@ other selectors emit only the selected stream to its corresponding descriptor.
 Without `--follow`, drain through the initial high-water mark. `--follow`
 continues until the service reports that the retained history is closed and
 drained. Resume disrupted reads by cursor within the same invocation.
-Report missing history explicitly. Ctrl+C ends following only.
+Report missing history explicitly. For `--run-id` in human `--stream all`
+mode with both streams redirected, send diagnostics to the controlling
+terminal when available. If no controlling terminal is available and a
+failure occurs after any log bytes have been emitted, preserve the exact
+bytes on both streams and return the failure exit status without adding
+diagnostic text. Use `--json` for error details and recovery instructions
+in this case. Before any log bytes have been emitted, report the error on
+stderr if there is no controlling terminal. Ctrl+C ends following only.
 [Log semantics](../behaviour/logging.md)
 
 ### cancel
