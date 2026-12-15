@@ -42,6 +42,7 @@ Development build, API major 2.
                              Resume the saved request and input transfers
   status [RUN] [--watch | --outputs]
                              List, watch or inspect local runs
+  cancel [RUN] [--wait]      Request cancellation of an accepted workspace run
   collect [RUN] [--wait] [--output DIR | --file PATH]
                              Verify and save a workspace run's results
   access invite SHARE EMAIL  Create a private invitation file
@@ -469,6 +470,16 @@ impl Output {
                 "result" | "status" if self.command == "status" => {
                     submission::render_status(&mut stdout, &data, false)?;
                 }
+                "result" if self.command == "cancel" => {
+                    let id = local::required_string(&data, "local_id")?;
+                    let observation = &data["observation"];
+                    let state = local::required_string(observation, "state")?;
+                    let cancellation = local::required_string(observation, "cancellation")?;
+                    writeln!(
+                        stdout,
+                        "{id} execution {state}, cancellation {cancellation}"
+                    )?;
+                }
                 "result" | "pending" if self.command == "submit" && data["receipt"].is_object() => {
                     let id = local::required_string(&data, "local_id")?;
                     let path = terminal_line(local::required_string(&data, "path")?);
@@ -547,6 +558,10 @@ enum Command {
     },
     Submit(submission::Options),
     Status(submission::Status),
+    Cancel {
+        selector: Option<String>,
+        wait: bool,
+    },
     Collect(submission::Collect),
 }
 
@@ -592,6 +607,7 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
                         | "init"
                         | "submit"
                         | "status"
+                        | "cancel"
                         | "collect"
                 )
             ) && help_flag(flag) =>
@@ -643,6 +659,20 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
         }
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
         [verb, rest @ ..] if *verb == "status" => Command::Status(parse_status(rest)?),
+        [verb, rest @ ..] if *verb == "cancel" => {
+            let (mut selector, mut wait, mut literal) = (None, false, false);
+            for argument in rest {
+                match argument.to_str() {
+                    Some("--") if !literal => literal = true,
+                    Some("--wait") if !literal && !wait => wait = true,
+                    Some(run) if selector.is_none() && submission::is_selector(run) => {
+                        selector = Some(run.to_owned());
+                    }
+                    _ => return Err(Error::usage()),
+                }
+            }
+            Command::Cancel { selector, wait }
+        }
         [verb, rest @ ..] if *verb == "collect" => {
             let mut options = submission::Collect {
                 selector: None,
@@ -1071,6 +1101,9 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
         }
         Command::Submit(options) => submission::submit(&session, &root, options, output),
         Command::Status(options) => submission::status(&session, &root, options, output),
+        Command::Cancel { selector, wait } => {
+            submission::cancel(&session, &root, selector.as_deref(), wait, output)
+        }
         Command::Collect(options) => submission::collect(&session, &root, options, output),
         _ => unreachable!(),
     }
@@ -1103,6 +1136,7 @@ fn invocation_command(values: &[OsString]) -> &'static str {
         Some("init") => "init",
         Some("submit") => "submit",
         Some("status") => "status",
+        Some("cancel") => "cancel",
         Some("collect") => "collect",
         Some("auth") => match words.next() {
             Some("login") => "auth login",
@@ -1168,6 +1202,7 @@ fn main() -> ExitCode {
             Command::Init { .. } => "init",
             Command::Submit(_) => "submit",
             Command::Status(_) => "status",
+            Command::Cancel { .. } => "cancel",
             Command::Collect(_) => "collect",
         },
         Err(_) => invocation_command(&values),

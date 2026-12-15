@@ -655,57 +655,14 @@ fn watch_status(session: &Session, run: &Dir, mut record: Value, output: &Output
     if record["phase"] != "accepted" {
         return Err(Error::invalid("Watch requires an accepted run"));
     }
-    let interrupted = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
-    let run_id = required_id(&record["receipt"], "run_id")?.to_owned();
-    let session = session.clone();
-    let (next, requests) = mpsc::sync_channel(1);
-    let (send, observations) = mpsc::sync_channel(1);
-    // Keep blocking HTTPS in a read-only task. Only the foreground can merge into the record.
-    thread::Builder::new().spawn(move || {
-        while requests.recv().is_ok() {
-            if send
-                .send(read_observation(&session, &run_id, None))
-                .is_err()
-            {
-                break;
-            }
-        }
-    })?;
-    let step = Duration::from_millis(50);
-    let stopped = || interrupted.load(AtomicOrdering::Acquire);
-    let refresh = |record: &mut Value| -> Result<()> {
-        next.send(()).map_err(|_| Error::network())?;
-        let observation = loop {
-            if stopped() {
-                return Ok(());
-            }
-            match observations.recv_timeout(step) {
-                Ok(result) => break result?,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Err(Error::network()),
-            }
-        };
-        while !stopped() {
-            if let Some(_lock) = run.lock_until("record.lock", Instant::now() + step)? {
-                if !stopped() {
-                    reload_accepted(run, record)?;
-                    if !stopped() {
-                        merge(run, record, observation)?;
-                    }
-                }
-                break;
-            }
-        }
-        Ok(())
-    };
+    let poll = ObservationPoll::open(session, &record)?;
     let mut last_revision = None;
-    while !stopped() {
-        let result = refresh(&mut record);
-        if stopped() {
-            break;
-        }
+    loop {
+        let result = poll.refresh(run, &mut record, Method::GET);
         if let Err(error) = result {
+            if error.status == 130 {
+                return Err(error);
+            }
             return status_result(
                 output,
                 StatusMode::Watch,
@@ -736,7 +693,109 @@ fn watch_status(session: &Session, run: &Dir, mut record: Value, output: &Output
         }
         thread::sleep(Duration::from_millis(200));
     }
-    Err(Error::new(130, "interrupted", "Status watch stopped"))
+}
+
+pub fn cancel(
+    session: &Session,
+    workspace: &Dir,
+    selector: Option<&str>,
+    wait: bool,
+    output: &Output,
+) -> Result<u8> {
+    let runs = workspace_runs(workspace, session)?;
+    let reference = select(&runs.references, selector)?;
+    let run = runs.open(reference)?;
+    let mut record = run.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+    verify_saved_record(&run, &record, session)?;
+    reference.check(&record)?;
+    if record["phase"] != "accepted" {
+        return Err(Error::invalid("Cancellation requires an accepted run"));
+    }
+    let poll = ObservationPoll::open(session, &record)?;
+    poll.refresh(&run, &mut record, Method::POST)?;
+    if wait {
+        while !terminal(&record["observation"]["state"]) {
+            if record["observation"]["recovery"]["closed_at"].is_string() {
+                return Err(Error::new(
+                    1,
+                    "recovery_closed",
+                    "Run recovery closed before termination",
+                ));
+            }
+            thread::sleep(Duration::from_millis(200));
+            poll.refresh(&run, &mut record, Method::GET)?;
+        }
+    }
+    output.emit(
+        "result",
+        json!({
+            "local_id": record["local_id"], "observation": record["observation"],
+        }),
+    )?;
+    Ok(0)
+}
+
+struct ObservationPoll {
+    interrupted: Arc<AtomicBool>,
+    requests: mpsc::SyncSender<Method>,
+    observations: mpsc::Receiver<Result<Value>>,
+}
+
+impl ObservationPoll {
+    fn open(session: &Session, record: &Value) -> Result<Self> {
+        let interrupted = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
+        let run_id = required_id(&record["receipt"], "run_id")?.to_owned();
+        let session = session.clone();
+        let stopped = Arc::clone(&interrupted);
+        let (next, requests) = mpsc::sync_channel(1);
+        let (send, observations) = mpsc::sync_channel(1);
+        // The worker thread handles HTTPS and never owns the local record.
+        thread::Builder::new().spawn(move || {
+            while let Ok(method) = requests.recv() {
+                let result = request_observation(&session, &run_id, method, None, Some(&stopped));
+                if send.send(result).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            interrupted,
+            requests: next,
+            observations,
+        })
+    }
+
+    fn refresh(&self, run: &Dir, record: &mut Value, method: Method) -> Result<()> {
+        let step = Duration::from_millis(50);
+        check_interrupt(&self.interrupted)?;
+        self.requests.send(method).map_err(|_| Error::network())?;
+        let observation = loop {
+            check_interrupt(&self.interrupted)?;
+            match self.observations.recv_timeout(step) {
+                Ok(result) => break result?,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::network()),
+            }
+        };
+        loop {
+            check_interrupt(&self.interrupted)?;
+            if let Some(_lock) = run.lock_until("record.lock", Instant::now() + step)? {
+                check_interrupt(&self.interrupted)?;
+                reload_accepted(run, record)?;
+                check_interrupt(&self.interrupted)?;
+                return merge(run, record, observation);
+            }
+        }
+    }
+}
+
+fn check_interrupt(stopped: &AtomicBool) -> Result<()> {
+    if stopped.load(AtomicOrdering::Acquire) {
+        Err(Error::new(130, "interrupted", "Run observation stopped"))
+    } else {
+        Ok(())
+    }
 }
 
 fn refresh_observation(
@@ -746,16 +805,29 @@ fn refresh_observation(
     deadline: Option<Instant>,
 ) -> Result<()> {
     let run_id = required_id(&record["receipt"], "run_id")?;
-    let observation = read_observation(session, run_id, deadline)?;
+    let observation = request_observation(session, run_id, Method::GET, deadline, None)?;
     let _lock = collection_lock(run, "record.lock", deadline)?;
     reload_accepted(run, record)?;
     merge(run, record, observation)
 }
 
-fn read_observation(session: &Session, run_id: &str, deadline: Option<Instant>) -> Result<Value> {
-    let endpoint = format!("/runs/{run_id}");
+fn request_observation(
+    session: &Session,
+    run_id: &str,
+    method: Method,
+    deadline: Option<Instant>,
+    stopped: Option<&AtomicBool>,
+) -> Result<Value> {
+    let endpoint = if method == Method::POST {
+        format!("/runs/{run_id}/cancel")
+    } else {
+        format!("/runs/{run_id}")
+    };
     transfer::Retry::collection(deadline).run(|| {
-        let mut request = session.request(Method::GET, &endpoint);
+        if let Some(stopped) = stopped {
+            check_interrupt(stopped)?;
+        }
+        let mut request = session.request(method.clone(), &endpoint);
         if let Some(deadline) = deadline {
             request = request.collection_until(deadline);
         }

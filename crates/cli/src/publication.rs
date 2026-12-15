@@ -51,7 +51,7 @@ impl Release {
         json!({"digest": self.digest, "smoke_test": self.manifest.get("smoke_test").is_some(),
             "description": self.manifest["description"].as_str().unwrap_or(""),
             "inputs": self.manifest["inputs"], "outputs": self.manifest["outputs"],
-            "can_cancel": true, "execution_budget_seconds": null})
+            "can_cancel": true, "execution_budget_seconds": self.manifest["execution_budget_seconds"]})
     }
 
     pub fn name(&self) -> Result<&str> {
@@ -183,6 +183,7 @@ fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
         "runtime",
         "smoke_test",
         "smoke_test_timeout_seconds",
+        "execution_budget_seconds",
     ];
     if manifest["schema_version"] != 1
         || !manifest
@@ -195,6 +196,16 @@ fn validate(manifest: &Value) -> Result<(Vec<String>, String)> {
         ));
     }
     label(required_string(manifest, "name")?)?;
+    if manifest
+        .get("execution_budget_seconds")
+        .is_some_and(|value| {
+            !value
+                .as_u64()
+                .is_some_and(|seconds| (1..=u64::from(u32::MAX)).contains(&seconds))
+        })
+    {
+        return Err(Error::invalid("Invalid local execution budget"));
+    }
     if manifest.get("description").is_some_and(|value| {
         !value
             .as_str()

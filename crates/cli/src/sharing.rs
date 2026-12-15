@@ -12,17 +12,20 @@ use crate::{Error, Output, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Method;
 use rustix::fs::{Mode, Stat, fstat};
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, BufRead, Read, Write};
 use std::num::NonZeroU32;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{self, Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -762,7 +765,7 @@ impl ExecutionContext<'_> {
                     .args(validity.local_arguments())
                     .process_group(0)
                     .env_clear()
-                    .stdin(Stdio::null())
+                    .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 validity.check()?;
@@ -777,6 +780,7 @@ impl ExecutionContext<'_> {
                 }
             }
         }
+        let mut next_inspection = Instant::now();
         let evidence = loop {
             if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
                 return Ok(());
@@ -800,6 +804,7 @@ impl ExecutionContext<'_> {
                     "running",
                     &snapshot["started_at"],
                     &Value::Null,
+                    false,
                 )?;
             }
             if matches!(state, "succeeded" | "failed" | "cancelled") {
@@ -817,6 +822,51 @@ impl ExecutionContext<'_> {
                     return Err(Error::local(
                         "The local supervisor stopped without a durable outcome",
                     ));
+                }
+                if Instant::now() >= next_inspection {
+                    next_inspection = Instant::now() + Duration::from_secs(1);
+                    match self.worker.inspect(&endpoint) {
+                        Ok(fresh) => {
+                            check_same_assignment(&current, &fresh)?;
+                            current = fresh;
+                        }
+                        Err(error) if error.retryable() => continue,
+                        Err(error) => return Err(error),
+                    }
+                    let budget = &current["run"]["execution_budget"];
+                    if state == "running"
+                        && budget["requested_at"].is_null()
+                        && budget["deadline"].as_str().is_some_and(|deadline| {
+                            OffsetDateTime::parse(deadline, &Rfc3339)
+                                .is_ok_and(|deadline| OffsetDateTime::now_utc() >= deadline)
+                        })
+                    {
+                        match report(
+                            self.worker,
+                            &endpoint,
+                            &current,
+                            state,
+                            &snapshot["started_at"],
+                            &Value::Null,
+                            true,
+                        ) {
+                            Ok(updated) => current = updated,
+                            Err(error) if error.code == "invalid_transition" => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if current["run"]["cancellation"] == "requested"
+                        && let Some(mut control) = child.stdin.take()
+                    {
+                        let validity = self.worker.validity()?;
+                        validity.check()?;
+                        let [monotonic, wall] = validity.local_arguments();
+                        match writeln!(control, "{monotonic} {wall}") {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
                 }
             } else {
                 return Err(Error::local(
@@ -836,6 +886,7 @@ impl ExecutionContext<'_> {
                 required_string(&evidence, "state")?,
                 &evidence["started_at"],
                 &evidence["finished_at"],
+                false,
             )?;
         }
         occupied.store(false, Ordering::Release);
@@ -1596,21 +1647,30 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     journal["state"] = json!("spawning");
     journal["supervisor_pid"] = json!(process::id());
     job.write_json("launch.json", &journal)?;
+    let cancellation = supervisor_cancellation()?;
     let began = local::now()?;
     validity.check()?;
+    if cancellation
+        .try_recv()
+        .is_ok_and(|intent| intent.check().is_ok())
+    {
+        journal["state"] = json!("cancelled");
+        journal["started_at"] = Value::Null;
+        journal["finished_at"] = json!(local::now()?);
+        return job.write_json("launch.json", &journal);
+    }
     match launch.spawn() {
         Ok(process) => {
             journal["state"] = json!("running");
             journal["started_at"] = json!(began);
             journal["process_id"] = json!(process.id());
             job.write_json("launch.json", &journal)?;
-            journal["state"] = json!(
-                if settle_local_process(process, stdout, stderr)?.success() {
-                    "succeeded"
-                } else {
-                    "failed"
-                }
-            );
+            journal["state"] = json!(settle_local_process(
+                process,
+                stdout,
+                stderr,
+                &cancellation
+            )?);
         }
         Err(_) => {
             journal["state"] = json!("failed");
@@ -1621,7 +1681,27 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     job.write_json("launch.json", &journal)
 }
 
-fn settle_local_process(mut child: Child, stdout: File, stderr: File) -> Result<ExitStatus> {
+fn supervisor_cancellation() -> Result<Receiver<Validity>> {
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        // Stdin is the original sharing process's private control pipe. The job still uses /dev/null.
+        let mut line = String::new();
+        if io::stdin().lock().take(128).read_line(&mut line).is_ok()
+            && let Some((monotonic, wall)) = line.trim_end().split_once(' ')
+            && let Some(validity) = Validity::from_local_arguments(monotonic, wall)
+        {
+            let _ = send.send(validity);
+        }
+    })?;
+    Ok(receive)
+}
+
+fn settle_local_process(
+    mut child: Child,
+    stdout: File,
+    stderr: File,
+    cancellation: &Receiver<Validity>,
+) -> Result<&'static str> {
     let group = i32::try_from(child.id())
         .ok()
         .and_then(Pid::from_raw)
@@ -1637,6 +1717,32 @@ fn settle_local_process(mut child: Child, stdout: File, stderr: File) -> Result<
     thread::scope(|scope| {
         let output = scope.spawn(move || drain_log(output, stdout));
         let diagnostics = scope.spawn(move || drain_log(diagnostics, stderr));
+        let mut grace = None;
+        let mut escalated = false;
+        loop {
+            // The unreaped direct child pins the process-group identity across both signals.
+            let terminal = waitid(
+                WaitId::Pid(group),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            )
+            .map_err(io::Error::from)?
+            .is_some();
+            if let Some(deadline) = grace {
+                if Instant::now() >= deadline {
+                    escalated = signal_local_group(group, Signal::KILL)?;
+                    break;
+                }
+            } else if terminal && output.is_finished() && diagnostics.is_finished() {
+                break;
+            } else if cancellation
+                .try_recv()
+                .is_ok_and(|intent| intent.check().is_ok())
+                && signal_local_group(group, Signal::TERM)?
+            {
+                grace = Some(Instant::now() + Duration::from_secs(10));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         let status = child.wait()?;
         // After reaping the leader, a numeric PGID is safe only for an
         // absence check. Never signal that group by this number.
@@ -1650,8 +1756,26 @@ fn settle_local_process(mut child: Child, stdout: File, stderr: File) -> Result<
                 .join()
                 .map_err(|_| Error::local("A local log reader stopped unexpectedly"))??;
         }
-        Ok(status)
+        Ok(
+            if (grace.is_some() && status.signal() == Some(Signal::TERM.as_raw()))
+                || (escalated && status.signal() == Some(Signal::KILL.as_raw()))
+            {
+                "cancelled"
+            } else if status.success() {
+                "succeeded"
+            } else {
+                "failed"
+            },
+        )
     })
+}
+
+fn signal_local_group(group: Pid, signal: Signal) -> Result<bool> {
+    match kill_process_group(group, signal) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::SRCH) => Ok(false),
+        Err(error) => Err(io::Error::from(error).into()),
+    }
 }
 
 fn drain_log(mut stream: impl Read, mut file: File) -> std::io::Result<()> {
@@ -1674,12 +1798,16 @@ fn report(
     state: &str,
     start: &Value,
     finish: &Value,
+    budget_expired: bool,
 ) -> Result<Value> {
     let revision = required_number(observation, "revision")?
         .checked_add(1)
         .ok_or_else(|| Error::local("The execution revision is exhausted"))?;
-    let body =
+    let mut body =
         json!({"revision": revision, "state": state, "started_at": start, "finished_at": finish});
+    if budget_expired {
+        body["budget_expired"] = json!(true);
+    }
     let path = format!("{endpoint}/execution");
     let mut delay = Duration::from_millis(250);
     let updated = loop {
