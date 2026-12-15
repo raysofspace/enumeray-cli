@@ -516,6 +516,42 @@ mod tests {
     }
 
     #[test]
+    fn recovery_interrupt_stops_a_stalled_retained_blob_read() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&stopped);
+        let (body_started, reading) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        serve(
+            move |mut request, _| {
+                request.get_mut().write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nConnection: close\r\n\r\nx",
+                ).unwrap();
+                body_started.send(()).unwrap();
+                let _ = stalled.recv_timeout(Duration::from_secs(4));
+            },
+            |url| {
+                let transport = loopback(Duration::from_secs(3));
+                let mut reply = request(Method::GET, &url, &transport)
+                    .interruptible(&stopped)
+                    .download()
+                    .unwrap();
+                let mut buffer = [0; 1];
+                assert_eq!(reply.read_into(&mut buffer).unwrap(), 1);
+                assert_eq!(buffer, [b'x']);
+                thread::scope(|scope| {
+                    scope.spawn(move || {
+                        reading.recv_timeout(Duration::from_secs(2)).unwrap();
+                        signal.store(true, Ordering::Release);
+                    });
+                    let error = reply.read_into(&mut buffer).unwrap_err();
+                    release.send(()).unwrap();
+                    assert_eq!((error.code.as_str(), error.status), ("interrupted", 130));
+                });
+            },
+        );
+    }
+
+    #[test]
     fn worker_interrupt_stops_an_active_delivery_json_response() {
         let interrupted = Arc::new(AtomicBool::new(false));
         let worker = TransferAuthority::fixture(

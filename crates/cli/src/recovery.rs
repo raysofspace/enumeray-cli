@@ -109,6 +109,13 @@ impl<'a> Collector<'a> {
                 .request(Method::GET, path)
                 .interruptible(&self.stopped)
                 .collection_observation(max)
+                .map_err(|error| {
+                    if error.status == 2 && error.http_status.is_none() {
+                        Error::corruption()
+                    } else {
+                        error
+                    }
+                })
         })
     }
 
@@ -164,7 +171,7 @@ impl<'a> Collector<'a> {
             }
             self.retry().pause(Duration::from_millis(200))?;
         }
-        let manifest = collection::result_entries(&observation["result"])?;
+        let manifest = recovery_manifest(observation)?;
         let entries = collection::select_entries(&manifest, options.file.as_deref())?;
         let metadata = if options.file.is_none() {
             let inputs = self.get(&format!("{endpoint}/inputs"), MAX_INPUTS)?;
@@ -188,10 +195,19 @@ impl<'a> Collector<'a> {
         if destination.starts_with(state_path) || state_path.starts_with(destination) {
             return Err(conflict());
         }
-        let state = Dir::open(state_path, true)?.ensure("recovery")?;
+        let base = Dir::open(state_path, true)?;
+        let visible = base.identity()?;
+        if visible.st_uid != rustix::process::geteuid().as_raw() || visible.st_mode & 0o022 != 0 {
+            return Err(Error::local(
+                "The local state directory is writable by other users or has an untrusted owner",
+            ));
+        }
+        let state = base.ensure("recovery")?;
+        check_private(&state)?;
         let key = digest(destination.as_os_str().as_encoded_bytes());
         let _path_lock = self.lock(&state, &format!("{key}.lock"))?;
         let records = state.ensure(&key)?;
+        check_private(&records)?;
         let saved = read_binding(&records)?;
         let existing = Dir::open_optional(destination).map_err(|_| conflict())?;
         if existing.is_none() && saved.is_some() {
@@ -219,14 +235,21 @@ impl<'a> Collector<'a> {
             collection::preflight(existing_outputs.as_ref(), entries, self.retry(), || {})?;
         self.retry().check()?;
         let stage = match saved {
+            Some(saved) if saved.stage.identity.is_none() => {
+                Staging::register(&root, &state, &records, saved)?
+            }
             Some(saved) => match saved.stage.open(&root, &records)? {
                 Some(stage) => stage,
-                None if has_record || records.names()? == [BINDING] => {
-                    Staging::create(&root, &records, binding)?
+                None if has_record || !has_durable_ranges(&records)? => {
+                    let reserved = Journal::reserve(&root, &state, &records, binding, true)?;
+                    Staging::register(&root, &state, &records, reserved)?
                 }
                 None => return Err(conflict()),
             },
-            None => Staging::create(&root, &records, binding)?,
+            None => {
+                let reserved = Journal::reserve(&root, &state, &records, binding, false)?;
+                Staging::register(&root, &state, &records, reserved)?
+            }
         };
         check_destination(&root)?;
         let outputs = root.ensure("outputs")?;
@@ -272,16 +295,41 @@ impl<'a> Collector<'a> {
                 has_record,
             )?;
             stage.remove()?;
-            state.discard_staged_directory(&key, &records)?;
+            clear_journal(&state, &records, &key, entries)?;
         } else if stage.directory.raw_names()?.is_empty() {
             stage.remove()?;
         }
-        Ok(())
+        collection::bound(&root, &outputs, "", &outputs)
     }
 }
 
+fn recovery_manifest(observation: &Value) -> Result<Vec<data_tree::Entry<'_>>> {
+    let result = &observation["result"];
+    let manifest = collection::result_entries(result)?;
+    let allowed = local::required_number(observation, "max_output_bytes")?;
+    let bytes = manifest
+        .iter()
+        .filter_map(|entry| entry.file.as_ref().map(|file| file.size))
+        .sum::<u64>();
+    if (observation["state"] != "succeeded" && result["complete"] == true) || bytes > allowed {
+        return Err(Error::corruption());
+    }
+    Ok(manifest)
+}
+
 fn validate_metadata(parameters: &Value, inputs: &Value) -> Result<()> {
-    crate::parameters::validate_recovered(parameters)?;
+    if !parameters.as_object().is_some_and(|object| {
+        object.len() <= 256
+            && object.iter().all(|(name, value)| {
+                crate::parameters::valid_name(name)
+                    && (value.is_string()
+                        || value.is_boolean()
+                        || crate::parameters::number(value).is_some())
+            })
+    }) || canonical(parameters)?.len() > crate::parameters::MAX_BYTES
+    {
+        return Err(Error::corruption());
+    }
     let entries = data_tree::inventory(inputs, false).map_err(|_| Error::corruption())?;
     if entries
         .iter()
@@ -417,6 +465,106 @@ struct Journal {
     stage: StageRecord,
 }
 
+impl Journal {
+    fn reserve(
+        root: &Dir,
+        state: &Dir,
+        records: &Dir,
+        binding: Binding,
+        replace: bool,
+    ) -> Result<Self> {
+        let placement = if records.same_mount_as(root)? {
+            StageParent::State
+        } else if root.child("..")?.same_mount_as(root)? {
+            StageParent::Sibling
+        } else {
+            StageParent::MountRoot
+        };
+        let stage = StageRecord {
+            placement,
+            id: local::unique(),
+            identity: None,
+        };
+        let journal = Self { binding, stage };
+        journal.publish(state, records, replace)?;
+        Ok(journal)
+    }
+
+    fn publish(&self, state: &Dir, records: &Dir, replace: bool) -> Result<()> {
+        // Stage the binding outside this destination's records directory. An
+        // interrupted first write leaves that directory empty and retryable.
+        let name = format!(".binding-{}", local::unique());
+        state.write_private_file(&name, &canonical(&json!(self))?)?;
+        let result = if replace {
+            state.rename(&name, records, BINDING)
+        } else {
+            state
+                .install_exclusive(&name, records, BINDING)
+                .and_then(|installed| if installed { Ok(()) } else { Err(conflict()) })
+        };
+        if result.is_err() {
+            let _ = state.remove_file(&name);
+        }
+        result
+    }
+}
+
+fn clear_journal(
+    state: &Dir,
+    records: &Dir,
+    key: &str,
+    entries: &[&data_tree::Entry<'_>],
+) -> Result<()> {
+    let expected: std::collections::BTreeSet<_> = entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .file
+                .as_ref()
+                .and_then(|file| file.blob)
+                .map(|id| format!("{id}.json"))
+        })
+        .collect();
+    let names = records.names()?;
+    for name in names.iter().filter(|name| name.as_str() != BINDING) {
+        if !expected.contains(name) && !temporary_transfer_record(records, name)? {
+            return Err(conflict());
+        }
+    }
+    for name in names.iter().filter(|name| name.as_str() != BINDING) {
+        records.remove_file(name)?;
+    }
+    records.sync()?;
+    records.remove_file(BINDING)?;
+    records.sync()?;
+    state.discard_staged_directory(key, records)
+}
+
+fn has_durable_ranges(records: &Dir) -> Result<bool> {
+    for name in records
+        .names()?
+        .iter()
+        .filter(|name| name.as_str() != BINDING)
+    {
+        if !temporary_transfer_record(records, name)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn temporary_transfer_record(records: &Dir, name: &str) -> Result<bool> {
+    if !name.strip_prefix(".record-").is_some_and(local::uuid) {
+        return Ok(false);
+    }
+    Ok(records.stat(name)?.is_some_and(|stat| {
+        rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::RegularFile
+            && stat.st_nlink == 1
+            && stat.st_uid == rustix::process::geteuid().as_raw()
+            && stat.st_mode & 0o077 == 0
+    }))
+}
+
 fn read_binding(records: &Dir) -> Result<Option<Journal>> {
     if records.stat(BINDING)?.is_none() {
         if !records.raw_names()?.is_empty() {
@@ -463,24 +611,30 @@ impl StageParent {
 struct StageRecord {
     placement: StageParent,
     id: String,
-    identity: (u64, u64),
+    identity: Option<(u64, u64)>,
 }
 
 impl StageRecord {
-    fn open(&self, root: &Dir, records: &Dir) -> Result<Option<Staging>> {
+    fn name(&self) -> Result<String> {
         if !local::uuid(&self.id) {
             return Err(conflict());
         }
+        Ok(format!(".enumeray-recovery-{}", self.id))
+    }
+
+    fn open(&self, root: &Dir, records: &Dir) -> Result<Option<Staging>> {
         let parent = self.placement.open(root, records)?;
-        let name = format!(".enumeray-recovery-{}", self.id);
+        let name = self.name()?;
         if parent.stat(&name)?.is_none() {
             return Ok(None);
         }
         let directory = parent.child(&name).map_err(|_| conflict())?;
-        if identity(&directory)? != self.identity
-            || !directory.same_mount_as(root)?
-            || directory.identity()?.st_mode & 0o7777 != 0o700
-        {
+        check_private(&directory)?;
+        let agrees = match self.identity {
+            Some(saved) => identity(&directory)? == saved,
+            None => directory.raw_names()?.is_empty(),
+        };
+        if !agrees || !directory.same_mount_as(root)? {
             return Err(conflict());
         }
         Ok(Some(Staging {
@@ -498,39 +652,40 @@ struct Staging {
 }
 
 impl Staging {
-    fn create(root: &Dir, records: &Dir, binding: Binding) -> Result<Self> {
-        let placement = if records.same_mount_as(root)? {
-            StageParent::State
-        } else if root.child("..")?.same_mount_as(root)? {
-            StageParent::Sibling
-        } else {
-            StageParent::MountRoot
+    fn register(root: &Dir, state: &Dir, records: &Dir, mut journal: Journal) -> Result<Self> {
+        let stage = match journal.stage.open(root, records)? {
+            Some(stage) => stage,
+            None => {
+                let parent = journal.stage.placement.open(root, records)?;
+                let name = journal.stage.name()?;
+                let directory = parent.mkdir_data_directory(&name)?;
+                check_private(&directory)?;
+                Self {
+                    parent,
+                    directory,
+                    name,
+                }
+            }
         };
-        let parent = placement.open(root, records)?;
-        let id = local::unique();
-        let name = format!(".enumeray-recovery-{id}");
-        let directory = parent.mkdir_data_directory(&name)?;
-        let stage = StageRecord {
-            placement,
-            id,
-            identity: identity(&directory)?,
-        };
-        let journal = Journal { binding, stage };
-        if let Err(error) = records.write_json(BINDING, &json!(journal)) {
-            let _ = parent.discard_staged_directory(&name, &directory);
-            return Err(error);
-        }
-        Ok(Self {
-            parent,
-            directory,
-            name,
-        })
+        journal.stage.identity = Some(identity(&stage.directory)?);
+        journal.publish(state, records, true)?;
+        Ok(stage)
     }
 
     fn remove(&self) -> Result<()> {
         self.parent
             .discard_staged_directory(&self.name, &self.directory)
     }
+}
+
+fn check_private(directory: &Dir) -> Result<()> {
+    let stat = directory.identity()?;
+    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o7777 != 0o700 {
+        return Err(Error::local(
+            "Recovery state requires owner-only directories (0700)",
+        ));
+    }
+    Ok(())
 }
 
 fn identity(directory: &Dir) -> Result<(u64, u64)> {
@@ -575,13 +730,29 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rejects_complete_unsuccessful_results_and_over_cap_manifests() {
+        let record: Value =
+            serde_json::from_str(include_str!("../../../spec/verification/meter-run.json"))
+                .unwrap();
+        let mut observation = record["observation"].clone();
+        recovery_manifest(&observation).unwrap();
+        observation["state"] = json!("failed");
+        assert!(recovery_manifest(&observation).is_err());
+        observation["result"]["complete"] = json!(false);
+        recovery_manifest(&observation).unwrap();
+        observation["max_output_bytes"] = json!(0);
+        assert!(recovery_manifest(&observation).is_err());
+    }
+
+    #[test]
     fn recovery_staging_survives_reopen_and_rejects_replaced_storage() {
         let base = std::env::temp_dir().canonicalize().unwrap();
         let base = Dir::open(&base, false).unwrap();
         let name = local::unique();
         let fixture = base.mkdir(&name).unwrap();
         let root = fixture.mkdir("destination").unwrap();
-        let records = fixture.mkdir("protected-state").unwrap();
+        let state = fixture.mkdir("protected-state").unwrap();
+        let records = state.mkdir("destination-key").unwrap();
         let binding = Binding {
             service: "https://disposable.example.test".into(),
             account: "550e8400-e29b-41d4-a716-446655440001".into(),
@@ -591,7 +762,19 @@ mod tests {
             identity: identity(&root).unwrap(),
             inventory: digest(b"disposable fixture inventory"),
         };
-        let stage = Staging::create(&root, &records, binding).unwrap();
+        // An interrupted record write happened outside the per-destination directory.
+        state
+            .write_private_file(".binding-orphan", b"incomplete")
+            .unwrap();
+        assert!(read_binding(&records).unwrap().is_none());
+        let reserved = Journal::reserve(&root, &state, &records, binding, false).unwrap();
+        let staged_name = reserved.stage.name().unwrap();
+        let created = records.mkdir_data_directory(&staged_name).unwrap();
+        // Stop after mkdir and before the stage identity is committed.
+        let resumed = read_binding(&records).unwrap().unwrap();
+        assert!(resumed.stage.identity.is_none());
+        let stage = Staging::register(&root, &state, &records, resumed).unwrap();
+        assert!(stage.directory.same_directory(&created).unwrap());
         assert!(root.raw_names().unwrap().is_empty());
         let saved = read_binding(&records).unwrap().unwrap();
         let reopened = saved.stage.open(&root, &records).unwrap().unwrap();
