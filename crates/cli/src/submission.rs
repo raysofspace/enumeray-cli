@@ -11,8 +11,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -567,16 +569,26 @@ pub struct Collect {
     pub output: Option<PathBuf>,
 }
 
-pub fn status(
-    session: &Session,
-    workspace: &Dir,
-    selector: Option<&str>,
-    output: &Output,
-) -> Result<u8> {
+#[derive(Default)]
+pub struct Status {
+    pub selector: Option<String>,
+    pub mode: StatusMode,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatusMode {
+    #[default]
+    Summary,
+    Watch,
+    Outputs,
+}
+
+pub fn status(session: &Session, workspace: &Dir, options: Status, output: &Output) -> Result<u8> {
     let runs = workspace_runs(workspace, session)?;
-    let selected = match selector {
-        Some(selector) => std::slice::from_ref(select(&runs.references, Some(selector))?),
-        None => runs.references.as_slice(),
+    let selected = if options.selector.is_some() || options.mode != StatusMode::Summary {
+        std::slice::from_ref(select(&runs.references, options.selector.as_deref())?)
+    } else {
+        runs.references.as_slice()
     };
     let mut entries = Vec::new();
     let mut failure = None;
@@ -585,6 +597,9 @@ pub fn status(
         let mut record = run.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
         verify_saved_record(run, &record, session)?;
         reference.check(&record)?;
+        if options.mode == StatusMode::Watch {
+            return watch_status(session, run, record, output);
+        }
         let mut stale = false;
         if record["phase"] == "accepted"
             && let Err(error) = refresh_observation(session, run, &mut record, None)
@@ -592,25 +607,93 @@ pub fn status(
             stale = true;
             failure.get_or_insert(error);
         }
-        entries.push(json!({
-            "local_id": record["local_id"], "alias": record["alias"], "path": run.path,
-            "phase": record["phase"], "version_id": record["version_id"],
-            "receipt": record["receipt"], "observation": record["observation"],
-            "collection": record["collection"], "stale": stale,
-        }));
+        entries.push(status_entry(run, &record, stale));
     }
+    status_result(output, options.mode, entries, failure)
+}
+
+fn status_entry(run: &Dir, record: &Value, stale: bool) -> Value {
+    json!({
+        "local_id": record["local_id"], "alias": record["alias"], "path": run.path,
+        "phase": record["phase"], "version_id": record["version_id"],
+        "receipt": record["receipt"], "observation": record["observation"],
+        "collection": record["collection"], "stale": stale,
+    })
+}
+
+fn status_result(
+    output: &Output,
+    mode: StatusMode,
+    entries: Vec<Value>,
+    failure: Option<Error>,
+) -> Result<u8> {
     let data = json!({"runs": entries});
+    let render = |data: Value| {
+        if !output.json && mode == StatusMode::Outputs {
+            let mut stdout = io::stdout().lock();
+            render_status(&mut stdout, &data, true)?;
+            stdout.flush().map_err(Into::into)
+        } else {
+            output.emit("result", data)
+        }
+    };
     if let Some(mut error) = failure {
         if !output.json {
-            output.emit("result", data.clone())?;
+            render(data.clone())?;
         }
         let mut details = error.details.as_object().cloned().unwrap_or_default();
         details.insert("runs".to_owned(), data["runs"].clone());
         error.status = 1;
         return Err(error.with_details(Value::Object(details)));
     }
-    output.emit("result", data)?;
+    render(data)?;
     Ok(0)
+}
+
+fn watch_status(session: &Session, run: &Dir, mut record: Value, output: &Output) -> Result<u8> {
+    if record["phase"] != "accepted" {
+        return Err(Error::invalid("Watch requires an accepted run"));
+    }
+    let interrupted = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
+    let mut last_revision = None;
+    while !interrupted.load(AtomicOrdering::Acquire) {
+        let result = refresh_observation(session, run, &mut record, None);
+        if interrupted.load(AtomicOrdering::Acquire) {
+            break;
+        }
+        if let Err(error) = result {
+            return status_result(
+                output,
+                StatusMode::Watch,
+                vec![status_entry(run, &record, true)],
+                Some(error),
+            );
+        }
+        let observation = &record["observation"];
+        let revision = required_number(observation, "observation_revision")?;
+        let done =
+            terminal(&observation["state"]) || observation["recovery"]["closed_at"].is_string();
+        if last_revision.is_none_or(|last| revision > last) {
+            if output.json || !done {
+                output.emit(
+                    "status",
+                    json!({"runs": [status_entry(run, &record, false)]}),
+                )?;
+            }
+            last_revision = Some(revision);
+        }
+        if done {
+            return status_result(
+                output,
+                StatusMode::Watch,
+                vec![status_entry(run, &record, false)],
+                None,
+            );
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    Err(Error::new(130, "interrupted", "Status watch stopped"))
 }
 
 fn refresh_observation(
@@ -669,7 +752,7 @@ fn reload_accepted(run: &Dir, record: &mut Value) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn render_status(mut out: impl Write, data: &Value) -> Result<()> {
+pub(crate) fn render_status(mut out: impl Write, data: &Value, outputs: bool) -> Result<()> {
     for run in data["runs"].as_array().into_iter().flatten() {
         let id = resolve_local_id(run)?;
         let path = crate::terminal_line(required_string(run, "path")?);
@@ -694,6 +777,9 @@ pub(crate) fn render_status(mut out: impl Write, data: &Value) -> Result<()> {
             writeln!(out, "  Service run {id}, accepted {accepted}")?;
         }
         let observation = &run["observation"];
+        if outputs {
+            render_output_inventory(&mut out, observation)?;
+        }
         if observation.is_null() {
             continue;
         }
@@ -728,13 +814,56 @@ pub(crate) fn render_status(mut out: impl Write, data: &Value) -> Result<()> {
             ),
             (&observation["recovery"]["deadline"], "Recovery deadline"),
             (&observation["recovery"]["closed_at"], "Recovery closed"),
-            (&observation["expires_at"], "Download deadline"),
         ] {
             if let Some(time) = value.as_str() {
                 writeln!(out, "  {label} {}", crate::terminal_line(time))?;
             }
         }
+        if !outputs && let Some(expiry) = observation["expires_at"].as_str() {
+            writeln!(out, "  Download deadline {}", crate::terminal_line(expiry))?;
+        }
     }
+    Ok(())
+}
+
+fn render_output_inventory(out: &mut impl Write, observation: &Value) -> Result<()> {
+    if let Some(limit) = observation["max_output_bytes"].as_u64() {
+        writeln!(out, "  Output file bytes allowed {limit}")?;
+    }
+    let inventory = &observation["result"];
+    if inventory.is_null() {
+        let state = if observation["recovery"]["closed_at"].is_string() {
+            "unavailable"
+        } else {
+            "pending"
+        };
+        writeln!(out, "  Output inventory {state}")?;
+    } else {
+        let entries = collection::result_entries(inventory)?;
+        let completeness = if inventory["complete"] == true {
+            "complete"
+        } else {
+            "incomplete"
+        };
+        if entries.is_empty() {
+            writeln!(out, "  Output inventory {completeness}, empty")?;
+        } else {
+            writeln!(out, "  Output inventory {completeness}")?;
+            for entry in entries {
+                let path = crate::terminal_line(entry.path);
+                if let Some(file) = entry.file {
+                    writeln!(out, "  file {path} ({} bytes)", file.size)?;
+                } else {
+                    writeln!(out, "  directory {path}")?;
+                }
+            }
+        }
+    }
+    let deadline = observation["expires_at"]
+        .as_str()
+        .map(crate::terminal_line)
+        .unwrap_or_else(|| "unset".to_owned());
+    writeln!(out, "  Download deadline {deadline}")?;
     Ok(())
 }
 

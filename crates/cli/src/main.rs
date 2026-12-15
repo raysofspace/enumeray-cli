@@ -40,7 +40,8 @@ Development build, API major 2.
                              Check inputs and report effective parameters
   submit --resume RUN [--wait]
                              Resume the saved request and input transfers
-  status [RUN]              List workspace runs or inspect a local run
+  status [RUN] [--watch | --outputs]
+                             List, watch or inspect local runs
   collect [RUN] [--wait] [--output DIR | --file PATH]
                              Verify and save a workspace run's results
   access invite SHARE EMAIL  Create a private invitation file
@@ -465,8 +466,8 @@ impl Output {
                         }
                     }
                 }
-                "result" if self.command == "status" => {
-                    submission::render_status(&mut stdout, &data)?;
+                "result" | "status" if self.command == "status" => {
+                    submission::render_status(&mut stdout, &data, false)?;
                 }
                 "result" | "pending" if self.command == "submit" && data["receipt"].is_object() => {
                     let id = local::required_string(&data, "local_id")?;
@@ -545,7 +546,7 @@ enum Command {
         path: PathBuf,
     },
     Submit(submission::Options),
-    Status(Option<String>),
+    Status(submission::Status),
     Collect(submission::Collect),
 }
 
@@ -641,19 +642,7 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
             }
         }
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
-        [verb, rest @ ..] if *verb == "status" => {
-            let selector = match positional(rest).as_slice() {
-                [] => None,
-                [run] => Some(
-                    run.to_str()
-                        .filter(|run| submission::is_selector(run))
-                        .ok_or_else(Error::usage)?
-                        .to_owned(),
-                ),
-                _ => return Err(Error::usage()),
-            };
-            Command::Status(selector)
-        }
+        [verb, rest @ ..] if *verb == "status" => Command::Status(parse_status(rest)?),
         [verb, rest @ ..] if *verb == "collect" => {
             let mut options = submission::Collect {
                 selector: None,
@@ -806,6 +795,29 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
                 || options.validate_only))
     {
         return Err(Error::usage());
+    }
+    Ok(options)
+}
+
+fn parse_status(args: &[&OsStr]) -> Result<submission::Status> {
+    use submission::StatusMode;
+
+    let mut options = submission::Status::default();
+    let mut literal = false;
+    for argument in args {
+        match argument.to_str() {
+            Some("--") if !literal => literal = true,
+            Some("--watch") if !literal && options.mode == StatusMode::Summary => {
+                options.mode = StatusMode::Watch;
+            }
+            Some("--outputs") if !literal && options.mode == StatusMode::Summary => {
+                options.mode = StatusMode::Outputs;
+            }
+            Some(run) if options.selector.is_none() && submission::is_selector(run) => {
+                options.selector = Some(run.to_owned());
+            }
+            _ => return Err(Error::usage()),
+        }
     }
     Ok(options)
 }
@@ -1058,9 +1070,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             submission::init(&session, &local::resolve(&root.path, &path), &share, output)
         }
         Command::Submit(options) => submission::submit(&session, &root, options, output),
-        Command::Status(selector) => {
-            submission::status(&session, &root, selector.as_deref(), output)
-        }
+        Command::Status(options) => submission::status(&session, &root, options, output),
         Command::Collect(options) => submission::collect(&session, &root, options, output),
         _ => unreachable!(),
     }
