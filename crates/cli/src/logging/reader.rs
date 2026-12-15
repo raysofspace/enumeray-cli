@@ -6,7 +6,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::Method;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Seek, Write};
 use std::time::Duration;
 
@@ -97,23 +97,39 @@ fn read_run(
         Err(error) => {
             if let Sink::Human(mut human) = sink {
                 let _ = human.finish();
-                if local_id.is_none() && !human.started && diagnostic.is_none() {
-                    return Err(error);
-                }
             }
             Err(error)
         }
     };
     match result {
         Ok(()) => Ok(0),
-        Err(error) if output.json => Err(error),
         Err(error) => {
+            let error = if local_id.is_none() {
+                retained_log_error(error, run, &options, output.json)
+            } else {
+                error
+            };
+            if output.json {
+                return Err(error);
+            }
+            let diagnostic = diagnostic.or_else(|| local_id.is_none().then_some(Diagnostic::Tty));
             if let Some(diagnostic) = diagnostic {
                 let _ = diagnostic.write(&format!("enumeray: {error}"));
             }
             Ok(error.status)
         }
     }
+}
+
+fn retained_log_error(error: Error, run: &str, options: &Options, json: bool) -> Error {
+    let stream = options.filter.name();
+    let follow = if options.follow { " --follow" } else { "" };
+    let json = if json { " --json" } else { "" };
+    error
+        .with_recovery_action(&format!(
+            "Run `enumeray logs --run-id {run} --stream {stream}{follow}{json}` to replay retained history."
+        ))
+        .with_details(json!({"run_id": run}))
 }
 
 fn consume(
@@ -218,7 +234,6 @@ impl<'a> Sink<'a> {
             filter: options.filter,
             stdout: Text::stdout(),
             stderr: Text::stderr(),
-            started: false,
         }))
     }
 
@@ -335,12 +350,12 @@ struct Human {
     filter: Filter,
     stdout: Text,
     stderr: Text,
-    started: bool,
 }
 
 enum Diagnostic {
     Stdout,
     Stderr,
+    Tty,
 }
 
 impl Diagnostic {
@@ -349,6 +364,10 @@ impl Diagnostic {
         match self {
             Self::Stdout => writeln!(io::stdout().lock(), "{message}")?,
             Self::Stderr => writeln!(io::stderr().lock(), "{message}")?,
+            Self::Tty => writeln!(
+                OpenOptions::new().write(true).open("/dev/tty")?,
+                "{message}"
+            )?,
         }
         Ok(())
     }
@@ -356,7 +375,6 @@ impl Diagnostic {
 
 impl Human {
     fn item(&mut self, stream: Stream, bytes: &[u8]) -> Result<()> {
-        self.started = true;
         match stream {
             Stream::Stdout => self.stdout.write(bytes, &mut io::stdout().lock()),
             Stream::Stderr => self.stderr.write(bytes, &mut io::stderr().lock()),
@@ -456,6 +474,37 @@ fn escaped_bytes(bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_log_failure_keeps_identity_and_the_replay_options() {
+        let run = "550e8400-e29b-41d4-a716-446655440003";
+        let options = Options {
+            filter: Filter::Only(Stream::Stderr),
+            follow: true,
+        };
+        let error = retained_log_error(Error::network(), run, &options, true);
+        assert_eq!(error.code, "network_error");
+        assert!(error.retryable());
+        assert_eq!(error.data()["run_id"], run);
+        assert!(error.message.ends_with(&format!(
+            "Run `enumeray logs --run-id {run} --stream stderr --follow --json` to replay retained history."
+        )));
+        let error = retained_log_error(Error::network(), run, &options, false);
+        assert!(error.message.ends_with(&format!(
+            "Run `enumeray logs --run-id {run} --stream stderr --follow` to replay retained history."
+        )));
+
+        let request_id = "550e8400-e29b-41d4-a716-446655440020";
+        for (status, code) in [(404, "not_found"), (410, "run_expired")] {
+            let service = Error::service(status, &json!({"code": code, "request_id": request_id}));
+            let error = retained_log_error(service, run, &options, true);
+            assert_eq!(error.code, code);
+            assert!(!error.retryable());
+            assert_eq!(error.data()["run_id"], run);
+            assert_eq!(error.data()["request_id"], request_id);
+            assert!(!error.message.contains("enumeray logs"));
+        }
+    }
 
     #[test]
     fn finite_overflow_keeps_the_log_selector_in_the_follow_hint() {
