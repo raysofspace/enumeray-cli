@@ -92,7 +92,9 @@ fn read_run(
         Sink::Human(human) => human.diagnostic(),
         _ => None,
     };
-    let result = match consume(&requests, &options, &mut sink) {
+    let consumed = consume(&requests, &options, &mut sink);
+    let payload_started = matches!(&sink, Sink::Human(human) if human.started);
+    let result = match consumed {
         Ok((closed, truncated)) => sink.finish(closed, truncated, || requests.check()),
         Err(error) => {
             if let Sink::Human(mut human) = sink {
@@ -112,13 +114,31 @@ fn read_run(
             if output.json {
                 return Err(error);
             }
-            let diagnostic = diagnostic.or_else(|| local_id.is_none().then_some(Diagnostic::Tty));
-            if let Some(diagnostic) = diagnostic {
-                let _ = diagnostic.write(&format!("enumeray: {error}"));
-            }
-            Ok(error.status)
+            report_human_error(
+                error,
+                diagnostic,
+                local_id.is_none(),
+                payload_started,
+                Diagnostic::write,
+            )
         }
     }
+}
+
+fn report_human_error(
+    error: Error,
+    diagnostic: Option<Diagnostic>,
+    retained: bool,
+    payload_started: bool,
+    write: impl FnOnce(Diagnostic, &str) -> Result<()>,
+) -> Result<u8> {
+    let diagnostic = diagnostic.or_else(|| retained.then_some(Diagnostic::Tty));
+    let failed = diagnostic.is_some_and(|sink| write(sink, &format!("enumeray: {error}")).is_err());
+    // The usual stderr error cannot mix with payload before any has been emitted.
+    if retained && !payload_started && failed {
+        return Err(error);
+    }
+    Ok(error.status)
 }
 
 fn retained_log_error(error: Error, run: &str, options: &Options, json: bool) -> Error {
@@ -234,6 +254,7 @@ impl<'a> Sink<'a> {
             filter: options.filter,
             stdout: Text::stdout(),
             stderr: Text::stderr(),
+            started: false,
         }))
     }
 
@@ -350,6 +371,7 @@ struct Human {
     filter: Filter,
     stdout: Text,
     stderr: Text,
+    started: bool,
 }
 
 enum Diagnostic {
@@ -375,6 +397,7 @@ impl Diagnostic {
 
 impl Human {
     fn item(&mut self, stream: Stream, bytes: &[u8]) -> Result<()> {
+        self.started = true;
         match stream {
             Stream::Stdout => self.stdout.write(bytes, &mut io::stdout().lock()),
             Stream::Stderr => self.stderr.write(bytes, &mut io::stderr().lock()),
@@ -474,6 +497,30 @@ fn escaped_bytes(bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_raw_log_error_falls_back_to_standard_diagnostic_only_before_payload() {
+        let run = "550e8400-e29b-41d4-a716-446655440003";
+        let options = Options {
+            filter: Filter::All,
+            follow: true,
+        };
+        for payload_started in [false, true] {
+            let error = retained_log_error(Error::network(), run, &options, false);
+            let result = report_human_error(error, None, true, payload_started, |sink, _| {
+                assert!(matches!(sink, Diagnostic::Tty));
+                Err(Error::local("No controlling terminal"))
+            });
+            if payload_started {
+                assert_eq!(result.unwrap(), 1);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, "network_error");
+                assert!(error.retryable());
+                assert!(error.message.contains(run));
+            }
+        }
+    }
 
     #[test]
     fn retained_log_failure_keeps_identity_and_the_replay_options() {
