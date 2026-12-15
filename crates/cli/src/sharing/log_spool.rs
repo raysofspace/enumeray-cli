@@ -343,15 +343,32 @@ impl Delivery {
     ) -> Result<bool> {
         // Earlier v2 supervisors wrote one raw file per stream and assigned offsets at delivery.
         // Recreate that order only for an intact, terminal capture in the previous format.
+        let mut files = Vec::with_capacity(2);
+        let mut remaining = (CAPTURE_BYTES - MARKER.len()) as u64;
+        let mut overflowing = false;
+        let mut records = 0;
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            let file = logs.data_file(stream.name()).map_err(|_| capture_gap())?;
+            let length = file.metadata()?.len();
+            let retained = length.min(remaining);
+            overflowing |= retained < length;
+            remaining -= retained;
+            records += retained.div_ceil(RECORD_BYTES as u64);
+            files.push((stream, file, retained));
+        }
+        let marker = overflowing.then_some(records);
+        if already > records + u64::from(overflowing) {
+            return Err(capture_gap());
+        }
+        let acknowledged_marker = marker.filter(|offset| *offset < already);
         let mut next = 0;
         let mut buffer = vec![0; RECORD_BYTES];
-        for stream in [Stream::Stdout, Stream::Stderr] {
-            let mut file = logs.data_file(stream.name()).map_err(|_| capture_gap())?;
-            loop {
-                let size = file.read(&mut buffer)?;
-                if size == 0 {
-                    break;
-                }
+        for (stream, mut file, mut retained) in files {
+            while retained > 0 {
+                let size = retained.min(RECORD_BYTES as u64) as usize;
+                file.read_exact(&mut buffer[..size])
+                    .map_err(|_| capture_gap())?;
+                retained -= size as u64;
                 let item = json!({"offset": next, "stream": stream, "data": STANDARD.encode(&buffer[..size])});
                 next += 1;
                 if !self.send(
@@ -359,21 +376,26 @@ impl Delivery {
                     path,
                     &json!({"items": [item], "close": false}),
                     next.max(already),
-                    None,
+                    acknowledged_marker,
                 )? {
                     return Ok(false);
                 }
             }
         }
-        if already > next {
-            return Err(capture_gap());
+        if let Some(offset) = marker {
+            let item = json!({"offset": offset, "stream": Stream::Stderr, "data": STANDARD.encode(MARKER)});
+            let batch = json!({"items": [item], "close": false, "truncated_at": offset});
+            next += 1;
+            if !self.send(worker, path, &batch, next, marker)? {
+                return Ok(false);
+            }
         }
         self.send(
             worker,
             path,
             &json!({"items": [], "close": true}),
             next,
-            None,
+            marker,
         )
     }
 }
