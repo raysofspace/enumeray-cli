@@ -290,22 +290,18 @@ impl Dir {
     }
 
     pub fn mkdir(&self, name: &str) -> Result<Self> {
-        self.create_directory(name)?;
+        map_fs(self.create_directory(name))?;
         self.sync()?;
         self.child(name)
     }
 
     pub(crate) fn mkdir_unsynced_data_directory(&self, name: &str) -> Result<Self> {
-        self.create_directory(name)?;
+        map_fs(self.create_directory(name))?;
         self.check_data_directory(self.child(name)?)
     }
 
-    fn create_directory(&self, name: &str) -> Result<()> {
-        map_fs(fs::mkdirat(
-            &self.file,
-            name,
-            Mode::RUSR | Mode::WUSR | Mode::XUSR,
-        ))
+    fn create_directory(&self, name: &str) -> rustix::io::Result<()> {
+        fs::mkdirat(&self.file, name, Mode::RUSR | Mode::WUSR | Mode::XUSR)
     }
 
     pub fn ensure(&self, name: impl AsRef<OsStr>) -> Result<Self> {
@@ -324,6 +320,17 @@ impl Dir {
 
     pub(crate) fn mkdir_data_directory(&self, name: &str) -> Result<Self> {
         self.check_data_directory(self.mkdir(name)?)
+    }
+
+    pub(crate) fn mkdir_data_directory_if_permitted(&self, name: &str) -> Result<Option<Self>> {
+        match self.create_directory(name) {
+            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM | rustix::io::Errno::ROFS) => {
+                return Ok(None);
+            }
+            result => map_fs(result)?,
+        }
+        self.sync()?;
+        self.check_data_directory(self.child(name)?).map(Some)
     }
 
     fn check_data_directory(&self, opened: Self) -> Result<Self> {
@@ -575,6 +582,24 @@ impl Dir {
         Ok(file)
     }
 
+    pub(crate) fn wait_for_lock(&self, name: &str) -> Result<File> {
+        let file = self.open_lock(name)?;
+        loop {
+            match fs::flock(&file, FlockOperation::LockExclusive) {
+                Err(rustix::io::Errno::INTR) => continue,
+                result => map_fs(result)?,
+            }
+            let locked = map_fs(fs::fstat(&file))?;
+            if !self
+                .stat(name)?
+                .is_some_and(|visible| same_file(&locked, &visible))
+            {
+                return Err(Error::local("The lock changed while waiting"));
+            }
+            return Ok(file);
+        }
+    }
+
     pub(crate) fn lock_until(&self, name: &str, deadline: Instant) -> Result<Option<File>> {
         if Instant::now() >= deadline {
             return Ok(None);
@@ -585,26 +610,39 @@ impl Dir {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            match fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                    let locked = map_fs(fs::fstat(&file))?;
-                    if !self
-                        .stat(name)?
-                        .is_some_and(|visible| same_file(&locked, &visible))
-                    {
-                        return Err(Error::local("The collection lock changed while waiting"));
-                    }
-                    return Ok(Some(file));
-                }
-                Err(rustix::io::Errno::WOULDBLOCK) => {
-                    thread::sleep(remaining.min(Duration::from_millis(20)));
-                }
-                Err(error) => return map_fs(Err(error)),
+            if self.try_acquire_lock(name, &file)? {
+                return Ok((Instant::now() < deadline).then_some(file));
             }
+            thread::sleep(remaining.min(Duration::from_millis(20)));
         }
+    }
+
+    /// Keep the exclusive advisory lock for the lifetime of this directory handle.
+    pub(crate) fn try_lock_directory(&self) -> Result<bool> {
+        match fs::flock(&self.file, FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+            result => map_fs(result).map(|()| true),
+        }
+    }
+
+    pub(crate) fn try_lock(&self, name: &str) -> Result<Option<File>> {
+        let file = self.open_lock(name)?;
+        Ok(self.try_acquire_lock(name, &file)?.then_some(file))
+    }
+
+    fn try_acquire_lock(&self, name: &str, file: &File) -> Result<bool> {
+        match fs::flock(file, FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(false),
+            result => map_fs(result)?,
+        }
+        let locked = map_fs(fs::fstat(file))?;
+        if !self
+            .stat(name)?
+            .is_some_and(|visible| same_file(&locked, &visible))
+        {
+            return Err(Error::local("The collection lock changed while waiting"));
+        }
+        Ok(true)
     }
 
     pub fn sync(&self) -> Result<()> {

@@ -1,3 +1,4 @@
+mod log_spool;
 mod output_tree;
 
 use crate::access;
@@ -8,20 +9,23 @@ use crate::publication::{self, Program, Release};
 use crate::submission::copy_hashed;
 use crate::transfer::{self, Blob};
 use crate::worker_session::{Validity, Worker};
-use crate::{Error, Output, Result};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use crate::{Error, Output, Result, terminal_line};
 use reqwest::Method;
-use rustix::fs::{Mode, Stat, fstat};
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::fs::{Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, fstat};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Read;
-use std::os::unix::process::CommandExt;
+use std::io::{self, BufRead, Read, Write};
+use std::num::NonZeroU32;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{self, Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -32,13 +36,22 @@ const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
 const OUTPUT_SNAPSHOT: &str = "output-snapshot";
 const OUTPUT_SNAPSHOT_OWNER: &str = "output-snapshot-owner.json";
 const OUTPUT_SNAPSHOT_MARKER: &str = "owner";
+const OUTPUT_WARNING_REPORTED: &str = "limit-warning-reported";
+
+#[derive(Default)]
+pub struct Limits {
+    pub parallel: Option<NonZeroU32>,
+    pub queued: Option<Option<NonZeroU32>>,
+    pub input_bytes: Option<Option<u64>>,
+    pub output_bytes: Option<Option<u64>>,
+}
 
 pub fn serve(
     session: &Session,
     project: &Dir,
     name: Option<&str>,
     invite: Option<&str>,
-    max_input_bytes: Option<Option<u64>>,
+    limits: Limits,
     output: &Output,
 ) -> Result<u8> {
     let project_meta = project.ensure(".enumeray")?;
@@ -47,6 +60,7 @@ pub fn serve(
     let _project_lock = project_meta.lock("project.lock")?;
     let (binding, home) = prepare_binding(session, &project_meta)?;
     let _worker_lock = home.lock("worker.lock")?;
+    let max_parallel = parallel_limit(&home, limits.parallel)?;
     let releases = home.ensure("releases")?;
     let runs = home.ensure("runs")?;
     let share = required_string(&binding, "share")?;
@@ -97,8 +111,14 @@ pub fn serve(
         Arc::clone(&interrupted),
     )?;
     let mut lease = json!({"lease_id": worker.lease, "ready": false});
-    if let Some(limit) = max_input_bytes {
+    if let Some(limit) = limits.queued {
+        lease["max_queued"] = json!(limit);
+    }
+    if let Some(limit) = limits.input_bytes {
         lease["max_input_bytes"] = json!(limit);
+    }
+    if let Some(limit) = limits.output_bytes {
+        lease["max_output_bytes"] = json!(limit);
     }
     home.write_json("lease.json", &lease)?;
     for attempt in 0.. {
@@ -214,17 +234,7 @@ pub fn serve(
             interrupted: &interrupted,
             authority: &authority,
         };
-        for assignment in queued {
-            context.execute(assignment)?;
-        }
-        while !interrupted.load(Ordering::Acquire) && authority.load(Ordering::Acquire) {
-            worker.validity()?;
-            if let Some(assignment) = claim(&worker, &home, share, version)? {
-                context.execute(assignment)?;
-            } else {
-                thread::sleep(Duration::from_millis(200));
-            }
-        }
+        context.run_jobs(&home, queued, max_parallel)?;
         if !authority.load(Ordering::Acquire) {
             return Err(Error::local("The live worker lease could not be renewed"));
         }
@@ -245,6 +255,25 @@ pub fn serve(
         json!({"code": "interrupted", "message": "Sharing stopped", "retryable": false}),
     )?;
     Ok(130)
+}
+
+fn parallel_limit(home: &Dir, requested: Option<NonZeroU32>) -> Result<usize> {
+    let file = "settings.json";
+    let count = if let Some(requested) = requested {
+        requested.get()
+    } else if home.stat(file)?.is_some() {
+        let saved = home.json(file)?;
+        return saved["max_parallel"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .and_then(NonZeroU32::new)
+            .map(|value| value.get() as usize)
+            .ok_or_else(|| Error::local("The saved parallel job limit is invalid"));
+    } else {
+        2
+    };
+    home.write_json(file, &json!({"max_parallel": count}))?;
+    Ok(count as usize)
 }
 
 fn project_binding(session: &Session, project: &Dir) -> Result<Option<Value>> {
@@ -479,8 +508,8 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
                 {
                     return Err(Error::local("Unsafe worker run state"));
                 }
-                let journal = runs
-                    .child(id)?
+                let directory = runs.child(id)?;
+                let journal = directory
                     .json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
                 if journal["assignment_id"] != item["assignment_id"]
                     || journal["digest"] != item["digest"]
@@ -489,6 +518,7 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
                         "The recovered assignment differs from the local journal",
                     ));
                 }
+                check_retained_local_execution(&directory, item, &worker.lease)?;
             } else {
                 return Err(Error::local(
                     "The recovered assignment has no independent local launch evidence",
@@ -516,19 +546,26 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
             if directory.stat("delivered.json")?.is_some() {
                 continue;
             }
-            let assignment = worker.inspect(&format!("/worker/assignments/{id}"))?;
+            let assignment = match worker.inspect(&format!("/worker/assignments/{id}")) {
+                Err(error)
+                    if error.code == "run_expired"
+                        && settled_local_execution(&directory, &journal, &id, &worker.lease)? =>
+                {
+                    continue;
+                }
+                result => result?,
+            };
             if assignment["assignment_id"] != journal["assignment_id"] {
                 return Err(Error::local("The journaled assignment did not reconcile"));
             }
-            if assignment["run"]["recovery"]["closed_at"].is_null() {
-                pending.push(assignment);
-            }
+            check_retained_local_execution(&directory, &assignment, &worker.lease)?;
+            pending.push(assignment);
         }
     }
     Ok(pending)
 }
 
-fn claim(worker: &Worker, home: &Dir, share: &str, version: &str) -> Result<Option<Value>> {
+fn claim(worker: &Worker, home: &Dir) -> Result<Option<Value>> {
     let body = json!({"lease_id": worker.lease});
     let key = saved_key(home, "claim.json", &body)?;
     let assignment = worker
@@ -544,12 +581,129 @@ fn claim(worker: &Worker, home: &Dir, share: &str, version: &str) -> Result<Opti
         home.sync()?;
         return Ok(None);
     }
-    if assignment["run"]["share"] != share || assignment["run"]["version_id"] != version {
-        return Err(Error::local(
-            "The assignment does not match the live release",
-        ));
-    }
     Ok(Some(assignment))
+}
+
+fn execution_terminal(state: &Value) -> bool {
+    matches!(state.as_str(), Some("succeeded" | "failed" | "cancelled"))
+}
+
+fn check_retained_local_execution(job: &Dir, assignment: &Value, lease: &str) -> Result<()> {
+    if recovery_closed(assignment)
+        && !execution_terminal(&assignment["run"]["state"])
+        && job.stat("launch.json")?.is_none()
+    {
+        let refusal = unstarted_refusal(job, assignment, lease)?.ok_or_else(invalid_prelaunch)?;
+        check_prelaunch_revision(&refusal, assignment)?;
+    }
+    Ok(())
+}
+
+fn settled_local_execution(job: &Dir, assignment: &Value, id: &str, lease: &str) -> Result<bool> {
+    if assignment["run"]["run_id"] != id {
+        return Ok(false);
+    }
+    if job.stat("launch.json")?.is_none() {
+        if unstarted_refusal(job, assignment, lease)?.is_none() {
+            return Ok(false);
+        }
+        // The authorized expiry confirms there is no more service work. The
+        // bound refusal proves that this assignment also has no local job.
+        check_before_first_launch(assignment)?;
+        return Ok(true);
+    }
+    let launch = job.live_json("launch.json")?;
+    let assignment_id = required_id(assignment, "assignment_id")?;
+    let digest = required_string(assignment, "digest")?;
+    Ok(launch["schema_version"] == 1
+        && execution_terminal(&launch["state"])
+        && launch["run_id"] == id
+        && launch["assignment_id"] == assignment_id
+        && launch["digest"] == digest
+        && launch["finished_at"]
+            .as_str()
+            .is_some_and(|value| OffsetDateTime::parse(value, &Rfc3339).is_ok()))
+}
+
+fn recovery_closed(assignment: &Value) -> bool {
+    assignment["run"]["recovery"]["closed_at"].is_string()
+}
+
+fn run_write_fenced(error: &Error) -> bool {
+    matches!(error.code.as_str(), "recovery_closed" | "run_expired")
+}
+
+fn invalid_prelaunch() -> Error {
+    Error::local("No matching prelaunch evidence for the original assignment")
+}
+
+fn prelaunch_refusal(job: &Dir, assignment: &Value, lease: &str) -> Result<Value> {
+    let claim = job.stat("assignment.json")?.ok_or_else(Error::corruption)?;
+    Ok(json!({
+        "share": assignment["run"]["share"], "lease_id": lease,
+        "run_id": assignment["run"]["run_id"], "assignment_id": assignment["assignment_id"],
+        "digest": assignment["digest"], "claim_device": claim.st_dev, "claim_inode": claim.st_ino,
+        "claim_changed_at": [claim.st_ctime, claim.st_ctime_nsec],
+    }))
+}
+
+fn saved_prelaunch_refusal(job: &Dir, assignment: &Value, lease: &str) -> Result<Value> {
+    let saved = job.json("prelaunch-refusal.json")?;
+    let predecessor = required_id(&saved, "lease_id")?;
+    let mut expected = prelaunch_refusal(job, assignment, predecessor)?;
+    if saved.get("queued_revision").is_some() {
+        expected["queued_revision"] = json!(required_number(&saved, "queued_revision")?);
+    }
+    if saved != expected || predecessor == lease {
+        return Err(invalid_prelaunch());
+    }
+    Ok(saved)
+}
+
+fn unstarted_refusal(job: &Dir, assignment: &Value, lease: &str) -> Result<Option<Value>> {
+    if job.stat("prelaunch-refusal.json")?.is_none() || job.stat("execution")?.is_some() {
+        return Ok(None);
+    }
+    saved_prelaunch_refusal(job, assignment, lease).map(Some)
+}
+
+fn check_before_first_launch(assignment: &Value) -> Result<()> {
+    if recovery_closed(assignment) {
+        return Err(Error::new(1, "recovery_closed", "Run recovery is closed"));
+    }
+    check_unstarted(assignment)
+}
+
+fn check_unstarted(assignment: &Value) -> Result<()> {
+    let run = &assignment["run"];
+    if !matches!(run["state"].as_str(), Some("queued" | "unknown"))
+        || !run["started_at"].is_null()
+        || !run["finished_at"].is_null()
+    {
+        return Err(invalid_prelaunch());
+    }
+    Ok(())
+}
+
+fn check_prelaunch_revision(refusal: &Value, assignment: &Value) -> Result<u64> {
+    check_unstarted(assignment)?;
+    let recorded = if refusal.get("queued_revision").is_some() {
+        required_number(refusal, "queued_revision")?
+    } else {
+        0
+    };
+    let current = required_number(assignment, "revision")?;
+    // At most the last saved attempt can still be uncommitted. The service
+    // must verify any nonzero revision against its exact historical report.
+    if current > recorded || recorded - current > 1 {
+        return Err(invalid_prelaunch());
+    }
+    Ok(current)
+}
+
+struct RunTask<'scope> {
+    occupied: Arc<AtomicBool>,
+    thread: thread::ScopedJoinHandle<'scope, Result<()>>,
 }
 
 struct ExecutionContext<'a> {
@@ -563,9 +717,70 @@ struct ExecutionContext<'a> {
 }
 
 impl ExecutionContext<'_> {
-    fn execute(&self, original: Value) -> Result<()> {
-        let run_id = required_id(&original["run"], "run_id")?.to_owned();
-        let assignment_id = required_id(&original, "assignment_id")?.to_owned();
+    fn run_jobs(&self, home: &Dir, recovered: Vec<Value>, limit: usize) -> Result<()> {
+        thread::scope(|scope| {
+            let start = |assignment: Value, claimed: bool| -> Result<RunTask<'_>> {
+                let job = self.journal(&assignment)?;
+                if claimed {
+                    // This is the only writer of the claim key. A second
+                    // request can use a new key after the assignment is durable.
+                    home.remove_file("claim.json")?;
+                    home.sync()?;
+                }
+                let occupied = Arc::new(AtomicBool::new(!execution_terminal(
+                    &assignment["run"]["state"],
+                )));
+                let slot = Arc::clone(&occupied);
+                let thread = thread::Builder::new().spawn_scoped(scope, move || {
+                    self.execute(&job, assignment, &slot, claimed)
+                })?;
+                Ok(RunTask { occupied, thread })
+            };
+            let mut tasks = Vec::new();
+            let result = (|| {
+                for assignment in recovered {
+                    tasks.push(start(assignment, false)?);
+                }
+                loop {
+                    while let Some(index) = tasks.iter().position(|task| task.thread.is_finished())
+                    {
+                        tasks
+                            .swap_remove(index)
+                            .thread
+                            .join()
+                            .map_err(|_| Error::local("A run task stopped unexpectedly"))??;
+                    }
+                    if self.interrupted.load(Ordering::Acquire)
+                        || !self.authority.load(Ordering::Acquire)
+                    {
+                        return Ok(());
+                    }
+                    self.worker.validity()?;
+                    let occupied = tasks
+                        .iter()
+                        .filter(|task| task.occupied.load(Ordering::Acquire))
+                        .count();
+                    // Only the coordinator can claim. Its synchronous call owns
+                    // the last available reservation until a definitive reply.
+                    if occupied < limit
+                        && let Some(assignment) = claim(self.worker, home)?
+                    {
+                        tasks.push(start(assignment, true)?);
+                    } else {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            })();
+            if result.is_err() {
+                self.authority.store(false, Ordering::Release);
+            }
+            result
+        })
+    }
+
+    fn journal(&self, original: &Value) -> Result<Dir> {
+        let run_id = required_id(&original["run"], "run_id")?;
+        let assignment_id = required_id(original, "assignment_id")?;
         if original["digest"] != self.release.digest
             || original["run"]["version_id"] != self.version
             || original["run"]["share"] != self.share
@@ -576,10 +791,10 @@ impl ExecutionContext<'_> {
                 "Assignment does not match the pinned executable and input contract",
             ));
         }
-        let job = self.runs.ensure(&run_id)?;
+        let job = self.runs.ensure(run_id)?;
         let _lock = job.lock("assignment.lock")?;
         if job.stat("assignment.json")?.is_none() {
-            job.write_json("assignment.json", &original)?;
+            job.write_json("assignment.json", original)?;
         } else {
             let existing =
                 job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
@@ -592,14 +807,138 @@ impl ExecutionContext<'_> {
                 ));
             }
         }
+        Ok(job)
+    }
+
+    fn recheck_prelaunch(
+        &self,
+        job: &Dir,
+        endpoint: &str,
+        previous: &Value,
+        refusal: Option<&mut Value>,
+    ) -> Result<(Value, Validity)> {
+        let checked = self.worker.validity()?;
+        let mut current = self.worker.inspect(endpoint)?;
+        check_same_assignment(previous, &current)?;
+        check_before_first_launch(&current)?;
+        if let Some(refusal) = refusal {
+            let revision = check_prelaunch_revision(refusal, &current)?;
+            if revision != 0 {
+                let body = queued_prelaunch_report(revision);
+                let replay = send_execution_report(self.worker, endpoint, &body)?;
+                check_same_assignment(&current, &replay)?;
+                check_before_first_launch(&replay)?;
+                if check_prelaunch_revision(refusal, &replay)? != revision {
+                    return Err(invalid_prelaunch());
+                }
+                current = replay;
+            }
+            if current["run"]["state"] == "unknown" {
+                let next = next_execution_revision(&current)?;
+                // This revision determines the exact queued request for this
+                // bound refusal. An interrupted reply can be replayed by a new lease.
+                refusal["queued_revision"] = json!(next);
+                job.write_json("prelaunch-refusal.json", refusal)?;
+                let body = queued_prelaunch_report(next);
+                current = send_execution_report(self.worker, endpoint, &body)?;
+                check_same_assignment(previous, &current)?;
+                check_before_first_launch(&current)?;
+                if current["revision"] != next || current["run"]["state"] != "queued" {
+                    return Err(invalid_prelaunch());
+                }
+            }
+        } else if current["run"]["state"] != "queued" {
+            return Err(invalid_prelaunch());
+        }
+        Ok((current, checked))
+    }
+
+    fn execute(
+        &self,
+        job: &Dir,
+        original: Value,
+        occupied: &AtomicBool,
+        newly_claimed: bool,
+    ) -> Result<()> {
+        let run_id = required_id(&original["run"], "run_id")?.to_owned();
+        let assignment_id = required_id(&original, "assignment_id")?.to_owned();
+        let next_log = required_number(&original, "next_offset")?;
+        let logs_closed = original["run"]["logs_closed"] == true || recovery_closed(&original);
+        let _lock = job.lock("assignment.lock")?;
+        let logging = log_spool::Delivery::default();
+        thread::scope(|scope| {
+            let logs =
+                scope.spawn(|| logging.publish(self.worker, job, &run_id, next_log, logs_closed));
+            let delivered = self.execute_run(job, original, occupied, newly_claimed, &logging);
+            if !matches!(delivered, Ok(true)) {
+                logging.stop();
+            }
+            let published = logs
+                .join()
+                .map_err(|_| Error::local("A log delivery task stopped unexpectedly"))?;
+            if delivered? {
+                match published {
+                    Ok(true) => job.write_json(
+                        "delivered.json",
+                        &json!({"run_id": run_id, "assignment_id": assignment_id}),
+                    )?,
+                    Ok(false) => {}
+                    Err(error) if !self.interrupted.load(Ordering::Acquire) => {
+                        eprintln!("Run {run_id} log delivery is pending. {error}");
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn execute_run(
+        &self,
+        job: &Dir,
+        original: Value,
+        occupied: &AtomicBool,
+        newly_claimed: bool,
+        logging: &log_spool::Delivery,
+    ) -> Result<bool> {
+        let run_id = required_id(&original["run"], "run_id")?.to_owned();
+        let assignment_id = required_id(&original, "assignment_id")?.to_owned();
         let endpoint = format!("/worker/assignments/{run_id}");
         let mut current = original;
+        let mut closed = recovery_closed(&current);
         let mut supervisor = None;
+        let mut cancellation_control = None;
         if job.stat("launch.json")?.is_none() {
             if self.interrupted.load(Ordering::Acquire) {
-                return Ok(());
+                return Ok(false);
             }
-            self.release.revalidate()?;
+            if closed {
+                check_retained_local_execution(job, &current, &self.worker.lease)?;
+                return Ok(false);
+            }
+            let mut refusal = if newly_claimed {
+                None
+            } else {
+                let saved = saved_prelaunch_refusal(job, &current, &self.worker.lease)?;
+                check_prelaunch_revision(&saved, &current)?;
+                Some(saved)
+            };
+            if newly_claimed && current["run"]["state"] != "queued" {
+                return Err(Error::local(
+                    "A new claim is not queued for its first launch",
+                ));
+            }
+            if let Err(error) = self.release.revalidate() {
+                if current["run"]["state"] == "queued"
+                    && current["revision"] == 0
+                    && current["run"]["started_at"].is_null()
+                    && job.stat("execution")?.is_none()
+                {
+                    let evidence = prelaunch_refusal(job, &current, &self.worker.lease)?;
+                    job.write_json("prelaunch-refusal.json", &evidence)?;
+                }
+                return Err(error);
+            }
             let submitted = &current["submission"];
             let declaration = &self.release.manifest["inputs"];
             let parameters =
@@ -612,7 +951,8 @@ impl ExecutionContext<'_> {
             }
             let input = assigned_inputs(&declaration["files"], &submitted["entries"])?;
             let scratch = job.ensure("downloads")?;
-            let input_identity = prepare_execution(&job, &parameters, |inputs| {
+            let mut reconciled = None;
+            let prepared = prepare_execution(job, &parameters, |inputs| {
                 for entry in &input {
                     let (parent, name) = split(entry.path);
                     let folder = directory_at(inputs, parent)?;
@@ -639,52 +979,68 @@ impl ExecutionContext<'_> {
                         folder.ensure(name)?;
                     }
                 }
-                verify_staged_inputs(inputs, &input, &parameters)
-            })?;
+                let identity = verify_staged_inputs(inputs, &input, &parameters)?;
+                if let Some(refusal) = refusal.as_mut() {
+                    // A lost acknowledgement leaves staging reusable on the
+                    // next lease, without an unexplained execution directory.
+                    reconciled =
+                        Some(self.recheck_prelaunch(job, &endpoint, &current, Some(refusal))?);
+                }
+                Ok(identity)
+            });
+            let input_identity = match prepared {
+                Err(error) if run_write_fenced(&error) => return Ok(false),
+                result => result?,
+            };
             let mut intent = json!({"schema_version": 1, "run_id": run_id, "assignment_id": assignment_id,
                 "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent",
                 "input_identity_sha256": input_identity});
-            job.write_json("launch.json", &intent)?;
-            let checked = self.worker.validity()?;
-            current = self.worker.inspect(&endpoint)?;
-            if current["assignment_id"] != assignment_id
-                || current["run"]["run_id"] != run_id
-                || current["digest"] != self.release.digest
-                || current["submission"]
-                    != job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?["submission"]
-            {
-                return Err(Error::local("The assignment changed before launch"));
-            }
+            let (fresh, checked) = if let Some(reconciled) = reconciled {
+                reconciled
+            } else {
+                job.write_json("launch.json", &intent)?;
+                match self.recheck_prelaunch(job, &endpoint, &current, None) {
+                    Err(error) if run_write_fenced(&error) => return Ok(false),
+                    result => result?,
+                }
+            };
+            current = fresh;
             if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
-                return Ok(());
+                return Ok(false);
             }
             let validity = checked.earliest(self.worker.validity()?);
             validity.check()?;
+            if refusal.is_some() {
+                job.write_json("launch.json", &intent)?;
+                job.remove_file("prelaunch-refusal.json")?;
+                job.sync()?;
+            }
             if current["run"]["cancellation"] == "requested" {
                 intent["state"] = json!("cancelled");
                 intent["started_at"] = Value::Null;
                 intent["finished_at"] = json!(local::now()?);
                 job.write_json("launch.json", &intent)?;
             } else {
-                if current["run"]["state"] != "queued" {
-                    return Err(Error::local(
-                        "The assignment is no longer queued for its first launch",
-                    ));
-                }
                 let executable = std::env::current_exe()?;
                 let mut launch = Command::new(executable);
+                let (control, writer) = io::pipe()?;
+                let flags = fcntl_getfl(&writer).map_err(io::Error::from)?;
+                fcntl_setfl(&writer, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
                 launch
                     .arg0(SUPERVISOR)
                     .args([job.path.as_os_str(), self.release.dir.path.as_os_str()])
                     .args(validity.local_arguments())
                     .process_group(0)
                     .env_clear()
-                    .stdin(Stdio::null())
+                    .stdin(control)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 validity.check()?;
                 match launch.spawn() {
-                    Ok(process) => supervisor = Some(process),
+                    Ok(process) => {
+                        supervisor = Some(process);
+                        cancellation_control = Some(writer);
+                    }
                     Err(_) => {
                         intent["state"] = json!("failed");
                         intent["started_at"] = Value::Null;
@@ -694,9 +1050,10 @@ impl ExecutionContext<'_> {
                 }
             }
         }
+        let mut next_inspection = Instant::now();
         let evidence = loop {
             if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
-                return Ok(());
+                return Ok(false);
             }
             self.worker.validity()?;
             let snapshot = job.live_json("launch.json")?;
@@ -709,15 +1066,32 @@ impl ExecutionContext<'_> {
                 ));
             }
             let state = required_string(&snapshot, "state")?;
-            if snapshot["started_at"].is_string() && current["run"]["state"] == "queued" {
-                current = report(
+            if !closed
+                && snapshot["started_at"].is_string()
+                && (current["run"]["state"] == "queued"
+                    || (supervisor.is_some() && current["run"]["state"] == "unknown"))
+            {
+                match report(
                     self.worker,
                     &endpoint,
                     &current,
                     "running",
                     &snapshot["started_at"],
                     &Value::Null,
-                )?;
+                    false,
+                ) {
+                    Ok(fresh) => {
+                        current = fresh;
+                        closed = recovery_closed(&current);
+                    }
+                    Err(error) if run_write_fenced(&error) => closed = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            if closed {
+                logging.stop();
+                // Closing service recovery does not destroy or cancel the live local execution.
+                cancellation_control = None;
             }
             if matches!(state, "succeeded" | "failed" | "cancelled") {
                 break snapshot;
@@ -735,7 +1109,86 @@ impl ExecutionContext<'_> {
                         "The local supervisor stopped without a durable outcome",
                     ));
                 }
-            } else {
+                if !closed && Instant::now() >= next_inspection {
+                    next_inspection = Instant::now() + Duration::from_secs(1);
+                    match self.worker.inspect(&endpoint) {
+                        Ok(fresh) => {
+                            check_same_assignment(&current, &fresh)?;
+                            current = fresh;
+                            if recovery_closed(&current) {
+                                closed = true;
+                                continue;
+                            }
+                        }
+                        Err(error) if error.retryable() => continue,
+                        Err(error) if run_write_fenced(&error) => {
+                            closed = true;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    let budget = &current["run"]["execution_budget"];
+                    if state == "running"
+                        && budget["requested_at"].is_null()
+                        && budget["deadline"].as_str().is_some_and(|deadline| {
+                            OffsetDateTime::parse(deadline, &Rfc3339)
+                                .is_ok_and(|deadline| OffsetDateTime::now_utc() >= deadline)
+                        })
+                    {
+                        match report(
+                            self.worker,
+                            &endpoint,
+                            &current,
+                            state,
+                            &snapshot["started_at"],
+                            &Value::Null,
+                            true,
+                        ) {
+                            Ok(updated) => {
+                                current = updated;
+                                if recovery_closed(&current) {
+                                    closed = true;
+                                    continue;
+                                }
+                            }
+                            Err(error) if run_write_fenced(&error) => {
+                                closed = true;
+                                continue;
+                            }
+                            Err(error) if error.code == "invalid_transition" => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if current["run"]["cancellation"] == "requested"
+                        && self.authority.load(Ordering::Acquire)
+                        && !self.interrupted.load(Ordering::Acquire)
+                        && let Some(control) = cancellation_control.as_mut()
+                    {
+                        let validity = self
+                            .worker
+                            .validity()?
+                            .earliest(Validity::budget(Duration::from_secs(2)));
+                        validity.check()?;
+                        let [monotonic, wall] = validity.local_arguments();
+                        let frame = format!("{monotonic} {wall}\n");
+                        // This single small pipe write is atomic. The next live poll can retry it.
+                        match control.write(frame.as_bytes()) {
+                            Ok(size) if size == frame.len() => {}
+                            Ok(_) => {
+                                return Err(Error::local(
+                                    "The supervisor control frame was truncated",
+                                ));
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::BrokenPipe | io::ErrorKind::WouldBlock
+                                ) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                }
+            } else if !closed {
                 return Err(Error::local(
                     "The prior launch has no proven terminal outcome",
                 ));
@@ -745,38 +1198,30 @@ impl ExecutionContext<'_> {
         if let Some(mut supervisor) = supervisor {
             let _ = supervisor.wait();
         }
-        if !matches!(
-            current["run"]["state"].as_str(),
-            Some("succeeded" | "failed" | "cancelled")
-        ) {
-            current = report(
+        if !closed && !execution_terminal(&current["run"]["state"]) {
+            match report(
                 self.worker,
                 &endpoint,
                 &current,
                 required_string(&evidence, "state")?,
                 &evidence["started_at"],
                 &evidence["finished_at"],
-            )?;
+                false,
+            ) {
+                Ok(fresh) => {
+                    current = fresh;
+                    closed = recovery_closed(&current);
+                }
+                Err(error) if run_write_fenced(&error) => closed = true,
+                Err(error) => return Err(error),
+            }
         }
-        if !self.deliver(&job, &endpoint, current)? {
-            return Ok(());
+        occupied.store(false, Ordering::Release);
+        if closed {
+            return Ok(false);
         }
-        job.write_json(
-            "delivered.json",
-            &json!({"run_id": run_id, "assignment_id": assignment_id}),
-        )?;
-        let home = Dir::open(
-            self.runs
-                .path
-                .parent()
-                .ok_or_else(|| Error::local("Missing worker state"))?,
-            false,
-        )?;
-        if home.stat("claim.json")?.is_some() {
-            home.remove_file("claim.json")?;
-            home.sync()?;
-        }
-        Ok(())
+        logging.terminal(evidence["started_at"].is_string());
+        self.deliver(job, &endpoint, current)
     }
 
     fn deliver(&self, job: &Dir, endpoint: &str, mut current: Value) -> Result<bool> {
@@ -790,25 +1235,21 @@ impl ExecutionContext<'_> {
                     check_same_assignment(&current, &fresh)?;
                     current = fresh;
                 }
-                if current["run"]["logs_closed"] != true {
-                    let logs = directory_at(job, "execution/logs")?;
-                    publish_logs(self.worker, endpoint, &current, &logs)?;
+                if recovery_closed(&current) {
+                    return Err(Error::new(1, "recovery_closed", "Run recovery is closed"));
                 }
                 settle_result(self.worker, self.release, job, endpoint, &current)
                     .map_err(result_delivery_error)
             })();
             match outcome {
                 Ok(()) => return Ok(true),
+                Err(error) if run_write_fenced(&error) => return Ok(false),
                 Err(error) if error.retryable() => {
                     eprintln!(
                         "Run {} delivery is pending. {error}",
                         current["run"]["run_id"]
                     );
-                    let jitter = Uuid::new_v4().as_u128() % (delay.as_millis() + 1);
-                    let wait = Duration::from_millis(jitter as u64)
-                        .max(error.retry_after.unwrap_or_default());
-                    transfer::Retry::worker(self.worker.transfer_authority()).pause(wait)?;
-                    delay = (delay * 2).min(Duration::from_secs(10));
+                    wait_to_retry(self.worker, &mut delay, &error, || false)?;
                     retry = true;
                 }
                 Err(error) => return Err(error),
@@ -924,9 +1365,7 @@ fn prepare_execution<T>(
         let captured = fill(inputs)?;
         staging.mkdir("outputs")?;
         staging.mkdir("work")?;
-        let logs = staging.mkdir_data_directory("logs")?;
-        logs.write_new("stdout", b"", PRIVATE)?;
-        logs.write_new("stderr", b"", PRIVATE)?;
+        staging.mkdir_data_directory("logs")?;
         staging.mkdir("state")?;
         if !execution_bound(job, ".prepare", &staging, Some(inputs))? {
             return Err(Error::local(
@@ -1052,9 +1491,6 @@ fn local_program<'a>(
     let inputs = directory_at(tree, "inputs")?;
     let outputs = directory_at(tree, "outputs")?;
     let work = directory_at(tree, "work")?;
-    let logs = directory_at(tree, "logs")?;
-    let stdout = logs.append_file("stdout")?;
-    let stderr = logs.append_file("stderr")?;
     let mut program = release
         .runtime
         .command(&release.dir.path.join(&release.entrypoint), job)?;
@@ -1065,8 +1501,6 @@ fn local_program<'a>(
         .current_dir(&work.path)
         .process_group(0)
         .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
         .env_clear()
         .env("TOOL_RUN_ID", id)
         .env("TOOL_RUN_DIR", &tree.path)
@@ -1156,7 +1590,15 @@ fn smoke_trial(
         Ok(())
     })?;
     let tree = directory_at(&job, "execution")?;
+    let logs = directory_at(&tree, "logs")?;
+    logs.write_new("stdout", b"", PRIVATE)?;
+    logs.write_new("stderr", b"", PRIVATE)?;
     let mut launch = local_program(release, &job, &tree, id)?;
+    launch
+        .program
+        .command
+        .stdout(logs.append_file("stdout")?)
+        .stderr(logs.append_file("stderr")?);
     worker.validity()?.check()?;
     if interrupted.load(Ordering::Acquire) {
         return Err(Error::new(
@@ -1197,7 +1639,6 @@ fn smoke_trial(
         check()?;
         let mut child = launch.spawn()?;
         wait_for_trial(&mut child, &check)?;
-        let logs = directory_at(&tree, "logs")?;
         logs.data_file("stdout")?.sync_all()?;
         logs.data_file("stderr")?.sync_all()?;
         let outputs = directory_at(&tree, "outputs")?;
@@ -1355,10 +1796,14 @@ fn trial_leader(child: &mut Child) -> Result<Option<ExitStatus>> {
 }
 
 fn trial_group_settled(group: Pid) -> Result<bool> {
+    process_group_settled(group).map_err(|_| unknown_trial())
+}
+
+fn process_group_settled(group: Pid) -> rustix::io::Result<bool> {
     match test_kill_process_group(group) {
         Ok(()) | Err(rustix::io::Errno::PERM) => Ok(false),
         Err(rustix::io::Errno::SRCH) => Ok(true),
-        Err(_) => Err(unknown_trial()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1482,8 +1927,13 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
         ));
     }
     let tree = directory_at(&job, "execution")?;
-    let logs = directory_at(&tree, "logs")?;
+    let logs = log_spool::Capture::open(directory_at(&tree, "logs")?)?;
     let mut launch = local_program(&release, &job, &tree, &id)?;
+    launch
+        .program
+        .command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let assignment = job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
     if assignment["assignment_id"] != journal["assignment_id"]
         || assignment["digest"] != digest
@@ -1519,29 +1969,234 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     journal["state"] = json!("spawning");
     journal["supervisor_pid"] = json!(process::id());
     job.write_json("launch.json", &journal)?;
+    let cancellation = supervisor_cancellation()?;
     let began = local::now()?;
     validity.check()?;
+    if cancellation
+        .try_recv()
+        .is_ok_and(|intent| intent.check().is_ok())
+    {
+        journal["state"] = json!("cancelled");
+        journal["started_at"] = Value::Null;
+        journal["finished_at"] = json!(local::now()?);
+        return job.write_json("launch.json", &journal);
+    }
     match launch.spawn() {
-        Ok(mut process) => {
+        Ok(process) => {
             journal["state"] = json!("running");
             journal["started_at"] = json!(began);
             journal["process_id"] = json!(process.id());
             job.write_json("launch.json", &journal)?;
-            journal["state"] = json!(if process.wait()?.success() {
-                "succeeded"
-            } else {
-                "failed"
-            });
+            journal["state"] = json!(settle_local_process(process, logs, &cancellation)?);
         }
         Err(_) => {
             journal["state"] = json!("failed");
             journal["started_at"] = Value::Null;
         }
     }
-    logs.data_file("stdout")?.sync_all()?;
-    logs.data_file("stderr")?.sync_all()?;
     journal["finished_at"] = json!(local::now()?);
     job.write_json("launch.json", &journal)
+}
+
+fn supervisor_cancellation() -> Result<Receiver<Validity>> {
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        // Stdin is the original sharing process's private control pipe. The job still uses /dev/null.
+        let mut input = io::stdin().lock();
+        let mut line = String::new();
+        while (&mut input)
+            .take(128)
+            .read_line(&mut line)
+            .is_ok_and(|bytes| bytes > 0)
+        {
+            if let Some((monotonic, wall)) = line
+                .strip_suffix('\n')
+                .and_then(|frame| frame.split_once(' '))
+                && let Some(validity) = Validity::from_local_arguments(monotonic, wall)
+                && validity.check().is_ok()
+            {
+                let _ = send.try_send(validity);
+            }
+            line.clear();
+        }
+    })?;
+    Ok(receive)
+}
+
+fn settle_local_process(
+    mut child: Child,
+    capture: log_spool::Capture,
+    cancellation: &Receiver<Validity>,
+) -> Result<&'static str> {
+    let group = i32::try_from(child.id())
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| Error::local("The started job has no valid process group"))?;
+    let output = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::local("Missing stdout pipe"))?;
+    let diagnostics = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::local("Missing stderr pipe"))?;
+    let capture = Mutex::new(capture);
+    thread::scope(|scope| {
+        let output =
+            scope.spawn(|| log_spool::drain(output, crate::logging::Stream::Stdout, &capture));
+        let diagnostics =
+            scope.spawn(|| log_spool::drain(diagnostics, crate::logging::Stream::Stderr, &capture));
+        let mut grace = None;
+        let mut escalated = false;
+        let mut terminated_live_leader = false;
+        let mut signalled_live_leader = false;
+        let mut next_membership_check = Instant::now();
+        loop {
+            // The unreaped direct child pins the process-group identity across both signals.
+            let terminal = waitid(
+                WaitId::Pid(group),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            )
+            .map_err(io::Error::from)?
+            .is_some();
+            let now = Instant::now();
+            if terminal
+                && output.is_finished()
+                && diagnostics.is_finished()
+                && now >= next_membership_check
+            {
+                if !group_has_other_members(group)? {
+                    break;
+                }
+                next_membership_check = now + Duration::from_millis(100);
+            }
+            if let Some(deadline) = grace {
+                if now >= deadline && !escalated {
+                    let sent = signal_local_group(group, Signal::KILL)?;
+                    signalled_live_leader = sent && !terminal;
+                    escalated = true;
+                }
+            } else if cancellation
+                .try_recv()
+                .is_ok_and(|intent| intent.check().is_ok())
+                && signal_local_group(group, Signal::TERM)?
+            {
+                grace = Some(Instant::now() + Duration::from_secs(10));
+                terminated_live_leader = !terminal;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let status = child.wait()?;
+        // After reaping the leader, a numeric PGID is safe only for an
+        // absence check. Never signal that group by this number.
+        while !process_group_settled(group)
+            .map_err(|_| Error::local("Could not establish that the local job group settled"))?
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let streams_closed = [output, diagnostics]
+            .into_iter()
+            .map(|drain| drain.join().is_ok_and(|result| result.is_ok()))
+            .fold(true, |settled, closed| settled & closed);
+        // A missing seal keeps log delivery incomplete, without changing the execution outcome.
+        if let Ok(mut capture) = capture.lock() {
+            let _ = capture.seal(streams_closed);
+        }
+        Ok(
+            if (terminated_live_leader && status.signal() == Some(Signal::TERM.as_raw()))
+                || (signalled_live_leader && status.signal() == Some(Signal::KILL.as_raw()))
+            {
+                "cancelled"
+            } else if status.success() {
+                "succeeded"
+            } else {
+                "failed"
+            },
+        )
+    })
+}
+
+// Membership only decides when to reap. Both signals still require the unreaped original child.
+#[cfg(target_os = "linux")]
+fn group_has_other_members(group: Pid) -> io::Result<bool> {
+    for entry in std::fs::read_dir("/proc")? {
+        let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            .and_then(Pid::from_raw)
+        else {
+            continue;
+        };
+        if pid != group {
+            match rustix::process::getpgid(Some(pid)) {
+                Ok(member) if member == group => return Ok(true),
+                Ok(_) | Err(rustix::io::Errno::SRCH) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+fn group_has_other_members(group: Pid) -> io::Result<bool> {
+    let id = group.as_raw_pid().to_string();
+    let result = Command::new("/bin/ps")
+        .args(["-x", "-g", &id, "-o", "pid=", "-o", "pgid="])
+        .env_clear()
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(
+            "Could not inspect the original local process group",
+        ));
+    }
+    let parsed = String::from_utf8(result.stdout).map_err(io::Error::other)?;
+    let mut leader_seen = false;
+    for line in parsed.lines() {
+        let pair: Vec<_> = line.split_whitespace().collect();
+        match pair.as_slice() {
+            [pid, pgid] if *pgid == id && *pid == id => leader_seen = true,
+            [pid, pgid] if *pgid == id && pid.parse::<u32>().is_ok_and(|pid| pid > 0) => {
+                return Ok(true);
+            }
+            _ => return Err(io::Error::other("Invalid local process-group observation")),
+        }
+    }
+    if !leader_seen {
+        return Err(io::Error::other(
+            "The original process-group leader was not visible",
+        ));
+    }
+    Ok(false)
+}
+
+fn signal_local_group(group: Pid, signal: Signal) -> Result<bool> {
+    match kill_process_group(group, signal) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::SRCH) => Ok(false),
+        Err(error) => Err(io::Error::from(error).into()),
+    }
+}
+
+fn wait_to_retry(
+    worker: &Worker,
+    delay: &mut Duration,
+    error: &Error,
+    stopped: impl Fn() -> bool,
+) -> Result<()> {
+    let jitter = Uuid::new_v4().as_u128() % (delay.as_millis() + 1);
+    let wait = Duration::from_millis(jitter as u64).max(error.retry_after.unwrap_or_default());
+    let retry = transfer::Retry::worker(worker.transfer_authority());
+    let start = Instant::now();
+    while let Some(left) = wait.checked_sub(start.elapsed()) {
+        if left.is_zero() || stopped() {
+            break;
+        }
+        retry.pause(left.min(Duration::from_millis(100)))?;
+    }
+    *delay = (*delay * 2).min(Duration::from_secs(10));
+    Ok(())
 }
 
 fn report(
@@ -1551,16 +2206,15 @@ fn report(
     state: &str,
     start: &Value,
     finish: &Value,
+    budget_expired: bool,
 ) -> Result<Value> {
-    let revision = required_number(observation, "revision")?
-        .checked_add(1)
-        .ok_or_else(|| Error::local("The execution revision is exhausted"))?;
-    let body =
+    let revision = next_execution_revision(observation)?;
+    let mut body =
         json!({"revision": revision, "state": state, "started_at": start, "finished_at": finish});
-    let updated = worker
-        .request(Method::PUT, &format!("{endpoint}/execution"))?
-        .value(&body)?
-        .json_bounded(&[200], data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
+    if budget_expired {
+        body["budget_expired"] = json!(true);
+    }
+    let updated = send_execution_report(worker, endpoint, &body)?;
     if updated["assignment_id"] != observation["assignment_id"]
         || updated["revision"] != revision
         || updated["run"]["state"] != state
@@ -1572,44 +2226,35 @@ fn report(
     Ok(updated)
 }
 
-fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir) -> Result<()> {
-    let mut offset = 0u64;
-    let skip = required_number(assignment, "next_offset")?;
-    for stream in ["stdout", "stderr"] {
-        let mut file = logs.data_file(stream)?;
-        let mut bytes = vec![0; 65_536];
-        loop {
-            let size = file.read(&mut bytes)?;
-            if size == 0 {
-                break;
+fn next_execution_revision(observation: &Value) -> Result<u64> {
+    required_number(observation, "revision")?
+        .checked_add(1)
+        .ok_or_else(|| Error::local("The execution revision is exhausted"))
+}
+
+fn queued_prelaunch_report(revision: u64) -> Value {
+    json!({"revision": revision, "state": "queued", "started_at": null, "finished_at": null})
+}
+
+fn send_execution_report(worker: &Worker, endpoint: &str, body: &Value) -> Result<Value> {
+    let path = format!("{endpoint}/execution");
+    let mut delay = Duration::from_millis(250);
+    loop {
+        let result = worker
+            .transfer_request(Method::PUT, &path)?
+            .value(body)?
+            .json_bounded(&[200], data_tree::MAX_ASSIGNMENT_JSON_BYTES);
+        match result {
+            Err(error)
+                if error.retryable() || error.http_status.is_some_and(|status| status >= 500) =>
+            {
+                // A failed reply can follow an already committed revision.
+                // Preserve both the live lease and the original report.
+                wait_to_retry(worker, &mut delay, &error, || false)?;
             }
-            let record = json!({"offset": offset, "stream": stream, "data": STANDARD.encode(&bytes[..size])});
-            offset += 1;
-            if offset <= skip {
-                continue;
-            }
-            let response = worker
-                .transfer_request(Method::PUT, &format!("{endpoint}/logs"))?
-                .value(&json!({"items": [record], "close": false}))?
-                .json(&[200])?;
-            if response["next_offset"] != offset {
-                return Err(Error::local(
-                    "The service did not acknowledge the log offset",
-                ));
-            }
+            response => return response,
         }
     }
-    if skip > offset {
-        return Err(Error::local("Saved logs are behind the service log offset"));
-    }
-    let response = worker
-        .transfer_request(Method::PUT, &format!("{endpoint}/logs"))?
-        .value(&json!({"items": [], "close": true}))?
-        .json(&[200])?;
-    if response["closed"] != true || response["next_offset"] != offset {
-        return Err(Error::local("The service did not seal both log streams"));
-    }
-    Ok(())
 }
 
 fn settle_result(
@@ -1861,6 +2506,68 @@ fn open_frozen_output_tree(snapshot: &Dir, expected: &[data_tree::Entry<'_>]) ->
     Ok(bytes)
 }
 
+fn verify_frozen_output_files(
+    bytes: &Dir,
+    inventory: &[data_tree::Entry<'_>],
+    retry: transfer::Retry<'_>,
+) -> Result<Vec<Option<Stat>>> {
+    let access_error = |error| snapshot_read_error(error, output_tree_integrity);
+    inventory
+        .iter()
+        .map(|entry| {
+            let Some(file) = &entry.file else {
+                return Ok(None);
+            };
+            let (parent, name) = split(entry.path);
+            let folder = directory_at(bytes, parent).map_err(access_error)?;
+            let source = folder.data_file(name).map_err(access_error)?;
+            let identity = transfer::verified_fingerprint(
+                &folder,
+                name,
+                source,
+                file.size,
+                file.digest,
+                retry,
+            )?
+            .ok_or_else(output_tree_integrity)?;
+            Ok(Some(identity))
+        })
+        .collect()
+}
+
+fn report_output_limit(
+    snapshot: &Dir,
+    result: &mut Value,
+    run: &str,
+    emit: impl FnOnce(&str),
+) -> Result<()> {
+    let Some(warning) = result
+        .as_object_mut()
+        .ok_or_else(output_snapshot_integrity)?
+        .remove("limit_warning")
+    else {
+        return Ok(());
+    };
+    let summary = warning.as_str().ok_or_else(output_snapshot_integrity)?;
+    if !snapshot
+        .stat(output_tree::OMISSIONS)?
+        .as_ref()
+        .is_some_and(local::regular)
+    {
+        return Err(output_snapshot_integrity());
+    }
+    if snapshot.stat(OUTPUT_WARNING_REPORTED)?.is_none() {
+        let path = snapshot.path.join(output_tree::OMISSIONS);
+        emit(&format!(
+            "Run {run} {} Private diagnostics {}",
+            terminal_line(summary),
+            terminal_line(&path.to_string_lossy())
+        ));
+        let _ = snapshot.write_new(OUTPUT_WARNING_REPORTED, b"", PRIVATE);
+    }
+    Ok(())
+}
+
 fn publish_outputs(
     worker: &Worker,
     release: &Release,
@@ -1868,11 +2575,21 @@ fn publish_outputs(
     assignment: &Value,
     prepared: Option<&Value>,
 ) -> Result<(Value, bool)> {
+    let run = required_id(&assignment["run"], "run_id")?;
+    let mut captured = false;
     let (snapshot, mut result) = open_output_snapshot(job, prepared.is_some(), |snapshot| {
+        captured = true;
         snapshot_outputs(release, job, snapshot, assignment)
+    })?;
+    report_output_limit(&snapshot, &mut result, run, |warning| {
+        eprintln!("{warning}")
     })?;
     let inventory = data_tree::inventory(&result["entries"], false)?;
     let bytes = open_frozen_output_tree(&snapshot, &inventory)?;
+    let retry = transfer::Retry::worker(worker.transfer_authority());
+    let verified = (!captured && prepared.is_none())
+        .then(|| verify_frozen_output_files(&bytes, &inventory, retry))
+        .transpose()?;
     if let Some(prepared) = prepared {
         let expected = data_tree::inventory(&prepared["entries"], true)?;
         if prepared["complete"] != result["complete"]
@@ -1894,7 +2611,6 @@ fn publish_outputs(
     let slots = release.manifest["outputs"]
         .as_object()
         .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
-    let run = required_id(&assignment["run"], "run_id")?;
     let assigned = required_id(assignment, "assignment_id")?;
     let mut pairs = Vec::new();
     let mut restored = false;
@@ -1919,6 +2635,13 @@ fn publish_outputs(
         let source = directory_at(&bytes, parent)
             .and_then(|folder| folder.data_file(name))
             .map_err(|error| snapshot_read_error(error, output_tree_integrity))?;
+        if let Some(identity) = verified
+            .as_ref()
+            .and_then(|entries| entries[index].as_ref())
+            && !local::same_file(identity, &fstat(&source).map_err(io::Error::from)?)
+        {
+            return Err(output_tree_integrity());
+        }
         let blob = transfer::upload(
             |method, path| worker.transfer_request(method, path),
             &key,
@@ -1926,7 +2649,7 @@ fn publish_outputs(
             source,
             &uploads,
             expected_blob,
-            transfer::Retry::worker(worker.transfer_authority()),
+            retry,
         )?;
         restored |= blob.restored;
         pairs.push((index, blob.id));
@@ -1955,7 +2678,6 @@ fn snapshot_outputs(
         .ok_or_else(|| Error::invalid("Invalid output declarations"))?;
     let cap = required_number(&assignment["run"], "max_output_bytes")?;
     let succeeded = assignment["run"]["state"] == "succeeded";
-    let target = snapshot.mkdir_data_directory("bytes")?;
     let execution = job.child("execution")?;
     let mut outputs = None;
     if job.same_mount_as(&execution)?
@@ -1969,13 +2691,58 @@ fn snapshot_outputs(
         }
         outputs = Some(source);
     }
-    output_tree::freeze(outputs.as_ref(), &target, slots, cap, succeeded)
+    let (mut result, limits) =
+        output_tree::freeze(outputs.as_ref(), snapshot, slots, cap, succeeded)?;
+    if let Some(summary) = limits.summary() {
+        result["limit_warning"] = json!(summary);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::local::hash;
+
+    #[test]
+    fn retained_closed_assignment_requires_proof_that_execution_never_started() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let assignment = json!({
+            "assignment_id": Uuid::new_v4(),
+            "digest": hash(b"release"),
+            "revision": 0,
+            "run": {"run_id": Uuid::new_v4(), "share": "example/meter",
+                "state": "queued", "started_at": null, "finished_at": null, "recovery": null},
+        });
+        job.write_json("assignment.json", &assignment).unwrap();
+        let lease = Uuid::new_v4().to_string();
+        let mut closed = assignment.clone();
+        closed["run"]["state"] = json!("unknown");
+        closed["run"]["recovery"] = json!({"reason": "execution_or_delivery",
+            "deadline": "2026-01-01T00:00:00Z", "closed_at": "2026-01-01T00:00:01Z"});
+
+        let unresolved = check_retained_local_execution(&job, &closed, &lease);
+        assert!(matches!(unresolved, Err(error) if error.message == invalid_prelaunch().message));
+        assert_eq!(job.names().unwrap(), ["assignment.json"]);
+        assert_eq!(job.json("assignment.json").unwrap(), assignment);
+
+        let predecessor = Uuid::new_v4().to_string();
+        let mut refusal = prelaunch_refusal(&job, &assignment, &predecessor).unwrap();
+        refusal["queued_revision"] = json!(1);
+        job.write_json("prelaunch-refusal.json", &refusal).unwrap();
+        check_retained_local_execution(&job, &closed, &lease).unwrap();
+        assert_eq!(
+            job.names().unwrap(),
+            ["assignment.json", "prelaunch-refusal.json"]
+        );
+        assert_eq!(job.json("assignment.json").unwrap(), assignment);
+        assert_eq!(job.json("prelaunch-refusal.json").unwrap(), refusal);
+        std::fs::remove_dir_all(&job.path).unwrap();
+    }
 
     #[test]
     fn result_delivery_retries_temporary_storage_failures() {
@@ -2003,7 +2770,7 @@ mod tests {
     }
 
     #[test]
-    fn reopened_output_inventory_requires_its_empty_directory() {
+    fn reopened_output_inventory_rechecks_bytes_and_empty_directories() {
         let temp = std::env::temp_dir().canonicalize().unwrap();
         let root = Dir::open(&temp, false)
             .unwrap()
@@ -2023,6 +2790,13 @@ mod tests {
                 .same_directory(&bytes)
                 .unwrap()
         );
+        let changed_bytes = |payload: &[u8]| {
+            std::fs::write(bytes.path.join("report"), payload).unwrap();
+            let reopened = open_frozen_output_tree(&root, &expected).unwrap();
+            verify_frozen_output_files(&reopened, &expected, transfer::Retry::default())
+        };
+        assert!(matches!(changed_bytes(b"evil"), Err(error) if error.code == "integrity_error"));
+        assert!(changed_bytes(b"data").unwrap()[1].is_some());
         std::fs::remove_dir(bytes.path.join("empty")).unwrap();
         let missing = open_frozen_output_tree(&root, &expected);
         bytes.write_new("empty", b"", PRIVATE).unwrap();
@@ -2092,12 +2866,21 @@ mod tests {
             .unwrap()
             .mkdir(&local::unique())
             .unwrap();
-        let inventory = json!({"complete": true, "entries": []});
+        let source = parent.mkdir("source").unwrap();
+        source.write_new("omitted", b"x", PRIVATE).unwrap();
+        let slots = json!({"omitted": {"required": false}});
         for state in ["published", "staged"] {
             let job = parent.mkdir(state).unwrap();
             let capture = |snapshot: &Dir| -> Result<Value> {
-                snapshot.mkdir("bytes")?;
-                Ok(inventory.clone())
+                let (mut result, limits) = output_tree::freeze(
+                    Some(&source),
+                    snapshot,
+                    slots.as_object().unwrap(),
+                    0,
+                    true,
+                )?;
+                result["limit_warning"] = json!(limits.summary());
+                Ok(result)
             };
             let original = if state == "published" {
                 open_output_snapshot(&job, false, capture).unwrap().0
@@ -2109,13 +2892,32 @@ mod tests {
                 snapshot
             };
             let reopened_job = Dir::open(&job.path, false).unwrap();
-            let (resumed, saved_inventory) = open_output_snapshot(&reopened_job, false, |_| {
+            let (resumed, mut saved_inventory) = open_output_snapshot(&reopened_job, false, |_| {
                 panic!("a recorded snapshot must not be recaptured")
             })
             .unwrap();
             assert!(resumed.same_directory(&original).unwrap());
             assert_eq!(resumed.path, job.path.join(OUTPUT_SNAPSHOT));
-            assert_eq!(saved_inventory, inventory);
+            let mut repeated = saved_inventory.clone();
+            let mut emitted = Vec::new();
+            report_output_limit(&resumed, &mut saved_inventory, "known-run", |line| {
+                emitted.push(line.to_owned());
+            })
+            .unwrap();
+            report_output_limit(&resumed, &mut repeated, "known-run", |line| {
+                emitted.push(line.to_owned());
+            })
+            .unwrap();
+            assert_eq!(saved_inventory, json!({"complete": false, "entries": []}));
+            assert_eq!(emitted.len(), 1);
+            assert!(emitted[0].starts_with("Run known-run reached the output limits (0 bytes)."));
+            assert!(
+                emitted[0].ends_with(resumed.path.join(output_tree::OMISSIONS).to_str().unwrap())
+            );
+            assert_eq!(
+                local::decode(&resumed.read_data(output_tree::OMISSIONS, 512).unwrap()).unwrap(),
+                json!({"path":"omitted", "reason":"byte_limit"})
+            );
             assert_eq!(
                 job.names().unwrap(),
                 [OUTPUT_SNAPSHOT, OUTPUT_SNAPSHOT_OWNER]

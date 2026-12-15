@@ -2,15 +2,20 @@ use crate::collection;
 use crate::data_tree::{self, Kind, SnapshotPlan, directory_at, split};
 use crate::input;
 use crate::local::{self, Dir, canonical, required_id, required_number, required_string};
-use crate::net::{Session, check_collection_deadline, collection_remaining};
+use crate::net::{
+    InterruptibleRequest, Session, check_collection_deadline, check_interrupt, collection_expired,
+};
 use crate::transfer::{self, Blob};
 use crate::{Error, Output, Result};
 use reqwest::Method;
 use rustix::fs::Mode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
+use std::cmp::Ordering;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -34,6 +39,7 @@ pub struct Wait {
 pub struct Options {
     pub resume: Option<String>,
     pub share: Option<String>,
+    pub alias: Option<String>,
     pub invite_file: Option<PathBuf>,
     pub input_root: Option<PathBuf>,
     pub expected_version: Option<String>,
@@ -88,25 +94,24 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
     }
     let meta = workspace.ensure(".enumeray")?;
     let runs = workspace.ensure("runs")?;
-    let local_id = format!("r{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let name = format!("{}_{local_id}", local::run_stamp()?);
     let staged_name = format!(".run-{}", Uuid::new_v4());
     let idempotency_key = local::unique();
-    let mut record = json!({
-        "schema_version": 1, "service": session.transport.origin, "user_id": session.user_id,
-        "local_id": local_id, "alias": null, "created_at": local::now()?, "share": share, "version_id": version,
-        "phase": "frozen", "idempotency_key": idempotency_key,
-        "parameters": plan.parameters, "inputs": [], "receipt": null, "observation": null,
-        "collection": "absent", "request": null
-    });
-    let run = {
-        let _lock = meta.lock("workspace.lock")?;
+    let (run, mut record, admission_lock) = {
+        let _lock = meta.wait_for_lock("workspace.lock")?;
         let previous = verify_workspace(&meta, session)?;
-        if plan_collision(&runs, &name, &local_id)? {
-            return Err(Error::local("Could not allocate a unique run directory"));
-        }
+        let references = RunReference::read(&runs)?;
+        let local_id = allocate_run_id(&references, options.alias.as_deref())?;
+        let name = format!("{}_{local_id}", local::run_stamp()?);
+        let created_at = local::now()?;
         let build = meta.mkdir_data_directory(&staged_name)?;
-        let result: Result<Dir> = (|| {
+        let mut record = json!({
+            "schema_version": 1, "service": session.transport.origin, "user_id": session.user_id,
+            "local_id": local_id, "alias": options.alias, "created_at": created_at, "share": share,
+            "version_id": version, "phase": "frozen", "idempotency_key": idempotency_key,
+            "parameters": plan.parameters, "inputs": [], "receipt": null, "observation": null,
+            "collection": "absent", "request": null
+        });
+        let result: Result<(Dir, File)> = (|| {
             record["inputs"] = plan.freeze(&build.mkdir_data_directory("inputs")?)?;
             let entries = record["inputs"]
                 .as_array()
@@ -118,22 +123,20 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
                 prepare_request(&mut record, directories);
             }
             build.write_json("run.json", &record)?;
-            let run = meta
-                .install_owned_directory(&staged_name, &build, &runs, &name)?
-                .ok_or_else(|| Error::local("The run directory appeared while freezing inputs"))?;
+            let (run, lock) = publish_frozen_run(&meta, &staged_name, &build, &runs, &name)?;
             if previous.is_none() {
                 meta.write_json("workspace.json", &workspace_binding(session, share))?;
             }
-            Ok(run)
+            Ok((run, lock))
         })();
         if result.is_err() {
             let _ = meta.discard_staged_directory(&staged_name, &build);
         }
-        result?
+        let (run, lock) = result?;
+        (run, record, lock)
     };
-    let _run_lock = run.lock("record.lock")?;
     output
-        .submission_notice(&local_id, publisher)
+        .submission_notice(resolve_local_id(&record)?, publisher)
         .map_err(|error| error.with_details(event_data(&run, &record, true)))?;
     let admission = (|| {
         if record["phase"] == "frozen" {
@@ -144,8 +147,24 @@ pub fn submit(session: &Session, workspace: &Dir, options: Options, output: &Out
     if let Err(error) = admission {
         return Err(submission_error(error, &run, &record));
     }
+    drop(admission_lock);
     let accepted = Instant::now();
     finish_submission(session, &run, &mut record, options.wait, accepted, output)
+}
+
+fn publish_frozen_run(
+    meta: &Dir,
+    staged_name: &str,
+    build: &Dir,
+    runs: &Dir,
+    name: &str,
+) -> Result<(Dir, File)> {
+    // A concurrent resume can find the alias as soon as the directory is published.
+    let lock = build.lock("record.lock")?;
+    let run = meta
+        .install_owned_directory(staged_name, build, runs, name)?
+        .ok_or_else(|| Error::local("The run directory appeared while freezing inputs"))?;
+    Ok((run, lock))
 }
 
 fn finish_submission(
@@ -157,14 +176,17 @@ fn finish_submission(
     output: &Output,
 ) -> Result<u8> {
     if !wait.enabled {
-        output.emit(
-            "result",
-            json!({"local_id": record["local_id"], "path": run.path, "receipt": record["receipt"]}),
-        )?;
+        let mut event =
+            json!({"local_id": record["local_id"], "path": run.path, "receipt": record["receipt"]});
+        if !record["alias"].is_null() {
+            event["alias"] = record["alias"].clone();
+        }
+        output.emit("result", event)?;
         return Ok(0);
     }
     let deadline = wait.timeout.map(|timeout| accepted + timeout);
-    let collection = wait_for_collection(session, run, record, true, deadline, None);
+    let collection = wait_for_collection(session, run, record, true, deadline, None)
+        .map(|guard| guard.is_some());
     finish(collection, run, record, true, wait.require_success, output)
 }
 
@@ -175,27 +197,24 @@ fn resume(
     wait: Wait,
     output: &Output,
 ) -> Result<u8> {
-    let meta = open_metadata(workspace)?
-        .ok_or_else(|| Error::local("No Enumeray workspace exists here"))?;
-    verify_workspace(&meta, session)?;
-    let run = select(&workspace.child("runs")?, selector)?;
+    let runs = workspace_runs(workspace, session)?;
+    let reference = select(&runs.references, Some(selector))?;
+    let run = &runs.open(reference)?;
     // Load the selected record after resolving ambiguity across workspace references.
     let snapshot = run.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
     let loaded = Instant::now();
-    if !matches_run_reference(&snapshot, selector)? {
-        return Err(Error::invalid("The run reference changed while opening"));
-    }
+    reference.check(&snapshot)?;
     // The accepted snapshot supplies the receipt even when collection cannot take the lock.
     let accepted_snapshot = (snapshot["phase"] == "accepted").then_some(loaded);
     let initial_deadline = accepted_snapshot
         .zip(wait.timeout)
         .map(|(loaded, timeout)| loaded + timeout);
-    let _lock = if let Some(deadline) = initial_deadline {
-        verify_saved_record(&run, &snapshot, session)?;
+    let lock = if let Some(deadline) = initial_deadline {
+        verify_saved_record(run, &snapshot, session)?;
         let Some(lock) = run.lock_until("record.lock", deadline)? else {
             return finish(
                 Ok(false),
-                &run,
+                run,
                 &snapshot,
                 true,
                 wait.require_success,
@@ -205,7 +224,7 @@ fn resume(
         if Instant::now() >= deadline {
             return finish(
                 Ok(false),
-                &run,
+                run,
                 &snapshot,
                 true,
                 wait.require_success,
@@ -227,17 +246,23 @@ fn resume(
     drop(snapshot);
     let accepted =
         (record["phase"] == "accepted").then(|| accepted_snapshot.unwrap_or_else(Instant::now));
+    let admission_lock = if accepted.is_some() {
+        drop(lock);
+        None
+    } else {
+        Some(lock)
+    };
     let deadline = accepted
         .zip(wait.timeout)
         .map(|(loaded, timeout)| loaded + timeout);
-    let verified = verify_saved(&run, &record, session, deadline).and_then(|_| {
+    let verified = verify_saved(run, &record, session, deadline).and_then(|_| {
         transfer::Retry::collection(deadline)
             .run(|| session.verify_for_submit(deadline))
-            .map_err(|error| submission_error(error, &run, &record))
+            .map_err(|error| submission_error(error, run, &record))
     });
     match verified {
         Err(error) if transfer::deadline_reached(&error) => {
-            return finish(Ok(false), &run, &record, true, wait.require_success, output);
+            return finish(Ok(false), run, &record, true, wait.require_success, output);
         }
         result => result?,
     }
@@ -245,7 +270,7 @@ fn resume(
     let admission = (|| {
         match record["phase"].as_str() {
             Some("accepted") => return Ok(()),
-            Some("prepared") => match submit_prepared(session, &run, &mut record, &key) {
+            Some("prepared") => match submit_prepared(session, run, &mut record, &key) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.code == "blob_expired" => {}
                 Err(error) => return Err(error),
@@ -274,14 +299,15 @@ fn resume(
             required_string(&record, "local_id")?,
             required_string(&description["publisher"], "email")?,
         )?;
-        upload_inputs(session, &run, &mut record)?;
-        submit_prepared(session, &run, &mut record, &key)
+        upload_inputs(session, run, &mut record)?;
+        submit_prepared(session, run, &mut record, &key)
     })();
     if let Err(error) = admission {
-        return Err(submission_error(error, &run, &record));
+        return Err(submission_error(error, run, &record));
     }
+    drop(admission_lock);
     let accepted = accepted.unwrap_or_else(Instant::now);
-    finish_submission(session, &run, &mut record, wait, accepted, output)
+    finish_submission(session, run, &mut record, wait, accepted, output)
 }
 
 pub fn init(session: &Session, path: &Path, share: &str, output: &Output) -> Result<u8> {
@@ -323,7 +349,7 @@ pub fn init(session: &Session, path: &Path, share: &str, output: &Output) -> Res
 
     let workspace = Dir::open(path, true)?;
     let meta = workspace.ensure(".enumeray")?;
-    let _lock = meta.lock("workspace.lock")?;
+    let _lock = meta.wait_for_lock("workspace.lock")?;
     let (bound, existing) = check_init(&workspace, session, share, &templates)?;
     let inputs = workspace.ensure("inputs")?;
     let mut created = Vec::new();
@@ -551,10 +577,451 @@ fn submit_prepared(session: &Session, run: &Dir, record: &mut Value, key: &str) 
 }
 
 pub struct Collect {
-    pub selector: String,
+    pub selector: Option<String>,
     pub wait: bool,
     pub file: Option<String>,
     pub output: Option<PathBuf>,
+}
+
+#[derive(Default)]
+pub struct Status {
+    pub selector: Option<String>,
+    pub mode: StatusMode,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatusMode {
+    #[default]
+    Summary,
+    Watch,
+    Outputs,
+}
+
+pub fn status(session: &Session, workspace: &Dir, options: Status, output: &Output) -> Result<u8> {
+    let runs = workspace_runs(workspace, session)?;
+    let selected = if options.selector.is_some() || options.mode != StatusMode::Summary {
+        std::slice::from_ref(select(&runs.references, options.selector.as_deref())?)
+    } else {
+        runs.references.as_slice()
+    };
+    let mut entries = Vec::new();
+    let mut failure = None;
+    for reference in selected {
+        let run = &runs.open(reference)?;
+        let mut record = run.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+        verify_saved_record(run, &record, session)?;
+        reference.check(&record)?;
+        if options.mode == StatusMode::Watch {
+            return watch_status(session, run, record, output);
+        }
+        let mut stale = false;
+        if record["phase"] == "accepted"
+            && let Err(error) = refresh_observation(session, run, &mut record, None)
+        {
+            stale = true;
+            failure.get_or_insert(error);
+        }
+        entries.push(status_entry(run, &record, stale));
+    }
+    status_result(output, options.mode, entries, failure)
+}
+
+fn status_entry(run: &Dir, record: &Value, stale: bool) -> Value {
+    json!({
+        "local_id": record["local_id"], "alias": record["alias"], "path": run.path,
+        "phase": record["phase"], "version_id": record["version_id"],
+        "receipt": record["receipt"], "observation": record["observation"],
+        "collection": record["collection"], "stale": stale,
+    })
+}
+
+fn status_result(
+    output: &Output,
+    mode: StatusMode,
+    entries: Vec<Value>,
+    failure: Option<Error>,
+) -> Result<u8> {
+    let data = json!({"runs": entries});
+    let render = |data: Value| {
+        if !output.json && mode == StatusMode::Outputs {
+            let mut stdout = io::stdout().lock();
+            render_status(&mut stdout, &data, true)?;
+            stdout.flush().map_err(Into::into)
+        } else {
+            output.emit("result", data)
+        }
+    };
+    if let Some(mut error) = failure {
+        if !output.json {
+            render(data.clone())?;
+        }
+        let mut details = error.details.as_object().cloned().unwrap_or_default();
+        details.insert("runs".to_owned(), data["runs"].clone());
+        error.status = 1;
+        return Err(error.with_details(Value::Object(details)));
+    }
+    render(data)?;
+    Ok(0)
+}
+
+fn watch_status(session: &Session, run: &Dir, mut record: Value, output: &Output) -> Result<u8> {
+    if record["phase"] != "accepted" {
+        return Err(Error::invalid("Watch requires an accepted run"));
+    }
+    let poll = ObservationPoll::open(session, &record)?;
+    let mut last_revision = None;
+    loop {
+        let result = poll.refresh(run, &mut record, Method::GET);
+        if let Err(error) = result {
+            if error.status == 130 {
+                return Err(error);
+            }
+            return status_result(
+                output,
+                StatusMode::Watch,
+                vec![status_entry(run, &record, true)],
+                Some(error),
+            );
+        }
+        let observation = &record["observation"];
+        let revision = required_number(observation, "observation_revision")?;
+        let done =
+            terminal(&observation["state"]) || observation["recovery"]["closed_at"].is_string();
+        if last_revision.is_none_or(|last| revision > last) {
+            if output.json || !done {
+                output.emit(
+                    "status",
+                    json!({"runs": [status_entry(run, &record, false)]}),
+                )?;
+            }
+            last_revision = Some(revision);
+        }
+        if done {
+            return status_result(
+                output,
+                StatusMode::Watch,
+                vec![status_entry(run, &record, false)],
+                None,
+            );
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+pub fn cancel(
+    session: &Session,
+    workspace: &Dir,
+    selector: Option<&str>,
+    wait: bool,
+    output: &Output,
+) -> Result<u8> {
+    let runs = workspace_runs(workspace, session)?;
+    let reference = select(&runs.references, selector)?;
+    let run = runs.open(reference)?;
+    let mut record = run.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+    verify_saved_record(&run, &record, session)?;
+    reference.check(&record)?;
+    if record["phase"] != "accepted" {
+        return Err(Error::invalid("Cancellation requires an accepted run"));
+    }
+    let poll = ObservationPoll::open(session, &record)?;
+    poll.refresh(&run, &mut record, Method::POST)?;
+    if wait {
+        while !terminal(&record["observation"]["state"]) {
+            if record["observation"]["recovery"]["closed_at"].is_string() {
+                return Err(Error::new(
+                    1,
+                    "recovery_closed",
+                    "Run recovery closed before termination",
+                ));
+            }
+            thread::sleep(Duration::from_millis(200));
+            poll.refresh(&run, &mut record, Method::GET)?;
+        }
+    }
+    output.emit(
+        "result",
+        json!({
+            "local_id": record["local_id"], "observation": record["observation"],
+        }),
+    )?;
+    Ok(0)
+}
+
+pub(crate) fn accepted_log_run(
+    session: &Session,
+    workspace: &Dir,
+    selector: Option<&str>,
+) -> Result<(String, String)> {
+    let runs = workspace_runs(workspace, session)?;
+    let reference = select(&runs.references, selector)?;
+    let run = runs.open(reference)?;
+    let record = run.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+    verify_saved_record(&run, &record, session)?;
+    reference.check(&record)?;
+    if record["phase"] != "accepted" {
+        return Err(Error::invalid("Logs require an accepted run"));
+    }
+    Ok((
+        resolve_local_id(&record)?.to_owned(),
+        required_id(&record["receipt"], "run_id")?.to_owned(),
+    ))
+}
+
+struct ObservationPoll(InterruptibleRequest<Method>);
+
+impl ObservationPoll {
+    fn open(session: &Session, record: &Value) -> Result<Self> {
+        let run_id = required_id(&record["receipt"], "run_id")?.to_owned();
+        let session = session.clone();
+        Ok(Self(InterruptibleRequest::open(
+            "Run observation stopped",
+            move |method, stopped| {
+                request_observation(&session, &run_id, method, None, Some(stopped))
+            },
+        )?))
+    }
+
+    fn refresh(&self, run: &Dir, record: &mut Value, method: Method) -> Result<()> {
+        let step = Duration::from_millis(50);
+        let observation = self.0.request(method)?;
+        loop {
+            self.0.check()?;
+            if let Some(_lock) = run.lock_until("record.lock", Instant::now() + step)? {
+                self.0.check()?;
+                reload_accepted(run, record)?;
+                self.0.check()?;
+                return merge(run, record, observation);
+            }
+        }
+    }
+}
+
+fn refresh_observation(
+    session: &Session,
+    run: &Dir,
+    record: &mut Value,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let run_id = required_id(&record["receipt"], "run_id")?;
+    let observation = request_observation(session, run_id, Method::GET, deadline, None)?;
+    let _lock = collection_lock(run, "record.lock", deadline)?;
+    reload_accepted(run, record)?;
+    merge(run, record, observation)
+}
+
+pub(crate) fn request_observation(
+    session: &Session,
+    run_id: &str,
+    method: Method,
+    deadline: Option<Instant>,
+    stopped: Option<&AtomicBool>,
+) -> Result<Value> {
+    let endpoint = if method == Method::POST {
+        format!("/runs/{run_id}/cancel")
+    } else {
+        format!("/runs/{run_id}")
+    };
+    transfer::Retry::collection(deadline).run(|| {
+        if let Some(stopped) = stopped {
+            check_interrupt(stopped, "Run observation stopped")?;
+        }
+        let mut request = session.request(method.clone(), &endpoint);
+        if let Some(deadline) = deadline {
+            request = request.collection_until(deadline);
+        }
+        request.collection_observation(data_tree::MAX_OBSERVATION_JSON_BYTES)
+    })
+}
+
+fn reload_accepted(run: &Dir, record: &mut Value) -> Result<()> {
+    let current = run.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+    let unchanged = record
+        .as_object()
+        .zip(current.as_object())
+        .is_some_and(|(before, after)| {
+            before.len() == after.len()
+                && before.iter().all(|(key, value)| {
+                    matches!(key.as_str(), "observation" | "collection")
+                        || after.get(key) == Some(value)
+                })
+        });
+    if !unchanged
+        || !current
+            .as_object()
+            .is_some_and(|fields| fields.contains_key("observation"))
+        || !matches!(
+            current["collection"].as_str(),
+            Some("absent" | "partial" | "verified")
+        )
+    {
+        return Err(Error::corruption());
+    }
+    let before = &record["observation"];
+    let saved = &current["observation"];
+    if !saved.is_null() {
+        validate_observation_for_receipt(&current["receipt"], saved)?;
+    }
+    if !before.is_null() && (saved.is_null() || observation_order(before, saved)? == Ordering::Less)
+    {
+        return Err(revision_conflict());
+    }
+    *record = current;
+    Ok(())
+}
+
+pub(crate) fn render_status(mut out: impl Write, data: &Value, outputs: bool) -> Result<()> {
+    for run in data["runs"].as_array().into_iter().flatten() {
+        let id = resolve_local_id(run)?;
+        let path = crate::terminal_line(required_string(run, "path")?);
+        let phase = required_string(run, "phase")?;
+        let collection = required_string(run, "collection")?;
+        let version = required_id(run, "version_id")?;
+        let stale = if run["stale"] == true {
+            ", stale observation"
+        } else {
+            ""
+        };
+        let alias = run_alias(run)?
+            .map(|alias| format!(" ({alias})"))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "{id}{alias} {path} ({phase}, collection {collection}{stale})"
+        )?;
+        writeln!(out, "  Version {version}")?;
+        if let Some(id) = run["receipt"]["run_id"].as_str() {
+            let accepted = crate::terminal_line(required_string(&run["receipt"], "accepted_at")?);
+            writeln!(out, "  Service run {id}, accepted {accepted}")?;
+        }
+        let observation = &run["observation"];
+        if outputs {
+            render_output_inventory(&mut out, observation)?;
+        }
+        if observation.is_null() {
+            continue;
+        }
+        render_execution_status(&mut out, observation)?;
+        for (value, label) in [
+            (&observation["recovery"]["deadline"], "Recovery deadline"),
+            (&observation["recovery"]["closed_at"], "Recovery closed"),
+        ] {
+            if let Some(time) = value.as_str() {
+                writeln!(out, "  {label} {}", crate::terminal_line(time))?;
+            }
+        }
+        if let Some(message) = worker_outage_message(&observation["recovery"]) {
+            writeln!(out, "  {message}")?;
+        }
+        if !outputs && let Some(expiry) = observation["expires_at"].as_str() {
+            writeln!(out, "  Download deadline {}", crate::terminal_line(expiry))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn worker_outage_message(recovery: &Value) -> Option<&'static str> {
+    if recovery["reason"] != "worker_unavailable" {
+        None
+    } else if recovery["closed_at"].is_string() {
+        Some("Cancelled before launch because the pinned version stayed unavailable")
+    } else if recovery["deadline"].is_string() {
+        Some("Waiting for the pinned version to become available on the worker")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn empty_result_outage_message(observation: &Value) -> Option<&'static str> {
+    let recovery = &observation["recovery"];
+    if recovery["closed_at"].is_string()
+        && observation["result"]["entries"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        worker_outage_message(recovery)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn render_execution_status(out: &mut impl Write, observation: &Value) -> Result<()> {
+    let execution = crate::terminal_line(required_string(observation, "state")?);
+    let cancellation = observation["cancellation"].as_str().unwrap_or("none");
+    let logs = if observation["logs_closed"] == true {
+        "closed"
+    } else {
+        "open"
+    };
+    let result = match observation["result"]["complete"].as_bool() {
+        Some(true) => "complete",
+        Some(false) => "incomplete",
+        None if observation["recovery"]["closed_at"].is_string() => "unavailable",
+        None => "pending",
+    };
+    writeln!(
+        out,
+        "  Execution {execution}, cancellation {}, logs {logs}, result {result}",
+        crate::terminal_line(cancellation)
+    )?;
+    for (value, label) in [
+        (&observation["started_at"], "Started"),
+        (&observation["finished_at"], "Finished"),
+        (
+            &observation["execution_budget"]["deadline"],
+            "Execution deadline",
+        ),
+        (
+            &observation["execution_budget"]["requested_at"],
+            "Budget cancellation requested",
+        ),
+    ] {
+        if let Some(time) = value.as_str() {
+            writeln!(out, "  {label} {}", crate::terminal_line(time))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn render_output_inventory(out: &mut impl Write, observation: &Value) -> Result<()> {
+    if let Some(limit) = observation["max_output_bytes"].as_u64() {
+        writeln!(out, "  Output file bytes allowed {limit}")?;
+    }
+    let inventory = &observation["result"];
+    if inventory.is_null() {
+        let state = if observation["recovery"]["closed_at"].is_string() {
+            "unavailable"
+        } else {
+            "pending"
+        };
+        writeln!(out, "  Output inventory {state}")?;
+    } else {
+        let entries = collection::result_entries(inventory)?;
+        let completeness = if inventory["complete"] == true {
+            "complete"
+        } else {
+            "incomplete"
+        };
+        if entries.is_empty() {
+            writeln!(out, "  Output inventory {completeness}, empty")?;
+        } else {
+            writeln!(out, "  Output inventory {completeness}")?;
+            for entry in entries {
+                let path = crate::terminal_line(entry.path);
+                if let Some(file) = entry.file {
+                    writeln!(out, "  file {path} ({} bytes)", file.size)?;
+                } else {
+                    writeln!(out, "  directory {path}")?;
+                }
+            }
+        }
+    }
+    let deadline = observation["expires_at"]
+        .as_str()
+        .map(crate::terminal_line)
+        .unwrap_or_else(|| "unset".to_owned());
+    writeln!(out, "  Download deadline {deadline}")?;
+    Ok(())
 }
 
 pub fn collect(
@@ -563,29 +1030,27 @@ pub fn collect(
     options: Collect,
     output: &Output,
 ) -> Result<u8> {
-    let meta = open_metadata(workspace)?
-        .ok_or_else(|| Error::local("No Enumeray workspace exists here"))?;
-    verify_workspace(&meta, session)?;
-    let runs = workspace.child("runs")?;
-    let run = select(&runs, &options.selector)?;
-    let _lock = run.lock("record.lock")?;
-    let mut record = run.json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
-    verify_saved(&run, &record, session, None)?;
+    let runs = workspace_runs(workspace, session)?;
+    let chosen = select(&runs.references, options.selector.as_deref())?;
+    let run = &runs.open(chosen)?;
+    let mut record = run.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+    chosen.check(&record)?;
+    verify_saved(run, &record, session, None)?;
     if record["phase"] != "accepted" {
         return Err(Error::invalid("Collect requires an accepted run"));
     }
     session.verify()?;
     let found = wait_for_collection(
         session,
-        &run,
+        run,
         &mut record,
         options.wait,
         None,
         options.file.as_deref(),
     );
     match found {
-        Ok(true) if options.file.is_some() => {
-            let mut data = event_data(&run, &record, false);
+        Ok(Some(_installed)) if options.file.is_some() => {
+            let mut data = event_data(run, &record, false);
             data["file_path"] = json!(
                 run.path
                     .join("outputs")
@@ -594,16 +1059,23 @@ pub fn collect(
             output.emit("result", data)?;
             Ok(0)
         }
-        Ok(true) if options.output.is_some() => {
+        Ok(Some(_installed)) if options.output.is_some() => {
             let path = local::resolve(&workspace.path, &options.output.expect("export path"));
-            collection::export(session, workspace, &run, &record, &path)
-                .map_err(|error| error.with_details(event_data(&run, &record, false)))?;
-            let mut data = event_data(&run, &record, false);
+            collection::export(session, workspace, run, &record, &path)
+                .map_err(|error| error.with_details(event_data(run, &record, false)))?;
+            let mut data = event_data(run, &record, false);
             data["export"] = json!(path);
             output.emit("result", data)?;
             Ok(0)
         }
-        result => finish(result, &run, &record, false, false, output),
+        result => finish(
+            result.map(|guard| guard.is_some()),
+            run,
+            &record,
+            false,
+            false,
+            output,
+        ),
     }
 }
 
@@ -648,44 +1120,152 @@ fn resolve_local_id(record: &Value) -> Result<&str> {
     Ok(id)
 }
 
-fn plan_collision(runs: &Dir, name: &str, local_id: &str) -> Result<bool> {
-    for entry in runs.names()? {
-        if entry == name || entry.ends_with(&format!("_{local_id}")) {
-            return Ok(true);
+fn run_alias(record: &Value) -> Result<Option<&str>> {
+    match record.get("alias") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(alias)) if is_selector(alias) => Ok(Some(alias)),
+        _ => Err(Error::local("The saved run alias is invalid")),
+    }
+}
+
+struct RunReference {
+    name: String,
+    local_id: String,
+    alias: Option<String>,
+}
+
+impl RunReference {
+    fn read(runs: &Dir) -> Result<Vec<Self>> {
+        runs.names()?
+            .into_iter()
+            .map(|name| {
+                let directory = runs.child(&name)?;
+                let record = directory
+                    .live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)
+                    .map_err(|mut error| {
+                        error.message = format!(
+                            "{} at {}",
+                            error.message,
+                            crate::terminal_line(
+                                &directory.path.join("run.json").display().to_string()
+                            )
+                        )
+                        .into();
+                        error
+                    })?;
+                let local_id = resolve_local_id(&record)?.to_owned();
+                if record["schema_version"] != 1
+                    || name.rsplit_once('_').is_none_or(|(_, id)| id != local_id)
+                {
+                    return Err(Error::local(
+                        "The saved run identity does not match its directory",
+                    ));
+                }
+                let alias = run_alias(&record)?.map(str::to_owned);
+                Ok(Self {
+                    name,
+                    local_id,
+                    alias,
+                })
+            })
+            .collect()
+    }
+
+    fn matches_alias(&self, selector: &str) -> bool {
+        self.alias
+            .as_deref()
+            .is_some_and(|alias| alias.eq_ignore_ascii_case(selector))
+    }
+
+    fn occupies(&self, name: &str) -> bool {
+        self.local_id.eq_ignore_ascii_case(name) || self.matches_alias(name)
+    }
+
+    fn check(&self, record: &Value) -> Result<()> {
+        if record["local_id"] != self.local_id || run_alias(record)? != self.alias.as_deref() {
+            return Err(Error::invalid("The run reference changed while opening"));
         }
-        let state = runs
-            .child(&entry)?
-            .json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
-        if state["alias"]
-            .as_str()
-            .is_some_and(|a| a.eq_ignore_ascii_case(local_id))
+        Ok(())
+    }
+}
+
+struct WorkspaceRuns {
+    directory: Option<Dir>,
+    references: Vec<RunReference>,
+}
+
+impl WorkspaceRuns {
+    fn open(&self, reference: &RunReference) -> Result<Dir> {
+        self.directory
+            .as_ref()
+            .ok_or_else(Error::corruption)?
+            .child(&reference.name)
+    }
+}
+
+fn workspace_runs(workspace: &Dir, session: &Session) -> Result<WorkspaceRuns> {
+    if let Some(meta) = open_metadata(workspace)? {
+        verify_workspace(&meta, session)?;
+    }
+    let directory = workspace
+        .stat("runs")?
+        .map(|_| workspace.child("runs"))
+        .transpose()?;
+    let references = directory
+        .as_ref()
+        .map(RunReference::read)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(WorkspaceRuns {
+        directory,
+        references,
+    })
+}
+
+fn allocate_run_id(occupied: &[RunReference], alias: Option<&str>) -> Result<String> {
+    if alias.is_some_and(|name| occupied.iter().any(|entry| entry.occupies(name))) {
+        return Err(Error::invalid("The run alias is already in use"));
+    }
+    loop {
+        let id = format!("r{}", &Uuid::new_v4().simple().to_string()[..12]);
+        if !alias.is_some_and(|name| name.eq_ignore_ascii_case(&id))
+            && !occupied.iter().any(|entry| entry.occupies(&id))
         {
-            return Ok(true);
+            return Ok(id);
         }
     }
-    Ok(false)
 }
 
-fn select(runs: &Dir, selector: &str) -> Result<Dir> {
-    let mut found = None;
-    for name in runs.names()? {
-        let dir = runs.child(&name)?;
-        let record = dir.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
-        if matches_run_reference(&record, selector)? {
-            if found.is_some() {
-                return Err(Error::invalid("Run selection is ambiguous"));
-            }
-            found = Some(dir);
-        }
+fn select<'a>(runs: &'a [RunReference], selector: Option<&str>) -> Result<&'a RunReference> {
+    let mut matching = runs.iter().filter(|run| {
+        selector.is_none_or(|selector| run.local_id == selector || run.matches_alias(selector))
+    });
+    let first = matching.next();
+    if let Some(first) = first
+        && matching.next().is_none()
+    {
+        return Ok(first);
     }
-    found.ok_or_else(|| Error::invalid("No matching run in this workspace"))
-}
-
-fn matches_run_reference(record: &Value, selector: &str) -> Result<bool> {
-    Ok(selector.eq_ignore_ascii_case(resolve_local_id(record)?)
-        || record["alias"]
-            .as_str()
-            .is_some_and(|alias| selector.eq_ignore_ascii_case(alias)))
+    let message = match (selector, first) {
+        (Some(_), None) => "No matching run in this workspace",
+        (Some(_), Some(_)) => "Run selection is ambiguous",
+        (None, _) => "Specify exactly one local run",
+    };
+    let mut error = Error::invalid(message);
+    if !runs.is_empty() {
+        let refs = runs
+            .iter()
+            .map(|run| {
+                run.alias.as_ref().map_or_else(
+                    || run.local_id.clone(),
+                    |alias| format!("{alias} ({})", run.local_id),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        error.message = format!("{message}. Available runs {refs}").into();
+    }
+    Err(error)
 }
 
 fn verify_saved(
@@ -702,6 +1282,7 @@ fn verify_saved_record(run: &Dir, record: &Value, session: &Session) -> Result<(
     required_id(record, "version_id")?;
     required_id(record, "idempotency_key")?;
     let id = resolve_local_id(record)?;
+    run_alias(record)?;
     if record["schema_version"] != 1
         || record["service"] != session.transport.origin
         || record["user_id"] != session.user_id
@@ -756,6 +1337,9 @@ fn verify_saved_record(run: &Dir, record: &Value, session: &Session) -> Result<(
         }
         _ => return Err(Error::corruption()),
     }
+    if !record["observation"].is_null() {
+        validate_observation_for_receipt(receipt, &record["observation"])?;
+    }
     Ok(())
 }
 
@@ -803,10 +1387,19 @@ fn verify_frozen_inputs(run: &Dir, record: &Value, deadline: Option<Instant>) ->
     check()
 }
 
-fn terminal(state: &Value) -> bool {
+pub(crate) fn terminal(state: &Value) -> bool {
     state
         .as_str()
         .is_some_and(|s| matches!(s, "succeeded" | "failed" | "cancelled"))
+}
+
+fn collection_lock(run: &Dir, name: &str, deadline: Option<Instant>) -> Result<File> {
+    match deadline {
+        Some(deadline) => run
+            .lock_until(name, deadline)?
+            .ok_or_else(collection_expired),
+        None => run.wait_for_lock(name),
+    }
 }
 
 fn wait_for_collection(
@@ -816,27 +1409,19 @@ fn wait_for_collection(
     wait: bool,
     deadline: Option<Instant>,
     selected: Option<&str>,
-) -> Result<bool> {
-    let run_id = required_id(&record["receipt"], "run_id")?.to_owned();
-    let endpoint = format!("/runs/{run_id}");
-    let retry = transfer::Retry::collection(deadline);
+) -> Result<Option<File>> {
     loop {
-        let observation = retry.run(|| {
-            let mut request = session.request(Method::GET, &endpoint);
-            if let Some(deadline) = deadline {
-                request = request.collection_until(deadline);
-            }
-            request.collection_observation(data_tree::MAX_OBSERVATION_JSON_BYTES)
-        });
-        match observation {
-            Ok(observation) => merge(run, record, observation)?,
-            Err(error) if transfer::deadline_reached(&error) => return Ok(false),
+        match refresh_observation(session, run, record, deadline) {
+            Ok(()) => {}
+            Err(error) if transfer::deadline_reached(&error) => return Ok(None),
             Err(error) => return Err(error),
         }
         if terminal(&record["observation"]["state"]) && !record["observation"]["result"].is_null() {
-            if deadline.is_some_and(|end| collection_remaining(end).is_err()) {
-                return Ok(false);
-            }
+            let installed_guard = match collection_lock(run, "collection.lock", deadline) {
+                Ok(guard) => guard,
+                Err(error) if transfer::deadline_reached(&error) => return Ok(None),
+                Err(error) => return Err(error),
+            };
             let mut output_missing = false;
             let installed = collection::install(
                 session,
@@ -846,13 +1431,25 @@ fn wait_for_collection(
                 deadline,
                 || output_missing = true,
             );
-            return save_collection_result(
-                run,
-                record,
-                selected.is_some(),
-                output_missing,
-                installed,
-            );
+            // Once the budget is spent, record the install only if the lock is free.
+            let _record_lock = match collection_lock(run, "record.lock", deadline) {
+                Ok(lock) => lock,
+                Err(error) if transfer::deadline_reached(&error) => {
+                    let Some(lock) = run.try_lock("record.lock")? else {
+                        return match installed {
+                            Err(error) if !transfer::deadline_reached(&error) => Err(error),
+                            _ => Ok(None),
+                        };
+                    };
+                    lock
+                }
+                Err(error) => return Err(error),
+            };
+            // A status refresh can have merged a newer observation during I/O.
+            reload_accepted(run, record)?;
+            let complete =
+                save_collection_result(run, record, selected.is_some(), output_missing, installed)?;
+            return Ok(complete.then_some(installed_guard));
         }
         if record["observation"]["recovery"]["closed_at"].is_string() {
             return Err(Error::new(
@@ -862,7 +1459,7 @@ fn wait_for_collection(
             ));
         }
         if !wait {
-            return Ok(false);
+            return Ok(None);
         }
         let pause = Duration::from_millis(200);
         thread::sleep(deadline.map_or(pause, |end| {
@@ -906,64 +1503,106 @@ fn save_collection_result(
     }
 }
 
-fn merge(run: &Dir, record: &mut Value, observation: Value) -> Result<()> {
-    let receipt = &record["receipt"];
+fn validate_observation_for_receipt(receipt: &Value, observation: &Value) -> Result<()> {
+    collection::validate_observation(observation)?;
     if ["run_id", "share", "version_id", "accepted_at"]
         .iter()
         .any(|key| receipt[*key] != observation[*key])
-        || !observation["state"].as_str().is_some_and(|s| {
-            matches!(
-                s,
-                "queued" | "running" | "unknown" | "succeeded" | "failed" | "cancelled"
-            )
-        })
-        || !observation["logs_closed"].is_boolean()
-        || !observation["description"].is_string()
-        || !observation
-            .get("result")
-            .is_some_and(|result| result.is_null() || result.is_object())
     {
         return Err(Error::local(
             "The run observation does not match its accepted receipt",
         ));
     }
-    required_id(&observation["publisher"], "user_id")?;
-    required_string(&observation["publisher"], "email")?;
-    let revision = required_number(&observation, "observation_revision")?;
-    if !observation["result"].is_null() {
-        collection::result_entries(&observation["result"]).map_err(|_| {
-            Error::new(
-                1,
-                "integrity_error",
-                "The finalized result inventory is invalid",
-            )
-        })?;
-    }
+    Ok(())
+}
+
+fn merge(run: &Dir, record: &mut Value, observation: Value) -> Result<()> {
+    let receipt = &record["receipt"];
+    validate_observation_for_receipt(receipt, &observation)?;
     let previous = &record["observation"];
     if !previous.is_null() {
-        let older = required_number(previous, "observation_revision")?;
-        if revision < older || (revision == older && *previous == observation) {
+        validate_observation_for_receipt(receipt, previous)?;
+        if observation_order(previous, &observation)? != Ordering::Greater {
             return Ok(());
         }
-        let fixed = ["publisher", "max_output_bytes", "description"];
-        let settled = ["started_at", "finished_at", "result", "expires_at"];
-        if revision == older
-            || fixed.iter().any(|key| previous[*key] != observation[*key])
-            || settled
-                .iter()
-                .any(|key| !previous[*key].is_null() && previous[*key] != observation[*key])
-            || (terminal(&previous["state"]) && previous["state"] != observation["state"])
-            || (previous["logs_closed"] == true && observation["logs_closed"] != true)
-        {
-            return Err(Error::new(
-                1,
-                "revision_conflict",
-                "The run observation conflicts with saved facts",
-            ));
-        }
     }
-    record["observation"] = observation;
-    run.write_json("run.json", record)
+    let previous = std::mem::replace(&mut record["observation"], observation);
+    if let Err(error) = run.write_json("run.json", record) {
+        record["observation"] = previous;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn observation_order(previous: &Value, observation: &Value) -> Result<Ordering> {
+    let revision = required_number(observation, "observation_revision")?;
+    let older = required_number(previous, "observation_revision")?;
+    match revision.cmp(&older) {
+        Ordering::Less => return Ok(Ordering::Less),
+        Ordering::Equal => {
+            return if previous == observation {
+                Ok(Ordering::Equal)
+            } else {
+                Err(revision_conflict())
+            };
+        }
+        Ordering::Greater => {}
+    }
+    let fixed = [
+        "run_id",
+        "share",
+        "version_id",
+        "accepted_at",
+        "publisher",
+        "max_output_bytes",
+        "description",
+    ];
+    let settled = ["started_at", "finished_at", "result", "expires_at"];
+    if fixed.iter().any(|key| previous[*key] != observation[*key])
+        || settled
+            .iter()
+            .any(|key| !previous[*key].is_null() && previous[*key] != observation[*key])
+        || (terminal(&previous["state"]) && previous["state"] != observation["state"])
+        || (previous["logs_closed"] == true && observation["logs_closed"] != true)
+        || previous["execution_budget"]["seconds"] != observation["execution_budget"]["seconds"]
+        || ["deadline", "requested_at"].iter().any(|key| {
+            !previous["execution_budget"][*key].is_null()
+                && previous["execution_budget"][*key] != observation["execution_budget"][*key]
+        })
+        || (previous["recovery"]["closed_at"].is_string()
+            && !closed_run_cancellation_correction(previous, observation))
+    {
+        return Err(revision_conflict());
+    }
+    Ok(Ordering::Greater)
+}
+
+pub(crate) fn migrated_cancellation(previous: &Value, observation: &Value) -> bool {
+    // Migration 0010 fills in the disposition for retained uncancellable runs.
+    previous["cancellation"] == "none" && observation["cancellation"] == "unsupported"
+}
+
+fn closed_run_cancellation_correction(previous: &Value, observation: &Value) -> bool {
+    // Closed runs may acquire the migrated disposition while their evidence stays fixed.
+    migrated_cancellation(previous, observation)
+        && previous
+            .as_object()
+            .zip(observation.as_object())
+            .is_some_and(|(previous, observation)| {
+                previous.len() == observation.len()
+                    && previous.iter().all(|(field, value)| {
+                        matches!(field.as_str(), "cancellation" | "observation_revision")
+                            || observation.get(field) == Some(value)
+                    })
+            })
+}
+
+fn revision_conflict() -> Error {
+    Error::new(
+        1,
+        "revision_conflict",
+        "The run observation conflicts with saved facts",
+    )
 }
 
 pub fn copy_hashed(mut source: impl Read, mut target: impl Write) -> Result<(u64, String)> {
@@ -989,6 +1628,9 @@ fn event_data(run: &Dir, record: &Value, submit: bool) -> Value {
         "observation": record["observation"], "collection": record["collection"]});
     if submit && !record["receipt"].is_null() {
         event["receipt"] = record["receipt"].clone();
+        if !record["alias"].is_null() {
+            event["alias"] = record["alias"].clone();
+        }
     }
     event
 }
@@ -1048,6 +1690,51 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::collection_remaining;
+
+    #[test]
+    fn frozen_run_alias_stays_private_when_the_record_lock_is_held() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let name = local::unique();
+        let workspace = parent.mkdir(&name).unwrap();
+        let meta = workspace.mkdir(".enumeray").unwrap();
+        let runs = workspace.mkdir("runs").unwrap();
+        let staged_name = ".run-123";
+        let run_name = "20261211T090000_r123";
+        let staged = meta.mkdir(staged_name).unwrap();
+        staged
+            .write_json(
+                "run.json",
+                &json!({"schema_version": 1, "local_id": "r123", "alias": "Meter"}),
+            )
+            .unwrap();
+
+        let before_publication = staged.lock("record.lock").unwrap();
+        assert!(publish_frozen_run(&meta, staged_name, &staged, &runs, run_name).is_err());
+        let hidden = runs.stat(run_name).unwrap().is_none();
+        drop(before_publication);
+        if !hidden {
+            parent.discard_staged_directory(&name, &workspace).unwrap();
+        }
+        assert!(
+            hidden,
+            "the run alias must stay private until fresh admission owns the record lock"
+        );
+
+        let (run, admission_lock) =
+            publish_frozen_run(&meta, staged_name, &staged, &runs, run_name).unwrap();
+        let alias = select(&RunReference::read(&runs).unwrap(), Some("Meter"))
+            .unwrap()
+            .name
+            .clone();
+        let reopened = runs.child(&alias).unwrap();
+        assert!(reopened.same_directory(&run).unwrap());
+        assert!(reopened.try_lock("record.lock").unwrap().is_none());
+        drop(admission_lock);
+        assert!(reopened.try_lock("record.lock").unwrap().is_some());
+        parent.discard_staged_directory(&name, &workspace).unwrap();
+    }
 
     #[test]
     fn invalid_result_observation_preserves_the_saved_run() {
@@ -1063,7 +1750,14 @@ mod tests {
         queued["logs_closed"] = json!(false);
         queued["description"] = json!("Directory run");
         queued["publisher"] = json!({"user_id": Uuid::new_v4(), "email": "owner@example.test"});
+        queued["max_output_bytes"] = json!(1024);
         queued["observation_revision"] = json!(1);
+        queued["cancellation"] = json!("none");
+        queued["started_at"] = Value::Null;
+        queued["finished_at"] = Value::Null;
+        queued["expires_at"] = Value::Null;
+        queued["execution_budget"] = Value::Null;
+        queued["recovery"] = Value::Null;
         queued["result"] = Value::Null;
         let mut record = json!({"receipt": receipt, "observation": queued.clone()});
         run.write_json("run.json", &record).unwrap();
@@ -1071,6 +1765,7 @@ mod tests {
 
         let mut finalized = queued;
         finalized["state"] = json!("succeeded");
+        finalized["finished_at"] = json!("2026-01-01T00:00:01Z");
         finalized["observation_revision"] = json!(2);
         finalized["result"] =
             json!({"complete": true, "entries": [{"kind": "directory", "path": "output/empty"}]});

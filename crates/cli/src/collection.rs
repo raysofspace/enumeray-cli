@@ -1,8 +1,8 @@
 use crate::data_tree::{self, Entry, Fingerprint, directory_at, split};
 use crate::local::{self, Dir, canonical, required_number};
 use crate::net::{Session, check_collection_deadline};
-use crate::submission::copy_hashed;
-use crate::transfer::{self, Blob};
+use crate::submission::{copy_hashed, migrated_cancellation, observation_order};
+use crate::transfer::{self, Blob, Retry};
 use crate::{Error, Result};
 use rustix::fs::{FileType, Mode};
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ fn blob<'a>(file: &Fingerprint<'a>) -> Blob<'a> {
     }
 }
 
-fn conflict() -> Error {
+pub(crate) fn conflict() -> Error {
     Error::new(
         1,
         "file_conflict",
@@ -36,6 +36,130 @@ pub(crate) fn result_entries(result: &Value) -> Result<Vec<Entry<'_>>> {
     data_tree::inventory(&result["entries"], true)
 }
 
+pub(crate) fn validate_observation(run: &Value) -> Result<()> {
+    let fields = [
+        "run_id",
+        "share",
+        "version_id",
+        "publisher",
+        "description",
+        "max_output_bytes",
+        "observation_revision",
+        "state",
+        "cancellation",
+        "accepted_at",
+        "started_at",
+        "finished_at",
+        "execution_budget",
+        "logs_closed",
+        "result",
+        "recovery",
+        "expires_at",
+    ];
+    let publisher = &run["publisher"];
+    let budget = &run["execution_budget"];
+    if !has_fields(run, &fields)
+        || !valid_run_metadata(run)
+        || !has_fields(publisher, &["user_id", "email"])
+        || !publisher["user_id"].as_str().is_some_and(local::uuid)
+        || !publisher["email"].as_str().is_some_and(|email| {
+            email.trim_matches([' ', '\t']) == email && crate::access::mailbox(email).is_ok()
+        })
+        || !run["description"]
+            .as_str()
+            .is_some_and(|text| text.chars().count() <= 4096)
+        || !run["max_output_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes <= data_tree::MAX_TOTAL)
+        || !run["observation_revision"]
+            .as_u64()
+            .is_some_and(|revision| revision <= 9_007_199_254_740_991)
+        || !matches!(
+            run["cancellation"].as_str(),
+            Some("none" | "requested" | "unsupported" | "confirmed" | "superseded")
+        )
+        || !["started_at", "finished_at"]
+            .iter()
+            .all(|field| nullable_timestamp(&run[*field]))
+        || !run["logs_closed"].is_boolean()
+        || (!budget.is_null()
+            && !(has_fields(budget, &["seconds", "deadline", "requested_at"])
+                && budget["seconds"]
+                    .as_u64()
+                    .is_some_and(|seconds| (1..=u64::from(u32::MAX)).contains(&seconds))
+                && nullable_timestamp(&budget["deadline"])
+                && nullable_timestamp(&budget["requested_at"])))
+    {
+        return Err(Error::local(
+            "The run observation is incompatible with the protocol",
+        ));
+    }
+    if !run["result"].is_null() {
+        result_entries(&run["result"]).map_err(|_| {
+            Error::new(
+                1,
+                "integrity_error",
+                "The finalized result inventory is invalid",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_run_summary(run: &Value) -> Result<()> {
+    let fields = [
+        "run_id",
+        "share",
+        "share_name",
+        "version_id",
+        "accepted_at",
+        "state",
+        "result_ready",
+        "recovery",
+        "expires_at",
+    ];
+    if !has_fields(run, &fields)
+        || !valid_run_metadata(run)
+        || !run["share_name"]
+            .as_str()
+            .is_some_and(|name| crate::publication::label(name).is_ok())
+        || !run["result_ready"].is_boolean()
+    {
+        return Err(Error::local(
+            "The service returned invalid retained run metadata",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_run_metadata(run: &Value) -> bool {
+    let recovery = &run["recovery"];
+    ["run_id", "version_id"]
+        .iter()
+        .all(|field| run[*field].as_str().is_some_and(local::uuid))
+        && run["share"].as_str().is_some_and(local::share_ref)
+        && matches!(
+            run["state"].as_str(),
+            Some("queued" | "running" | "unknown" | "succeeded" | "failed" | "cancelled")
+        )
+        && valid_timestamp(&run["accepted_at"])
+        && nullable_timestamp(&run["expires_at"])
+        && (recovery.is_null()
+            || (has_fields(recovery, &["reason", "deadline", "closed_at"])
+                && matches!(
+                    recovery["reason"].as_str(),
+                    Some("worker_unavailable" | "execution_or_delivery")
+                )
+                && valid_timestamp(&recovery["deadline"])
+                && nullable_timestamp(&recovery["closed_at"])))
+}
+
+fn has_fields(value: &Value, fields: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == fields.len() && fields.iter().all(|field| object.contains_key(*field))
+    })
+}
+
 pub fn install(
     session: &Session,
     run: &Dir,
@@ -45,6 +169,42 @@ pub fn install(
     mut note_missing: impl FnMut(),
 ) -> Result<bool> {
     let manifest = result_entries(result)?;
+    let entries = select_entries(&manifest, selected)?;
+    let existing = open_outputs(run, deadline)?;
+    let retry = Retry::collection(deadline);
+    let present = preflight(existing.as_ref(), &entries, retry, &mut note_missing)?;
+    let was_matching = selected.is_some_and(|path| present.contains(path));
+    check_collection_deadline(deadline)?;
+    let outputs = run.ensure("outputs")?;
+    bound(run, &outputs, "", &outputs)?;
+    check_collection_deadline(deadline)?;
+    let scratch = run.ensure(".download")?;
+    install_entries(
+        run,
+        &outputs,
+        &entries,
+        &present,
+        retry,
+        note_missing,
+        |folder, parent, name, file| {
+            transfer::download(
+                |method, path| Ok(session.request(method, path)),
+                &scratch,
+                file,
+                folder,
+                name,
+                retry,
+                || bound(run, &outputs, parent, folder),
+            )
+        },
+    )?;
+    Ok(was_matching)
+}
+
+pub(crate) fn select_entries<'a, 'b>(
+    manifest: &'a [Entry<'b>],
+    selected: Option<&str>,
+) -> Result<Vec<&'a Entry<'b>>> {
     if let Some(path) = selected {
         local::portable(path)?;
         if !manifest
@@ -56,7 +216,7 @@ pub fn install(
             ));
         }
     }
-    let entries: Vec<_> = manifest
+    Ok(manifest
         .iter()
         .filter(|entry| {
             selected.is_none_or(|path| {
@@ -66,42 +226,37 @@ pub fn install(
                         .is_some_and(|rest| rest.starts_with('/'))
             })
         })
-        .collect();
-    let existing = open_outputs(run, deadline)?;
-    let present = preflight(existing.as_ref(), &entries, deadline, &mut note_missing)?;
-    check_collection_deadline(deadline)?;
-    let outputs = run.ensure("outputs")?;
-    bound(run, &outputs, "", &outputs)?;
-    check_collection_deadline(deadline)?;
-    let scratch = run.ensure(".download")?;
-    for entry in &entries {
-        check_collection_deadline(deadline)?;
+        .collect())
+}
+
+pub(crate) fn install_entries(
+    root: &Dir,
+    outputs: &Dir,
+    entries: &[&Entry<'_>],
+    present: &BTreeSet<&str>,
+    retry: Retry<'_>,
+    mut note_missing: impl FnMut(),
+    mut download: impl FnMut(&Dir, &str, &str, Blob<'_>) -> Result<()>,
+) -> Result<()> {
+    for entry in entries {
+        retry.check()?;
         let (parent, name) = split(entry.path);
-        let folder = directory_at(&outputs, parent)?;
+        let folder = directory_at(outputs, parent)?;
         if present.contains(entry.path) && folder.stat(name)?.is_none() {
             note_missing();
         }
         if let Some(file) = &entry.file {
-            transfer::download(
-                |method, path| Ok(session.request(method, path)),
-                &scratch,
-                blob(file),
-                &folder,
-                name,
-                transfer::Retry::collection(deadline),
-                || bound(run, &outputs, parent, &folder),
-            )?;
+            download(&folder, parent, name, blob(file))?;
         } else {
-            bound(run, &outputs, parent, &folder)?;
-            check_collection_deadline(deadline)?;
+            bound(root, outputs, parent, &folder)?;
+            retry.check()?;
             folder.ensure(name)?;
         }
     }
-    verify_tree(run, &outputs, &entries, deadline, note_missing)?;
-    Ok(selected.is_some_and(|path| present.contains(path)))
+    verify_tree(root, outputs, entries, retry, note_missing)
 }
 
-fn open_outputs(root: &Dir, deadline: Option<Instant>) -> Result<Option<Dir>> {
+pub(crate) fn open_outputs(root: &Dir, deadline: Option<Instant>) -> Result<Option<Dir>> {
     let names = root.names_checked(|| check_collection_deadline(deadline))?;
     if names
         .iter()
@@ -117,17 +272,17 @@ fn open_outputs(root: &Dir, deadline: Option<Instant>) -> Result<Option<Dir>> {
     Ok(Some(outputs))
 }
 
-fn preflight<'a>(
+pub(crate) fn preflight<'a>(
     outputs: Option<&Dir>,
     entries: &[&Entry<'a>],
-    deadline: Option<Instant>,
+    retry: Retry<'_>,
     mut note_missing: impl FnMut(),
 ) -> Result<BTreeSet<&'a str>> {
     let mut present = BTreeSet::new();
     if let Some(outputs) = outputs {
         let mut existing = BTreeMap::new();
         for entry in entries {
-            check_collection_deadline(deadline)?;
+            retry.check()?;
             let (parent, name) = split(entry.path);
             if !parent.is_empty() && !present.contains(parent) {
                 continue;
@@ -135,7 +290,7 @@ fn preflight<'a>(
             let folder = directory_at(outputs, parent).map_err(|_| conflict())?;
             if !existing.contains_key(parent) {
                 let mut names = BTreeMap::new();
-                for name in folder.names_checked(|| check_collection_deadline(deadline))? {
+                for name in folder.names_checked(|| retry.check().map(|_| ()))? {
                     if names.insert(local::folded(&name), name).is_some() {
                         return Err(conflict());
                     }
@@ -153,14 +308,15 @@ fn preflight<'a>(
                 continue;
             }
             if let Some(file) = &entry.file {
-                let matches = transfer::check_local_until(&folder, name, &blob(file), deadline)
-                    .map_err(|error| {
-                        if transfer::deadline_reached(&error) {
+                let matches = transfer::matches_local(&folder, name, &blob(file), retry).map_err(
+                    |error| {
+                        if error.status == 130 || transfer::deadline_reached(&error) {
                             error
                         } else {
                             conflict()
                         }
-                    })?;
+                    },
+                )?;
                 if !matches {
                     return Err(conflict());
                 }
@@ -179,19 +335,19 @@ fn verify_tree(
     root: &Dir,
     outputs: &Dir,
     entries: &[&Entry<'_>],
-    deadline: Option<Instant>,
+    retry: Retry<'_>,
     note_missing: impl FnMut(),
 ) -> Result<()> {
-    check_collection_deadline(deadline)?;
+    retry.check()?;
     bound(root, outputs, "", outputs)?;
-    if preflight(Some(outputs), entries, deadline, note_missing)?.len() != entries.len() {
+    if preflight(Some(outputs), entries, retry, note_missing)?.len() != entries.len() {
         return Err(conflict());
     }
-    check_collection_deadline(deadline)?;
+    retry.check()?;
     bound(root, outputs, "", outputs)
 }
 
-fn bound(root: &Dir, outputs: &Dir, parent: &str, folder: &Dir) -> Result<()> {
+pub(crate) fn bound(root: &Dir, outputs: &Dir, parent: &str, folder: &Dir) -> Result<()> {
     if !root.same_directory(&Dir::open(&root.path, false)?)?
         || !outputs.is_bound_to(root, "outputs")?
         || !root.same_mount_as(outputs)?
@@ -214,7 +370,7 @@ pub fn export(
     let entries = data_tree::inventory(&record["observation"]["result"]["entries"], true)?;
     let entries: Vec<_> = entries.iter().collect();
     let source = run.child("outputs")?;
-    verify_tree(run, &source, &entries, None, || {})?;
+    verify_tree(run, &source, &entries, Retry::default(), || {})?;
     let state = Dir::open(&session.state_dir, false)?;
     let destination = open_export(path, workspace, run, &state)?;
     let identity = destination.identity()?;
@@ -223,7 +379,7 @@ pub fn export(
     let _lock = locks.lock(&lock)?;
     let record_exists = existing_record(&destination, record)?;
     let existing = open_outputs(&destination, None)?;
-    preflight(existing.as_ref(), &entries, None, || {})?;
+    preflight(existing.as_ref(), &entries, Retry::default(), || {})?;
     let outputs = destination.ensure("outputs")?;
     bound(&destination, &outputs, "", &outputs)?;
     with_export_scratch(&destination, &locks, &lock, |scratch| {
@@ -258,7 +414,7 @@ pub fn export(
                 folder.sync()?;
             }
         }
-        verify_tree(&destination, &outputs, &entries, None, || {})?;
+        verify_tree(&destination, &outputs, &entries, Retry::default(), || {})?;
         if record_exists {
             if !existing_record(&destination, record)? {
                 return Err(conflict());
@@ -433,10 +589,14 @@ fn existing_record(root: &Dir, record: &Value) -> Result<bool> {
     Ok(true)
 }
 
-fn compatible(left: &Value, right: &Value) -> Result<bool> {
+pub(crate) fn compatible(left: &Value, right: &Value) -> Result<bool> {
     let lr = required_number(left, "observation_revision").map_err(|_| conflict())?;
     let rr = required_number(right, "observation_revision").map_err(|_| conflict())?;
-    if ![left, right].into_iter().all(valid_finalized_observation) {
+    if ![left, right].into_iter().all(|run| {
+        !run["result"].is_null()
+            && validate_observation(run).is_ok()
+            && valid_finalized_observation(run)
+    }) {
         return Ok(false);
     }
     if lr == rr {
@@ -447,36 +607,14 @@ fn compatible(left: &Value, right: &Value) -> Result<bool> {
     } else {
         (right, left)
     };
-    let fixed = [
-        "run_id",
-        "share",
-        "version_id",
-        "accepted_at",
-        "publisher",
-        "max_output_bytes",
-        "description",
-        "state",
-        "cancellation",
-        "result",
-    ];
-    let settled = ["started_at", "finished_at", "expires_at"];
-    let same_fields = older
-        .as_object()
-        .zip(newer.as_object())
-        .is_some_and(|(before, after)| before.keys().eq(after.keys()));
-    Ok(same_fields
-        && !older["result"].is_null()
-        && fixed.iter().all(|key| older[*key] == newer[*key])
-        && settled
-            .iter()
-            .all(|key| older[*key].is_null() || older[*key] == newer[*key])
-        && (older["logs_closed"] != true || newer["logs_closed"] == true)
-        && ["execution_budget", "recovery"]
-            .iter()
-            .all(|key| older[*key] == newer[*key]))
+    Ok(
+        (older["cancellation"] == newer["cancellation"] || migrated_cancellation(older, newer))
+            && older["execution_budget"] == newer["execution_budget"]
+            && observation_order(older, newer).is_ok(),
+    )
 }
 
-fn valid_finalized_observation(observation: &Value) -> bool {
+pub(crate) fn valid_finalized_observation(observation: &Value) -> bool {
     let Some(logs_closed) = observation["logs_closed"].as_bool() else {
         return false;
     };
@@ -507,9 +645,114 @@ fn valid_timestamp(value: &Value) -> bool {
         .is_some_and(|value| value.ends_with('Z') && OffsetDateTime::parse(value, &Rfc3339).is_ok())
 }
 
+fn nullable_timestamp(value: &Value) -> bool {
+    value.is_null() || valid_timestamp(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_retry_preserves_a_snapshot_with_legacy_cancellation_metadata() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let destination = parent.mkdir(&local::unique()).unwrap();
+        let original: Value =
+            serde_json::from_str(include_str!("../../../spec/verification/meter-run.json"))
+                .unwrap();
+        let mut results = Vec::new();
+        for recovery in [
+            Value::Null,
+            json!({"reason": "execution_or_delivery", "deadline": "2026-12-11T09:00:10Z",
+                   "closed_at": "2026-12-11T09:00:10Z"}),
+        ] {
+            let closed = !recovery.is_null();
+            let mut older = original.clone();
+            older["observation"]["recovery"] = recovery;
+            if closed {
+                older["observation"]["logs_closed"] = json!(false);
+            }
+            let saved = canonical(&older).unwrap();
+            destination.write_json("run.json", &older).unwrap();
+
+            let mut migrated = older.clone();
+            migrated["observation"]["cancellation"] = json!("unsupported");
+            let same_revision_rejected = match existing_record(&destination, &migrated) {
+                Err(error) => error.code == "file_conflict",
+                _ => false,
+            };
+            migrated["observation"]["observation_revision"] = json!(5);
+            if closed {
+                let mut late_log_closure = migrated.clone();
+                late_log_closure["observation"]["logs_closed"] = json!(true);
+                assert_eq!(
+                    existing_record(&destination, &late_log_closure)
+                        .unwrap_err()
+                        .code,
+                    "file_conflict"
+                );
+            }
+            let migration_accepted = existing_record(&destination, &migrated).unwrap_or(false);
+            let mut rewritten = migrated.clone();
+            rewritten["observation"]["result"]["complete"] = json!(false);
+            let changed_result_rejected = match existing_record(&destination, &rewritten) {
+                Err(error) => error.code == "file_conflict",
+                _ => false,
+            };
+            let snapshot_preserved = destination
+                .read("run.json", data_tree::MAX_RUN_JSON_BYTES)
+                .unwrap()
+                == saved;
+            results.push((
+                same_revision_rejected,
+                migration_accepted,
+                changed_result_rejected,
+                snapshot_preserved,
+            ));
+        }
+        std::fs::remove_dir_all(&destination.path).unwrap();
+        assert_eq!(results, [(true, true, true, true); 2]);
+    }
+
+    #[test]
+    fn export_rejects_rewritten_final_cancellation_and_budget() {
+        let record: Value =
+            serde_json::from_str(include_str!("../../../spec/verification/meter-run.json"))
+                .unwrap();
+        let mut newer = record["observation"].clone();
+        let mut older = newer.clone();
+        older["logs_closed"] = json!(false);
+        older["expires_at"] = Value::Null;
+        newer["observation_revision"] = json!(6);
+        assert!(compatible(&older, &newer).unwrap());
+
+        let mut accepted_changes = Vec::new();
+        for (old, new) in [
+            ("superseded", "none"),
+            ("none", "superseded"),
+            ("unsupported", "none"),
+            ("unsupported", "superseded"),
+            ("superseded", "unsupported"),
+        ] {
+            older["cancellation"] = json!(old);
+            newer["cancellation"] = json!(new);
+            if compatible(&older, &newer).unwrap() {
+                accepted_changes.push((old, new));
+            }
+        }
+        older["cancellation"] = json!("none");
+        newer["cancellation"] = json!("unsupported");
+        assert!(compatible(&older, &newer).unwrap());
+        newer["cancellation"] = json!("none");
+        older["execution_budget"] = json!({"seconds": 120, "deadline": null, "requested_at": null});
+        newer["execution_budget"] =
+            json!({"seconds": 120, "deadline": "2026-12-11T09:02:07Z", "requested_at": null});
+        assert_eq!(
+            (accepted_changes, compatible(&older, &newer).unwrap()),
+            (vec![], false)
+        );
+    }
 
     #[test]
     fn export_retry_removes_only_the_recorded_scratch() {
@@ -577,7 +820,12 @@ mod tests {
             path: "empty",
             file: None,
         };
-        let result = preflight(Some(&outputs), &[&directory], Some(Instant::now()), || {});
+        let result = preflight(
+            Some(&outputs),
+            &[&directory],
+            Retry::collection(Some(Instant::now())),
+            || {},
+        );
         std::fs::remove_dir_all(&outputs.path).unwrap();
         assert!(transfer::deadline_reached(&result.unwrap_err()));
     }
@@ -602,9 +850,12 @@ mod tests {
             }),
         };
         let mut missing = false;
-        let result = preflight(Some(&outputs), &[&directory, &report], None, || {
-            missing = true
-        });
+        let result = preflight(
+            Some(&outputs),
+            &[&directory, &report],
+            Retry::default(),
+            || missing = true,
+        );
         std::fs::remove_dir_all(&outputs.path).unwrap();
         assert!(missing);
         assert_eq!(result.unwrap_err().code, "file_conflict");

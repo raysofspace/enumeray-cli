@@ -16,7 +16,9 @@ use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 use std::{env, fs};
 
@@ -247,6 +249,7 @@ impl Transport {
             worker: None,
             authority: None,
             collection_deadline: None,
+            stopped: None,
             user: None,
         }
     }
@@ -258,6 +261,7 @@ impl Transport {
             worker: None,
             authority: None,
             collection_deadline: None,
+            stopped: None,
             user: Some(user),
         }
     }
@@ -269,6 +273,7 @@ pub struct Request {
     worker: Option<TransferAuthority>,
     authority: Option<Validity>,
     collection_deadline: Option<Instant>,
+    stopped: Option<Arc<AtomicBool>>,
     user: Option<Arc<Active>>,
 }
 
@@ -324,6 +329,11 @@ impl Request {
         self
     }
 
+    pub(crate) fn interruptible(mut self, stopped: &Arc<AtomicBool>) -> Self {
+        self.stopped = Some(Arc::clone(stopped));
+        self
+    }
+
     fn send_response(self) -> Result<Response> {
         let collection = self.collection_deadline;
         let send = |builder: reqwest::blocking::RequestBuilder| {
@@ -374,7 +384,8 @@ impl Request {
             return Ok(response);
         }
         if let Some(user) = self.user {
-            let stopped = AtomicBool::new(false);
+            let active = AtomicBool::new(false);
+            let stopped = self.stopped.as_deref().unwrap_or(&active);
             let auth_deadline = || match collection {
                 Some(end) => Deadline::Monotonic(end.min(Instant::now() + REQUEST_TIMEOUT)),
                 None => Deadline::Authority(
@@ -384,7 +395,7 @@ impl Request {
             };
             let deadline = auth_deadline();
             let access = user
-                .bearer(None, deadline, &stopped)
+                .bearer(None, deadline, stopped)
                 .map_err(Error::before_operation)?;
             let first = self.builder.try_clone().ok_or_else(Error::network)?;
             deadline.remaining()?;
@@ -395,7 +406,7 @@ impl Request {
                 // A healthy bulk request can outlast the first authorization attempt's cap.
                 let deadline = if bulk { auth_deadline() } else { deadline };
                 let renewed = user
-                    .bearer(Some(&access), deadline, &stopped)
+                    .bearer(Some(&access), deadline, stopped)
                     .map_err(Error::before_operation)?;
                 deadline.remaining()?;
                 return send(self.builder.bearer_auth(renewed));
@@ -434,9 +445,18 @@ impl Request {
         let deadline = self.collection_deadline;
         let transport = self.bulk.clone();
         let worker = self.worker.clone();
+        let stopped = self.stopped.clone();
         let response = self.send_authorized(
             true,
-            |request| transport.send(request, bytes.clone(), deadline, worker.clone()),
+            |request| {
+                transport.send(
+                    request,
+                    bytes.clone(),
+                    deadline,
+                    worker.clone(),
+                    stopped.clone(),
+                )
+            },
             BulkResponse::status,
         );
         check_collection_deadline(deadline)?;
@@ -500,17 +520,81 @@ pub(crate) fn collection_remaining(deadline: Instant) -> Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
-        .ok_or_else(|| {
-            Error::new(
-                3,
-                "collection_deadline",
-                "The collection wait budget has expired",
-            )
-        })
+        .ok_or_else(collection_expired)
+}
+
+pub(crate) fn collection_expired() -> Error {
+    Error::new(
+        3,
+        "collection_deadline",
+        "The collection wait budget has expired",
+    )
 }
 
 pub(crate) fn check_collection_deadline(deadline: Option<Instant>) -> Result<()> {
     deadline.map(collection_remaining).transpose().map(|_| ())
+}
+
+pub(crate) struct InterruptibleRequest<T> {
+    stopped: Arc<AtomicBool>,
+    requests: mpsc::SyncSender<T>,
+    replies: mpsc::Receiver<Result<Value>>,
+    message: &'static str,
+}
+
+impl<T: Send + 'static> InterruptibleRequest<T> {
+    pub(crate) fn open(
+        message: &'static str,
+        perform: impl Fn(T, &AtomicBool) -> Result<Value> + Send + 'static,
+    ) -> Result<Self> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopped))?;
+        let background = Arc::clone(&stopped);
+        let (requests, next) = mpsc::sync_channel(1);
+        let (send, replies) = mpsc::sync_channel(1);
+        // The HTTPS thread never owns local records or command output.
+        thread::Builder::new().spawn(move || {
+            while let Ok(request) = next.recv() {
+                if send.send(perform(request, &background)).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            stopped,
+            requests,
+            replies,
+            message,
+        })
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        check_interrupt(&self.stopped, self.message)
+    }
+
+    pub(crate) fn request(&self, request: T) -> Result<Value> {
+        self.check()?;
+        self.requests.send(request).map_err(|_| Error::network())?;
+        loop {
+            self.check()?;
+            match self.replies.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => {
+                    self.check()?;
+                    return result;
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::network()),
+            }
+        }
+    }
+}
+
+pub(crate) fn check_interrupt(stopped: &AtomicBool, message: &'static str) -> Result<()> {
+    if stopped.load(Ordering::Acquire) {
+        Err(Error::new(130, "interrupted", message))
+    } else {
+        Ok(())
+    }
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
@@ -601,6 +685,7 @@ mod tests {
                 worker: Some(worker.clone()),
                 authority: None,
                 collection_deadline: None,
+                stopped: None,
                 user: None,
             }
             .lease("original-lease")
@@ -694,6 +779,7 @@ mod tests {
                 worker: None,
                 authority: None,
                 collection_deadline: None,
+                stopped: None,
                 user: None,
             };
             let result = request

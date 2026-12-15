@@ -5,9 +5,12 @@ mod collection;
 mod data_tree;
 mod input;
 mod local;
+mod logging;
 mod net;
 mod parameters;
 mod publication;
+mod recovery;
+mod retained;
 mod sharing;
 mod submission;
 mod transfer;
@@ -17,6 +20,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,19 +32,35 @@ const HELP: &str = "enumeray [--json] [-C DIR] <command>
 Development build, API major 2.
 
   auth login|status|logout   Manage the active account
-  share [PATH] [--name NAME] [--with EMAIL] [--max-input-bytes BYTES|default]
+  share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT] [--max-queued LIMIT|unlimited]
+                             [--max-input-bytes BYTES|default]
+                             [--max-output-bytes BYTES|default]
                              Publish and serve a local program
   shares                     List accessible published shares
   describe SHARE             Show a published share's contract
   init SHARE [PATH]          Prepare a recipient workspace
-  submit [SHARE] [--invite-file PATH] [--inputs DIR] [--set KEY=JSON] [--wait]
+  submit [SHARE] [--name NAME] [--invite-file PATH] [--inputs DIR] [--set KEY=JSON] [--wait]
                              Submit to a published share
   submit [SHARE] --validate-only [--inputs DIR] [--set KEY=JSON] [--expect-version ID]
                              Check inputs and report effective parameters
   submit --resume RUN [--wait]
                              Resume the saved request and input transfers
-  collect RUN [--wait] [--output DIR | --file PATH]
+  runs                       List your retained service runs
+  status [RUN] [--watch | --outputs]
+                             List, watch or inspect local runs
+  status --run-id RUN_ID --outputs
+                             Inspect a retained service run's output inventory
+  logs [RUN] [--follow] [--stream stdout|stderr|all]
+                             Read retained logs for a workspace run
+  logs --run-id RUN_ID [--follow] [--stream stdout|stderr|all]
+                             Read retained logs by service run ID
+  cancel [RUN] [--wait]      Request cancellation of an accepted workspace run
+  cancel --run-id RUN_ID [--wait]
+                             Request cancellation by service run ID
+  collect [RUN] [--wait] [--output DIR | --file PATH]
                              Verify and save a workspace run's results
+  collect --run-id RUN_ID [--output DIR] [--file PATH] [--wait]
+                             Recover retained results from the service
   access invite SHARE EMAIL  Create a private invitation file
   access list SHARE          List invitations and grants
   access accept --invite-file PATH
@@ -54,6 +74,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub struct Error {
     status: u8,
+    http_status: Option<u16>,
     code: String,
     message: Cow<'static, str>,
     local_io_failure: bool,
@@ -68,6 +89,7 @@ impl Error {
     fn new(status: u8, code: &str, message: &'static str) -> Self {
         Self {
             status,
+            http_status: None,
             code: code.to_owned(),
             message: Cow::Borrowed(message),
             local_io_failure: false,
@@ -147,7 +169,10 @@ impl Error {
             "share_offline",
             "version_changed",
             "run_expired",
+            "recovery_closed",
             "queue_full",
+            "cancellation_unsupported",
+            "invalid_transition",
             "invalid_request",
             "invalid_input",
             "stale_revision",
@@ -157,6 +182,7 @@ impl Error {
             "upload_expired",
             "blob_expired",
             "blob_conflict",
+            "log_conflict",
             "digest_mismatch",
             "part_conflict",
             "parts_missing",
@@ -174,6 +200,14 @@ impl Error {
             .filter(|code| accepted.contains(code))
             .unwrap_or("service_error");
         let mut error = Self::new(1, code, message);
+        error.http_status = Some(status);
+        if code == "cancellation_unsupported" {
+            error.message = "The assigned job does not support cancellation".into();
+        }
+        if code == "recovery_closed" {
+            error.message =
+                "Recovery closed. Committed data remains available until expiry.".into();
+        }
         let service_message = object["message"].as_str().unwrap_or_default();
         if code == "limit_exceeded"
             && let Some(measurement) = service_message.strip_prefix("Input inventory has ")
@@ -314,6 +348,27 @@ impl fmt::Display for Error {
                     write!(out, ". Found {size} bytes with a limit of {ceiling} bytes.")?;
                 }
             }
+            "success_required" => {
+                let observation = &self.details["observation"];
+                if let Some(message) = submission::empty_result_outage_message(observation) {
+                    write!(out, "\n  {message}")?;
+                }
+                if let (Some(state), Some(path)) =
+                    (observation["state"].as_str(), self.details["path"].as_str())
+                {
+                    let completeness = if observation["result"]["complete"] == true {
+                        "complete"
+                    } else {
+                        "incomplete"
+                    };
+                    write!(
+                        out,
+                        "\n  Execution {}, result {completeness} at {}",
+                        terminal_line(state),
+                        terminal_line(path)
+                    )?;
+                }
+            }
             "release_unavailable" => {
                 if let Some(version) = self.details["version_id"].as_str() {
                     write!(out, " Active version {version}.")?;
@@ -383,7 +438,10 @@ impl Output {
     }
 
     pub fn emit(&self, event: &str, data: Value) -> Result<()> {
-        let mut stdout = io::stdout().lock();
+        self.emit_to(io::stdout().lock(), event, data)
+    }
+
+    fn emit_to(&self, mut stdout: impl Write, event: &str, data: Value) -> Result<()> {
         if self.json {
             serde_json::to_writer(
                 &mut stdout,
@@ -401,8 +459,16 @@ impl Output {
                         terminal_line(data["name"].as_str().unwrap_or("")),
                         data["version_id"].as_str().unwrap_or("")
                     )?;
+                    if let Some(limit) = data["max_queued"].as_u64() {
+                        writeln!(stdout, "Waiting runs allowed {limit}")?;
+                    } else {
+                        writeln!(stdout, "Waiting runs unlimited")?;
+                    }
                     if let Some(bytes) = data["max_input_bytes"].as_u64() {
                         writeln!(stdout, "Input file bytes allowed per run {bytes}")?;
+                    }
+                    if let Some(bytes) = data["max_output_bytes"].as_u64() {
+                        writeln!(stdout, "Output file bytes allowed per run {bytes}")?;
                     }
                 }
                 "result" if self.command == "help" => writeln!(stdout, "{HELP}")?,
@@ -460,13 +526,63 @@ impl Output {
                         }
                     }
                 }
-                "result" | "pending" => writeln!(
-                    stdout,
-                    "{} {} ({})",
-                    data["local_id"].as_str().unwrap_or(""),
-                    data["path"].as_str().unwrap_or(""),
-                    data["collection"].as_str().unwrap_or("accepted")
-                )?,
+                "result" if self.command == "runs" => retained::render_list(&mut stdout, &data)?,
+                "result" if self.command == "status" && data["run_id"].is_string() => {
+                    retained::render_status(&mut stdout, &data)?;
+                }
+                "result" | "status" if self.command == "status" => {
+                    submission::render_status(&mut stdout, &data, false)?;
+                }
+                "result" if self.command == "cancel" => {
+                    let id = if data["run_id"].is_string() {
+                        local::required_id(&data, "run_id")?
+                    } else {
+                        local::required_string(&data, "local_id")?
+                    };
+                    let observation = &data["observation"];
+                    let state = local::required_string(observation, "state")?;
+                    let cancellation = local::required_string(observation, "cancellation")?;
+                    writeln!(
+                        stdout,
+                        "{id} execution {state}, cancellation {cancellation}"
+                    )?;
+                }
+                "result" | "pending" if self.command == "submit" && data["receipt"].is_object() => {
+                    let id = local::required_string(&data, "local_id")?;
+                    let path = terminal_line(local::required_string(&data, "path")?);
+                    let state = data["collection"].as_str().unwrap_or("accepted");
+                    writeln!(stdout, "{id} {path} ({state})")?;
+                    if let Some(alias) = data["alias"].as_str() {
+                        writeln!(stdout, "Alias {alias}")?;
+                    }
+                    let receipt = &data["receipt"];
+                    let run = local::required_id(receipt, "run_id")?;
+                    let version = local::required_id(receipt, "version_id")?;
+                    writeln!(stdout, "Service run {run}, version {version}")?;
+                    if let Some(message) =
+                        submission::empty_result_outage_message(&data["observation"])
+                    {
+                        writeln!(stdout, "  {message}")?;
+                    }
+                }
+                "result" | "pending" if self.command == "collect" && data["run_id"].is_string() => {
+                    recovery::render(&mut stdout, &data)?;
+                }
+                "result" | "pending" => {
+                    writeln!(
+                        stdout,
+                        "{} {} ({})",
+                        data["local_id"].as_str().unwrap_or(""),
+                        data["path"].as_str().unwrap_or(""),
+                        data["collection"].as_str().unwrap_or("accepted")
+                    )?;
+                    if self.command == "collect"
+                        && let Some(message) =
+                            submission::empty_result_outage_message(&data["observation"])
+                    {
+                        writeln!(stdout, "  {message}")?;
+                    }
+                }
                 "interrupted" => {}
                 _ => {}
             }
@@ -504,7 +620,7 @@ enum Command {
         path: PathBuf,
         name: Option<String>,
         invite: Option<String>,
-        max_input_bytes: Option<Option<u64>>,
+        limits: sharing::Limits,
     },
     Shares,
     Describe(String),
@@ -523,7 +639,27 @@ enum Command {
         path: PathBuf,
     },
     Submit(submission::Options),
+    Runs,
+    RetainedStatus(String),
+    Status(submission::Status),
+    Logs {
+        selector: Option<String>,
+        options: logging::Options,
+    },
+    RetainedLogs {
+        run_id: String,
+        options: logging::Options,
+    },
+    Cancel {
+        selector: Option<String>,
+        wait: bool,
+    },
+    RetainedCancel {
+        run_id: String,
+        wait: bool,
+    },
     Collect(submission::Collect),
+    RetainedCollect(String, submission::Collect),
 }
 
 struct Arguments {
@@ -567,6 +703,10 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
                         | "access"
                         | "init"
                         | "submit"
+                        | "runs"
+                        | "status"
+                        | "logs"
+                        | "cancel"
                         | "collect"
                 )
             ) && help_flag(flag) =>
@@ -617,17 +757,54 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
             }
         }
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
+        [verb, rest @ ..] if *verb == "runs" && positional(rest).is_empty() => Command::Runs,
+        [verb, rest @ ..] if *verb == "status" => parse_status(rest)?,
+        [verb, rest @ ..] if *verb == "logs" => parse_logs(rest)?,
+        [verb, rest @ ..] if *verb == "cancel" => {
+            let (mut selector, mut wait, mut literal) = (None, false, false);
+            let mut run_id = None;
+            let mut arguments = rest.iter();
+            while let Some(argument) = arguments.next() {
+                if !literal && run_id_option(argument, &mut arguments, &mut run_id)? {
+                    continue;
+                }
+                match argument.to_str() {
+                    Some("--") if !literal => literal = true,
+                    Some("--wait") if !literal && !wait => wait = true,
+                    Some(run) if selector.is_none() && submission::is_selector(run) => {
+                        selector = Some(run.to_owned());
+                    }
+                    _ => return Err(Error::usage()),
+                }
+            }
+            match run_id {
+                Some(run_id) if selector.is_none() => Command::RetainedCancel { run_id, wait },
+                Some(_) => return Err(Error::usage()),
+                None => Command::Cancel { selector, wait },
+            }
+        }
         [verb, rest @ ..] if *verb == "collect" => {
             let mut options = submission::Collect {
-                selector: String::new(),
+                selector: None,
                 wait: false,
                 file: None,
                 output: None,
             };
+            let mut run_id = None;
             let mut literal = false;
             let mut arguments = rest.iter();
             while let Some(argument) = arguments.next() {
                 if !literal {
+                    if let Some(id) = value_option(argument, "--run-id", &mut arguments)? {
+                        let id = id
+                            .to_str()
+                            .filter(|id| local::uuid(id))
+                            .ok_or_else(Error::usage)?;
+                        if run_id.replace(id.to_owned()).is_some() {
+                            return Err(Error::usage());
+                        }
+                        continue;
+                    }
                     if let Some(path) = path_option(argument, "--output", &mut arguments)? {
                         if options.output.replace(path.into()).is_some() {
                             return Err(Error::usage());
@@ -646,16 +823,19 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
                 match argument.to_str() {
                     Some("--") if !literal => literal = true,
                     Some("--wait") if !literal && !options.wait => options.wait = true,
-                    Some(run) if options.selector.is_empty() && submission::is_selector(run) => {
-                        options.selector = run.to_owned()
+                    Some(run) if options.selector.is_none() && submission::is_selector(run) => {
+                        options.selector = Some(run.to_owned())
                     }
                     _ => return Err(Error::usage()),
                 }
             }
-            if options.selector.is_empty() || (options.output.is_some() && options.file.is_some()) {
-                return Err(Error::usage());
+            match run_id {
+                Some(id) if options.selector.is_none() => Command::RetainedCollect(id, options),
+                None if options.output.is_none() || options.file.is_none() => {
+                    Command::Collect(options)
+                }
+                _ => return Err(Error::usage()),
             }
-            Command::Collect(options)
         }
 
         _ => return Err(Error::usage()),
@@ -681,6 +861,16 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
             }
             if let Some(path) = path_option(argument, "--invite-file", &mut rest)? {
                 if options.invite_file.replace(path.into()).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(name) = value_option(argument, "--name", &mut rest)? {
+                let alias = name
+                    .to_str()
+                    .filter(|name| submission::is_selector(name))
+                    .ok_or_else(Error::usage)?;
+                if options.alias.replace(alias.to_owned()).is_some() {
                     return Err(Error::usage());
                 }
                 continue;
@@ -747,9 +937,11 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
         }
     }
     if (!options.wait.enabled && (options.wait.timeout.is_some() || options.wait.require_success))
-        || (options.validate_only && (options.wait.enabled || options.invite_file.is_some()))
+        || (options.validate_only
+            && (options.wait.enabled || options.invite_file.is_some() || options.alias.is_some()))
         || (options.resume.is_some()
             && (options.share.is_some()
+                || options.alias.is_some()
                 || options.invite_file.is_some()
                 || options.input_root.is_some()
                 || options.expected_version.is_some()
@@ -759,6 +951,111 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
         return Err(Error::usage());
     }
     Ok(options)
+}
+
+fn parse_status(args: &[&OsStr]) -> Result<Command> {
+    use submission::StatusMode;
+
+    let mut options = submission::Status::default();
+    let mut run_id = None;
+    let mut literal = false;
+    let mut arguments = args.iter();
+    while let Some(argument) = arguments.next() {
+        if !literal && run_id_option(argument, &mut arguments, &mut run_id)? {
+            continue;
+        }
+        match argument.to_str() {
+            Some("--") if !literal => literal = true,
+            Some("--watch") if !literal && options.mode == StatusMode::Summary => {
+                options.mode = StatusMode::Watch;
+            }
+            Some("--outputs") if !literal && options.mode == StatusMode::Summary => {
+                options.mode = StatusMode::Outputs;
+            }
+            Some(run) if options.selector.is_none() && submission::is_selector(run) => {
+                options.selector = Some(run.to_owned());
+            }
+            _ => return Err(Error::usage()),
+        }
+    }
+    match run_id {
+        Some(id) if options.selector.is_none() && options.mode == StatusMode::Outputs => {
+            Ok(Command::RetainedStatus(id))
+        }
+        Some(_) => Err(Error::usage()),
+        None => Ok(Command::Status(options)),
+    }
+}
+
+fn parse_logs(args: &[&OsStr]) -> Result<Command> {
+    use logging::{Filter, Stream};
+    let mut rest = args.iter();
+    let mut selector = None;
+    let mut run_id = None;
+    let mut filter = None;
+    let mut follow = false;
+    let mut literal = false;
+    while let Some(argument) = rest.next() {
+        if !literal {
+            if *argument == "--" {
+                literal = true;
+                continue;
+            }
+            if run_id_option(argument, &mut rest, &mut run_id)? {
+                continue;
+            }
+            if *argument == "--follow" && !follow {
+                follow = true;
+                continue;
+            }
+            if let Some(value) = value_option(argument, "--stream", &mut rest)? {
+                let stream = match value.to_str() {
+                    Some("all") => Filter::All,
+                    Some("stdout") => Filter::Only(Stream::Stdout),
+                    Some("stderr") => Filter::Only(Stream::Stderr),
+                    _ => return Err(Error::usage()),
+                };
+                if filter.replace(stream).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+        }
+        let run = argument
+            .to_str()
+            .filter(|value| submission::is_selector(value))
+            .ok_or_else(Error::usage)?;
+        if selector.replace(run.to_owned()).is_some() {
+            return Err(Error::usage());
+        }
+    }
+    let options = logging::Options {
+        filter: filter.unwrap_or_default(),
+        follow,
+    };
+    match run_id {
+        Some(run_id) if selector.is_none() => Ok(Command::RetainedLogs { run_id, options }),
+        Some(_) => Err(Error::usage()),
+        None => Ok(Command::Logs { selector, options }),
+    }
+}
+
+fn run_id_option<'a>(
+    argument: &'a OsStr,
+    rest: &mut std::slice::Iter<'a, &'a OsStr>,
+    run_id: &mut Option<String>,
+) -> Result<bool> {
+    let Some(value) = value_option(argument, "--run-id", rest)? else {
+        return Ok(false);
+    };
+    let id = value
+        .to_str()
+        .filter(|value| local::uuid(value))
+        .ok_or_else(Error::usage)?;
+    if run_id.replace(id.to_owned()).is_some() {
+        return Err(Error::usage());
+    }
+    Ok(true)
 }
 
 fn help_flag(value: &OsStr) -> bool {
@@ -819,12 +1116,27 @@ fn path_option<'a>(
     Ok(path)
 }
 
+fn share_byte_limit(value: &OsStr, diagnostic: &'static str) -> Result<Option<u64>> {
+    let value = value.to_str().ok_or_else(Error::usage)?;
+    if value == "default" {
+        return Ok(None);
+    }
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|limit| {
+            *limit <= data_tree::MAX_TOTAL && value.bytes().all(|byte| byte.is_ascii_digit())
+        })
+        .map(Some)
+        .ok_or_else(|| Error::invalid(diagnostic))
+}
+
 fn parse_share(args: &[&OsStr]) -> Result<Command> {
     let mut rest = args.iter();
     let mut path = None;
     let mut name = None;
     let mut invite = None;
-    let mut max_input_bytes = None;
+    let mut limits = sharing::Limits::default();
     let mut literal = false;
     while let Some(arg) = rest.next() {
         if !literal {
@@ -845,27 +1157,57 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
                 }
                 continue;
             }
-            if let Some(value) = value_option(arg, "--max-input-bytes", &mut rest)? {
+            if let Some(value) = value_option(arg, "--max-parallel", &mut rest)? {
+                let count = value
+                    .to_str()
+                    .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
+                    .and_then(|text| text.parse::<NonZeroU32>().ok())
+                    .ok_or_else(|| {
+                        Error::invalid("Expected --max-parallel from 1 to 4294967295")
+                    })?;
+                if limits.parallel.replace(count).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(value) = value_option(arg, "--max-queued", &mut rest)? {
                 let value = value.to_str().ok_or_else(Error::usage)?;
-                let limit = if value == "default" {
+                let limit = if value == "unlimited" {
                     None
                 } else {
                     Some(
                         value
-                            .parse::<u64>()
+                            .parse::<NonZeroU32>()
                             .ok()
-                            .filter(|limit| {
-                                *limit <= data_tree::MAX_TOTAL
-                                    && value.bytes().all(|byte| byte.is_ascii_digit())
-                            })
+                            .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
                             .ok_or_else(|| {
                                 Error::invalid(
-                                    "Expected --max-input-bytes from 0 to 1099511627776 or default",
+                                    "Expected --max-queued from 1 to 4294967295 or unlimited",
                                 )
                             })?,
                     )
                 };
-                if max_input_bytes.replace(limit).is_some() {
+                if limits.queued.replace(limit).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(value) = value_option(arg, "--max-input-bytes", &mut rest)? {
+                let limit = share_byte_limit(
+                    value,
+                    "Expected --max-input-bytes from 0 to 1099511627776 or default",
+                )?;
+                if limits.input_bytes.replace(limit).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(value) = value_option(arg, "--max-output-bytes", &mut rest)? {
+                let limit = share_byte_limit(
+                    value,
+                    "Expected --max-output-bytes from 0 to 1099511627776 or default",
+                )?;
+                if limits.output_bytes.replace(limit).is_some() {
                     return Err(Error::usage());
                 }
                 continue;
@@ -888,7 +1230,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
         path: path.unwrap_or_else(|| PathBuf::from(".")),
         name,
         invite,
-        max_input_bytes,
+        limits,
     })
 }
 
@@ -951,6 +1293,41 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             )?;
             return Ok(0);
         }
+        Command::RetainedCollect(run_id, options) => {
+            let base = local::resolve(
+                &env::current_dir()?,
+                args.root.as_deref().unwrap_or(Path::new(".")),
+            );
+            if args.root.is_some() && !std::fs::metadata(&base).is_ok_and(|entry| entry.is_dir()) {
+                return Err(Error::local("Could not access a safe local path"));
+            }
+            return recovery::collect(&net::load_session()?, &base, &run_id, options, output);
+        }
+        command @ (Command::Runs
+        | Command::RetainedStatus(_)
+        | Command::RetainedLogs { .. }
+        | Command::RetainedCancel { .. }) => {
+            if let Some(path) = &args.root {
+                let directory = local::resolve(&env::current_dir()?, path);
+                if !std::fs::metadata(directory).is_ok_and(|entry| entry.is_dir()) {
+                    return Err(Error::local("Could not access a safe local path"));
+                }
+            }
+            let session = net::load_session()?;
+            return match command {
+                Command::Runs => finite(output, retained::list(&session)),
+                Command::RetainedStatus(run_id) => {
+                    finite(output, retained::status(&session, &run_id))
+                }
+                Command::RetainedLogs { run_id, options } => {
+                    logging::read_retained(&session, &run_id, options, output)
+                }
+                Command::RetainedCancel { run_id, wait } => {
+                    finite(output, retained::cancel(&session, &run_id, wait))
+                }
+                _ => unreachable!(),
+            };
+        }
         _ => {}
     }
     let current = env::current_dir()?;
@@ -966,7 +1343,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             path,
             name,
             invite,
-            max_input_bytes,
+            limits,
         } => {
             let project = local::Dir::open(&local::resolve(&root.path, &path), false)?;
             sharing::serve(
@@ -974,7 +1351,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
                 &project,
                 name.as_deref(),
                 invite.as_deref(),
-                max_input_bytes,
+                limits,
                 output,
             )
         }
@@ -992,6 +1369,13 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             submission::init(&session, &local::resolve(&root.path, &path), &share, output)
         }
         Command::Submit(options) => submission::submit(&session, &root, options, output),
+        Command::Status(options) => submission::status(&session, &root, options, output),
+        Command::Logs { selector, options } => {
+            logging::read(&session, &root, selector.as_deref(), options, output)
+        }
+        Command::Cancel { selector, wait } => {
+            submission::cancel(&session, &root, selector.as_deref(), wait, output)
+        }
         Command::Collect(options) => submission::collect(&session, &root, options, output),
         _ => unreachable!(),
     }
@@ -1023,6 +1407,10 @@ fn invocation_command(values: &[OsString]) -> &'static str {
         Some("describe") => "describe",
         Some("init") => "init",
         Some("submit") => "submit",
+        Some("runs") => "runs",
+        Some("status") => "status",
+        Some("logs") => "logs",
+        Some("cancel") => "cancel",
         Some("collect") => "collect",
         Some("auth") => match words.next() {
             Some("login") => "auth login",
@@ -1087,7 +1475,11 @@ fn main() -> ExitCode {
             Command::Revoke { .. } => "access revoke",
             Command::Init { .. } => "init",
             Command::Submit(_) => "submit",
-            Command::Collect(_) => "collect",
+            Command::Runs => "runs",
+            Command::Status(_) | Command::RetainedStatus(_) => "status",
+            Command::Logs { .. } | Command::RetainedLogs { .. } => "logs",
+            Command::Cancel { .. } | Command::RetainedCancel { .. } => "cancel",
+            Command::Collect(_) | Command::RetainedCollect(_, _) => "collect",
         },
         Err(_) => invocation_command(&values),
     };
@@ -1114,6 +1506,103 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_worker_outage_appears_in_status_collection_and_waiting_submission() {
+        let mut run: Value =
+            serde_json::from_str(include_str!("../../../spec/verification/meter-run.json"))
+                .unwrap();
+        run["path"] = json!("/tmp/retained-outage-workspace/runs/r7k2a9c5x");
+        run["observation"]["started_at"] = Value::Null;
+        run["observation"]["state"] = json!("queued");
+        run["observation"]["recovery"] = json!({"reason": "worker_unavailable", "deadline": "2026-12-13T09:00:05Z", "closed_at": null});
+        run["observation"]["result"] = Value::Null;
+        run["observation"]["expires_at"] = Value::Null;
+        run["observation"]["finished_at"] = Value::Null;
+        run["observation"]["logs_closed"] = json!(false);
+        run["collection"] = json!("absent");
+        let open = json!({"runs": [&run]});
+
+        run["observation"]["state"] = json!("cancelled");
+        run["observation"]["cancellation"] = json!("confirmed");
+        run["observation"]["recovery"]["closed_at"] = json!("2026-12-13T09:00:06Z");
+        run["observation"]["finished_at"] = json!("2026-12-13T09:00:06Z");
+        run["observation"]["expires_at"] = json!("2026-12-18T09:00:06Z");
+        run["observation"]["logs_closed"] = json!(true);
+        run["observation"]["result"] = json!({"complete": false, "entries": []});
+        run["collection"] = json!("verified");
+        let closed = "Cancelled before launch because the pinned version stayed unavailable";
+        let waiting = "Waiting for the pinned version to become available on the worker";
+        let mut ordinary = run.clone();
+        ordinary["observation"]["recovery"]["reason"] = json!("execution_or_delivery");
+        let mut found = Vec::new();
+        for (command, event, data) in [
+            ("status", "status", open),
+            ("status", "result", json!({"runs": [&run]})),
+            ("collect", "result", run.clone()),
+            ("submit", "result", run.clone()),
+            ("collect", "result", ordinary),
+        ] {
+            let mut human = Vec::new();
+            Output {
+                command,
+                json: false,
+            }
+            .emit_to(&mut human, event, data.clone())
+            .unwrap();
+            let human = String::from_utf8(human).unwrap();
+            found.push((
+                human.matches(waiting).count(),
+                human.matches(closed).count(),
+            ));
+            let mut structured = Vec::new();
+            Output {
+                command,
+                json: true,
+            }
+            .emit_to(&mut structured, event, data.clone())
+            .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&structured).unwrap(),
+                json!({"command": command, "event": event, "data": data})
+            );
+        }
+        assert_eq!(found, [(1, 0), (0, 1), (0, 1), (0, 1), (0, 0)]);
+        let failure = Error::new(
+            1,
+            "success_required",
+            "The collected run did not succeed with a complete result",
+        )
+        .with_details(run);
+        let human_failure = failure.to_string();
+        assert!(human_failure.contains(closed));
+        assert!(human_failure.contains("Execution cancelled, result incomplete at /tmp/retained-outage-workspace/runs/r7k2a9c5x"));
+        assert_eq!(
+            failure.data()["message"],
+            "The collected run did not succeed with a complete result"
+        );
+        for execution in ["failed", "succeeded"] {
+            let data = json!({"path": "/tmp/workspace/runs/r123", "observation": {
+                "state": execution, "result": {"complete": false, "entries": []}
+            }});
+            let failure = Error::new(
+                1,
+                "success_required",
+                "The collected run did not succeed with a complete result",
+            )
+            .with_details(data.clone());
+            let human = failure.to_string();
+            assert!(human.contains(&format!(
+                "Execution {execution}, result incomplete at /tmp/workspace/runs/r123"
+            )));
+            assert!(!human.contains(closed));
+            assert_eq!(failure.data()["observation"], data["observation"]);
+            assert_eq!(
+                failure.data()["message"],
+                "The collected run did not succeed with a complete result"
+            );
+        }
+    }
 
     #[test]
     fn server_error_does_not_definitively_reject_the_operation() {

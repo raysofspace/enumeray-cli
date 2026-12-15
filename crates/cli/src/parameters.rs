@@ -42,7 +42,7 @@ pub fn valid_declaration(schema: &Value) -> bool {
         .all(|(name, spec)| valid_name(name) && valid_spec(spec))
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=64).contains(&bytes.len())
         && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
@@ -106,7 +106,7 @@ fn valid_spec(spec: &Value) -> bool {
         .is_none_or(|value| valid_value(spec, value))
 }
 
-fn number(value: &Value) -> Option<f64> {
+pub(crate) fn number(value: &Value) -> Option<f64> {
     value.as_f64().filter(|value| {
         value.is_finite() && (value.fract() != 0.0 || value.abs() <= MAX_SAFE_INTEGER)
     })
