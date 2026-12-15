@@ -1,7 +1,7 @@
 use crate::data_tree::{self, Entry, Fingerprint, directory_at, split};
 use crate::local::{self, Dir, canonical, required_number};
 use crate::net::{Session, check_collection_deadline};
-use crate::submission::{copy_hashed, observation_order};
+use crate::submission::{copy_hashed, migrated_cancellation, observation_order};
 use crate::transfer::{self, Blob, Retry};
 use crate::{Error, Result};
 use rustix::fs::{FileType, Mode};
@@ -607,7 +607,11 @@ pub(crate) fn compatible(left: &Value, right: &Value) -> Result<bool> {
     } else {
         (right, left)
     };
-    Ok(observation_order(older, newer).is_ok())
+    Ok(
+        (older["cancellation"] == newer["cancellation"] || migrated_cancellation(older, newer))
+            && older["execution_budget"] == newer["execution_budget"]
+            && observation_order(older, newer).is_ok(),
+    )
 }
 
 pub(crate) fn valid_finalized_observation(observation: &Value) -> bool {
@@ -709,6 +713,45 @@ mod tests {
         }
         std::fs::remove_dir_all(&destination.path).unwrap();
         assert_eq!(results, [(true, true, true, true); 2]);
+    }
+
+    #[test]
+    fn export_rejects_rewritten_final_cancellation_and_budget() {
+        let record: Value =
+            serde_json::from_str(include_str!("../../../spec/verification/meter-run.json"))
+                .unwrap();
+        let mut newer = record["observation"].clone();
+        let mut older = newer.clone();
+        older["logs_closed"] = json!(false);
+        older["expires_at"] = Value::Null;
+        newer["observation_revision"] = json!(6);
+        assert!(compatible(&older, &newer).unwrap());
+
+        let mut accepted_changes = Vec::new();
+        for (old, new) in [
+            ("superseded", "none"),
+            ("none", "superseded"),
+            ("unsupported", "none"),
+            ("unsupported", "superseded"),
+            ("superseded", "unsupported"),
+        ] {
+            older["cancellation"] = json!(old);
+            newer["cancellation"] = json!(new);
+            if compatible(&older, &newer).unwrap() {
+                accepted_changes.push((old, new));
+            }
+        }
+        older["cancellation"] = json!("none");
+        newer["cancellation"] = json!("unsupported");
+        assert!(compatible(&older, &newer).unwrap());
+        newer["cancellation"] = json!("none");
+        older["execution_budget"] = json!({"seconds": 120, "deadline": null, "requested_at": null});
+        newer["execution_budget"] =
+            json!({"seconds": 120, "deadline": "2026-12-11T09:02:07Z", "requested_at": null});
+        assert_eq!(
+            (accepted_changes, compatible(&older, &newer).unwrap()),
+            (vec![], false)
+        );
     }
 
     #[test]

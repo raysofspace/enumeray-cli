@@ -1577,11 +1577,14 @@ pub(crate) fn observation_order(previous: &Value, observation: &Value) -> Result
     Ok(Ordering::Greater)
 }
 
+pub(crate) fn migrated_cancellation(previous: &Value, observation: &Value) -> bool {
+    // Migration 0010 fills in the disposition for retained uncancellable runs.
+    previous["cancellation"] == "none" && observation["cancellation"] == "unsupported"
+}
+
 fn closed_run_cancellation_correction(previous: &Value, observation: &Value) -> bool {
-    // Migration 0010 corrects legacy cancellation metadata on retained runs,
-    // including closed runs whose execution and delivery evidence stays fixed.
-    previous["cancellation"] == "none"
-        && observation["cancellation"] == "unsupported"
+    // Closed runs may acquire the migrated disposition while their evidence stays fixed.
+    migrated_cancellation(previous, observation)
         && previous
             .as_object()
             .zip(observation.as_object())
