@@ -548,7 +548,7 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
             let assignment = match worker.inspect(&format!("/worker/assignments/{id}")) {
                 Err(error)
                     if error.code == "run_expired"
-                        && settled_local_execution(&directory, &journal, &id)? =>
+                        && settled_local_execution(&directory, &journal, &id, &worker.lease)? =>
                 {
                     continue;
                 }
@@ -586,16 +586,25 @@ fn execution_terminal(state: &Value) -> bool {
     matches!(state.as_str(), Some("succeeded" | "failed" | "cancelled"))
 }
 
-fn settled_local_execution(job: &Dir, assignment: &Value, id: &str) -> Result<bool> {
-    if job.stat("launch.json")?.is_none() {
+fn settled_local_execution(job: &Dir, assignment: &Value, id: &str, lease: &str) -> Result<bool> {
+    if assignment["run"]["run_id"] != id {
         return Ok(false);
+    }
+    if job.stat("launch.json")?.is_none() {
+        if job.stat("prelaunch-refusal.json")?.is_none() || job.stat("execution")?.is_some() {
+            return Ok(false);
+        }
+        // The authorized expiry confirms there is no more service work. The
+        // bound refusal proves that this assignment also has no local job.
+        check_before_first_launch(assignment)?;
+        saved_prelaunch_refusal(job, assignment, lease)?;
+        return Ok(true);
     }
     let launch = job.live_json("launch.json")?;
     let assignment_id = required_id(assignment, "assignment_id")?;
     let digest = required_string(assignment, "digest")?;
     Ok(launch["schema_version"] == 1
         && execution_terminal(&launch["state"])
-        && assignment["run"]["run_id"] == id
         && launch["run_id"] == id
         && launch["assignment_id"] == assignment_id
         && launch["digest"] == digest
@@ -614,6 +623,29 @@ fn run_write_fenced(error: &Error) -> bool {
 
 fn invalid_prelaunch() -> Error {
     Error::local("No matching prelaunch evidence for the original assignment")
+}
+
+fn prelaunch_refusal(job: &Dir, assignment: &Value, lease: &str) -> Result<Value> {
+    let claim = job.stat("assignment.json")?.ok_or_else(Error::corruption)?;
+    Ok(json!({
+        "share": assignment["run"]["share"], "lease_id": lease,
+        "run_id": assignment["run"]["run_id"], "assignment_id": assignment["assignment_id"],
+        "digest": assignment["digest"], "claim_device": claim.st_dev, "claim_inode": claim.st_ino,
+        "claim_changed_at": [claim.st_ctime, claim.st_ctime_nsec],
+    }))
+}
+
+fn saved_prelaunch_refusal(job: &Dir, assignment: &Value, lease: &str) -> Result<Value> {
+    let saved = job.json("prelaunch-refusal.json")?;
+    let predecessor = required_id(&saved, "lease_id")?;
+    let mut expected = prelaunch_refusal(job, assignment, predecessor)?;
+    if saved.get("queued_revision").is_some() {
+        expected["queued_revision"] = json!(required_number(&saved, "queued_revision")?);
+    }
+    if saved != expected || predecessor == lease {
+        return Err(invalid_prelaunch());
+    }
+    Ok(saved)
 }
 
 fn check_before_first_launch(assignment: &Value) -> Result<()> {
@@ -755,30 +787,6 @@ impl ExecutionContext<'_> {
         Ok(job)
     }
 
-    fn prelaunch_refusal(&self, job: &Dir, assignment: &Value, lease: &str) -> Result<Value> {
-        let claim = job.stat("assignment.json")?.ok_or_else(Error::corruption)?;
-        Ok(json!({
-            "share": self.share, "lease_id": lease,
-            "run_id": assignment["run"]["run_id"], "assignment_id": assignment["assignment_id"],
-            "digest": assignment["digest"], "claim_device": claim.st_dev, "claim_inode": claim.st_ino,
-            "claim_changed_at": [claim.st_ctime, claim.st_ctime_nsec],
-        }))
-    }
-
-    fn saved_prelaunch_refusal(&self, job: &Dir, assignment: &Value) -> Result<Value> {
-        let saved = job.json("prelaunch-refusal.json")?;
-        let predecessor = required_id(&saved, "lease_id")?;
-        let mut expected = self.prelaunch_refusal(job, assignment, predecessor)?;
-        if let Some(revision) = saved.get("queued_revision") {
-            expected["queued_revision"] = revision.clone();
-        }
-        if saved != expected || predecessor == self.worker.lease {
-            return Err(invalid_prelaunch());
-        }
-        check_prelaunch_revision(&saved, assignment)?;
-        Ok(saved)
-    }
-
     fn recheck_prelaunch(
         &self,
         job: &Dir,
@@ -884,7 +892,9 @@ impl ExecutionContext<'_> {
             let mut refusal = if newly_claimed {
                 None
             } else {
-                Some(self.saved_prelaunch_refusal(job, &current)?)
+                let saved = saved_prelaunch_refusal(job, &current, &self.worker.lease)?;
+                check_prelaunch_revision(&saved, &current)?;
+                Some(saved)
             };
             if newly_claimed && current["run"]["state"] != "queued" {
                 return Err(Error::local(
@@ -897,7 +907,7 @@ impl ExecutionContext<'_> {
                     && current["run"]["started_at"].is_null()
                     && job.stat("execution")?.is_none()
                 {
-                    let evidence = self.prelaunch_refusal(job, &current, &self.worker.lease)?;
+                    let evidence = prelaunch_refusal(job, &current, &self.worker.lease)?;
                     job.write_json("prelaunch-refusal.json", &evidence)?;
                 }
                 return Err(error);
