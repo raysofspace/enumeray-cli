@@ -1,0 +1,368 @@
+use super::{Filter, MAX_OFFSET, Options, RECORD_BYTES, Record, Stream};
+use crate::local::Dir;
+use crate::net::{InterruptibleRequest, Session, check_interrupt, with_cursor};
+use crate::{Error, Output, Result, submission, terminal_text, transfer};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use reqwest::Method;
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+use std::fs::File;
+use std::io::{self, IsTerminal, Seek, Write};
+use std::time::Duration;
+
+const PAGE_LIMIT: usize = if cfg!(enumeray_log_fixture) { 3 } else { 100 };
+const PAGE_BYTES: usize = PAGE_LIMIT * (87_384 + 96) + 4096;
+const SPOOL_BYTES: u64 = if cfg!(enumeray_log_fixture) {
+    4096
+} else {
+    1 << 30
+};
+const HEADER: &[u8] = br#"{"command":"logs","event":"result","data":{"items":["#;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    items: Vec<Record>,
+    next_cursor: String,
+    snapshot_end: bool,
+    closed: bool,
+    #[serde(deserialize_with = "nullable_offset")]
+    truncated_at: Option<u64>,
+}
+
+fn nullable_offset<'de, D: Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    Option::deserialize(input)
+}
+
+pub(crate) fn read(
+    session: &Session,
+    workspace: &Dir,
+    options: Options,
+    output: &Output,
+) -> Result<u8> {
+    let run = submission::accepted_run_id(session, workspace, options.selector.as_deref())?;
+    let session = session.clone();
+    let endpoint = format!(
+        "/runs/{run}/logs?stream={}&limit={PAGE_LIMIT}",
+        options.filter.name()
+    );
+    let follow = options.follow;
+    let requests = InterruptibleRequest::open(
+        "Log reading stopped",
+        move |(cursor, drained): (Option<String>, bool), stopped| {
+            let wait = if follow && drained { 2 } else { 0 };
+            let path = format!("{endpoint}&wait={wait}");
+            let path = match cursor {
+                Some(cursor) => with_cursor(&path, &cursor)?,
+                None => path,
+            };
+            transfer::Retry::default().run(|| {
+                check_interrupt(stopped, "Log reading stopped")?;
+                session
+                    .request(Method::GET, &path)
+                    .timeout(Duration::from_secs(30))
+                    .json_bounded(&[200], PAGE_BYTES)
+            })
+        },
+    )?;
+    let mut sink = Sink::new(output, &options)?;
+    let mut cursor = None;
+    let mut drained = false;
+    let mut last = None;
+    let mut truncated = None;
+    loop {
+        let reply = requests.request((cursor.clone(), drained))?;
+        let page: Page = serde_json::from_value(reply).map_err(|_| invalid_page())?;
+        if page.items.len() > PAGE_LIMIT
+            || page.next_cursor.is_empty()
+            || page.next_cursor.len() > 2048
+            || (!page.snapshot_end && cursor.as_ref() == Some(&page.next_cursor))
+            || page.truncated_at.is_some_and(|offset| offset > MAX_OFFSET)
+            || truncated.is_some_and(|offset| page.truncated_at != Some(offset))
+        {
+            return Err(invalid_page());
+        }
+        let mut previous = None;
+        for item in &page.items {
+            if item.offset > MAX_OFFSET
+                || !options.filter.includes(item.stream)
+                || previous.is_some_and(|offset| item.offset <= offset)
+            {
+                return Err(invalid_page());
+            }
+            previous = Some(item.offset);
+            let bytes = STANDARD.decode(&item.data).map_err(|_| invalid_page())?;
+            if bytes.is_empty() || bytes.len() > RECORD_BYTES {
+                return Err(invalid_page());
+            }
+            if last.is_some_and(|offset| item.offset <= offset) {
+                if follow {
+                    continue;
+                }
+                return Err(invalid_page());
+            }
+            if matches!(options.filter, Filter::All)
+                && item.offset != last.map_or(0, |offset| offset + 1)
+            {
+                return Err(Error::new(
+                    1,
+                    "log_gap",
+                    "Retained log history has an unavailable offset",
+                ));
+            }
+            requests.check()?;
+            sink.item(item, &bytes)?;
+            last = Some(item.offset);
+        }
+        if truncated.is_none()
+            && let Some(offset) = page.truncated_at
+        {
+            requests.check()?;
+            sink.truncated(offset)?;
+            truncated = Some(offset);
+        }
+        if (follow && page.closed) || (!follow && page.snapshot_end) {
+            requests.check()?;
+            sink.finish(page.closed, truncated, || requests.check())?;
+            return Ok(0);
+        }
+        // A cursor becomes reusable only after its complete page is consumed.
+        cursor = Some(page.next_cursor);
+        drained = page.snapshot_end;
+    }
+}
+
+fn invalid_page() -> Error {
+    Error::new(
+        1,
+        "invalid_log_page",
+        "The service returned invalid log history",
+    )
+}
+
+enum Sink<'a> {
+    Finite(Spool),
+    Follow(&'a Output),
+    Human(Human),
+}
+
+impl<'a> Sink<'a> {
+    fn new(output: &'a Output, options: &Options) -> Result<Self> {
+        if output.json {
+            if options.follow {
+                return Ok(Self::Follow(output));
+            }
+            return Ok(Self::Finite(Spool::open(options)?));
+        }
+        Ok(Self::Human(Human {
+            filter: options.filter,
+            stdout: Text::stdout(),
+            stderr: Text::stderr(),
+        }))
+    }
+
+    fn item(&mut self, item: &Record, bytes: &[u8]) -> Result<()> {
+        match self {
+            Self::Finite(spool) => spool.item(item),
+            Self::Follow(output) => output.emit("log", record_value(item)),
+            Self::Human(human) => human.item(item.stream, bytes),
+        }
+    }
+
+    fn truncated(&mut self, offset: u64) -> Result<()> {
+        match self {
+            Self::Finite(_) => Ok(()),
+            Self::Follow(output) => output.emit("truncated", json!({"truncated_at": offset})),
+            Self::Human(human) => human.truncated(offset),
+        }
+    }
+
+    fn finish(
+        self,
+        closed: bool,
+        truncated: Option<u64>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Finite(spool) => spool.finish(closed, truncated, check),
+            Self::Follow(output) => output.emit(
+                "result",
+                json!({"closed": closed, "truncated_at": truncated}),
+            ),
+            Self::Human(mut human) => human.finish(),
+        }
+    }
+}
+
+fn record_value(item: &Record) -> Value {
+    json!({"offset": item.offset, "stream": item.stream, "data": item.data})
+}
+
+struct Spool {
+    file: File,
+    bytes: u64,
+    first: bool,
+    retry: String,
+}
+
+impl Spool {
+    fn open(options: &Options) -> Result<Self> {
+        let temp = std::env::temp_dir().canonicalize()?;
+        let file = Dir::open(&temp, false)?.private_scratch()?;
+        let selector = options
+            .selector
+            .as_ref()
+            .map_or_else(String::new, |run| format!(" {run}"));
+        let retry = format!(
+            "enumeray logs{selector} --stream {} --follow --json",
+            options.filter.name()
+        );
+        let mut spool = Self {
+            file,
+            bytes: 0,
+            first: true,
+            retry,
+        };
+        spool.write(HEADER)?;
+        Ok(spool)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        let written = self.bytes + bytes.len() as u64;
+        if written > SPOOL_BYTES {
+            return Err(Error::new(
+                1,
+                "log_output_too_large",
+                "The finite log result exceeds its output limit",
+            )
+            .with_recovery_action(&format!("Stream the same history with `{}`.", self.retry)));
+        }
+        self.file.write_all(bytes)?;
+        self.bytes = written;
+        Ok(())
+    }
+
+    fn item(&mut self, item: &Record) -> Result<()> {
+        if !self.first {
+            self.write(b",")?;
+        }
+        self.first = false;
+        self.write(&serde_json::to_vec(item).map_err(|_| invalid_page())?)
+    }
+
+    fn finish(
+        mut self,
+        closed: bool,
+        truncated: Option<u64>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let truncated = truncated.map_or_else(|| "null".to_owned(), |offset| offset.to_string());
+        self.write(format!("],\"closed\":{closed},\"truncated_at\":{truncated}}}}}\n").as_bytes())?;
+        self.file.sync_all()?;
+        self.file.rewind()?;
+        check()?;
+        let mut stdout = io::stdout().lock();
+        io::copy(&mut self.file, &mut stdout)?;
+        stdout.flush()?;
+        Ok(())
+    }
+}
+
+struct Human {
+    filter: Filter,
+    stdout: Text,
+    stderr: Text,
+}
+
+impl Human {
+    fn item(&mut self, stream: Stream, bytes: &[u8]) -> Result<()> {
+        match stream {
+            Stream::Stdout => self.stdout.write(bytes, &mut io::stdout().lock()),
+            Stream::Stderr => self.stderr.write(bytes, &mut io::stderr().lock()),
+        }
+    }
+
+    fn truncated(&mut self, offset: u64) -> Result<()> {
+        let message = format!("enumeray: logs truncated at offset {offset}\n");
+        if self.stderr.terminal || !self.filter.includes(Stream::Stderr) {
+            io::stderr().lock().write_all(message.as_bytes())?;
+        } else if self.stdout.terminal || !self.filter.includes(Stream::Stdout) {
+            io::stdout().lock().write_all(message.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.stdout.finish(&mut io::stdout().lock())?;
+        self.stderr.finish(&mut io::stderr().lock())
+    }
+}
+
+struct Text {
+    terminal: bool,
+    suffix: Vec<u8>,
+}
+
+impl Text {
+    fn stdout() -> Self {
+        Self {
+            terminal: io::stdout().is_terminal(),
+            suffix: Vec::new(),
+        }
+    }
+
+    fn stderr() -> Self {
+        Self {
+            terminal: io::stderr().is_terminal(),
+            suffix: Vec::new(),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8], out: &mut impl Write) -> Result<()> {
+        if !self.terminal {
+            out.write_all(bytes)?;
+            out.flush()?;
+            return Ok(());
+        }
+        let mut combined = std::mem::take(&mut self.suffix);
+        combined.extend_from_slice(bytes);
+        let mut remaining = combined.as_slice();
+        while !remaining.is_empty() {
+            match std::str::from_utf8(remaining) {
+                Ok(text) => {
+                    out.write_all(terminal_text(text).as_bytes())?;
+                    break;
+                }
+                Err(error) => {
+                    let (valid, invalid) = remaining.split_at(error.valid_up_to());
+                    let valid = std::str::from_utf8(valid).expect("UTF-8 validator's valid prefix");
+                    out.write_all(terminal_text(valid).as_bytes())?;
+                    let Some(length) = error.error_len() else {
+                        self.suffix.extend_from_slice(invalid);
+                        break;
+                    };
+                    let (invalid, rest) = invalid.split_at(length);
+                    escaped_bytes(invalid, out)?;
+                    remaining = rest;
+                }
+            }
+        }
+        out.flush()?;
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut impl Write) -> Result<()> {
+        escaped_bytes(&self.suffix, out)?;
+        out.flush()?;
+        Ok(())
+    }
+}
+
+fn escaped_bytes(bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
+    for byte in bytes {
+        write!(out, "\\x{byte:02X}")?;
+    }
+    Ok(())
+}

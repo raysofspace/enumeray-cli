@@ -2,7 +2,9 @@ use crate::collection;
 use crate::data_tree::{self, Kind, SnapshotPlan, directory_at, split};
 use crate::input;
 use crate::local::{self, Dir, canonical, required_id, required_number, required_string};
-use crate::net::{Session, check_collection_deadline, collection_expired};
+use crate::net::{
+    InterruptibleRequest, Session, check_collection_deadline, check_interrupt, collection_expired,
+};
 use crate::transfer::{self, Blob};
 use crate::{Error, Output, Result};
 use reqwest::Method;
@@ -13,9 +15,7 @@ use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -735,66 +735,49 @@ pub fn cancel(
     Ok(0)
 }
 
-struct ObservationPoll {
-    interrupted: Arc<AtomicBool>,
-    requests: mpsc::SyncSender<Method>,
-    observations: mpsc::Receiver<Result<Value>>,
+pub(crate) fn accepted_run_id(
+    session: &Session,
+    workspace: &Dir,
+    selector: Option<&str>,
+) -> Result<String> {
+    let runs = workspace_runs(workspace, session)?;
+    let reference = select(&runs.references, selector)?;
+    let run = runs.open(reference)?;
+    let record = run.live_json_bounded("run.json", data_tree::MAX_RUN_JSON_BYTES)?;
+    verify_saved_record(&run, &record, session)?;
+    reference.check(&record)?;
+    if record["phase"] != "accepted" {
+        return Err(Error::invalid("Logs require an accepted run"));
+    }
+    Ok(required_id(&record["receipt"], "run_id")?.to_owned())
 }
+
+struct ObservationPoll(InterruptibleRequest<Method>);
 
 impl ObservationPoll {
     fn open(session: &Session, record: &Value) -> Result<Self> {
-        let interrupted = Arc::new(AtomicBool::new(false));
-        signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
         let run_id = required_id(&record["receipt"], "run_id")?.to_owned();
         let session = session.clone();
-        let stopped = Arc::clone(&interrupted);
-        let (next, requests) = mpsc::sync_channel(1);
-        let (send, observations) = mpsc::sync_channel(1);
-        // The worker thread handles HTTPS and never owns the local record.
-        thread::Builder::new().spawn(move || {
-            while let Ok(method) = requests.recv() {
-                let result = request_observation(&session, &run_id, method, None, Some(&stopped));
-                if send.send(result).is_err() {
-                    break;
-                }
-            }
-        })?;
-        Ok(Self {
-            interrupted,
-            requests: next,
-            observations,
-        })
+        Ok(Self(InterruptibleRequest::open(
+            "Run observation stopped",
+            move |method, stopped| {
+                request_observation(&session, &run_id, method, None, Some(stopped))
+            },
+        )?))
     }
 
     fn refresh(&self, run: &Dir, record: &mut Value, method: Method) -> Result<()> {
         let step = Duration::from_millis(50);
-        check_interrupt(&self.interrupted)?;
-        self.requests.send(method).map_err(|_| Error::network())?;
-        let observation = loop {
-            check_interrupt(&self.interrupted)?;
-            match self.observations.recv_timeout(step) {
-                Ok(result) => break result?,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Err(Error::network()),
-            }
-        };
+        let observation = self.0.request(method)?;
         loop {
-            check_interrupt(&self.interrupted)?;
+            self.0.check()?;
             if let Some(_lock) = run.lock_until("record.lock", Instant::now() + step)? {
-                check_interrupt(&self.interrupted)?;
+                self.0.check()?;
                 reload_accepted(run, record)?;
-                check_interrupt(&self.interrupted)?;
+                self.0.check()?;
                 return merge(run, record, observation);
             }
         }
-    }
-}
-
-fn check_interrupt(stopped: &AtomicBool) -> Result<()> {
-    if stopped.load(AtomicOrdering::Acquire) {
-        Err(Error::new(130, "interrupted", "Run observation stopped"))
-    } else {
-        Ok(())
     }
 }
 
@@ -825,7 +808,7 @@ fn request_observation(
     };
     transfer::Retry::collection(deadline).run(|| {
         if let Some(stopped) = stopped {
-            check_interrupt(stopped)?;
+            check_interrupt(stopped, "Run observation stopped")?;
         }
         let mut request = session.request(method.clone(), &endpoint);
         if let Some(deadline) = deadline {

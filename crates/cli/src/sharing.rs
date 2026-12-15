@@ -1,3 +1,4 @@
+mod log_spool;
 mod output_tree;
 
 use crate::access;
@@ -9,7 +10,6 @@ use crate::submission::copy_hashed;
 use crate::transfer::{self, Blob};
 use crate::worker_session::{Validity, Worker};
 use crate::{Error, Output, Result, terminal_line};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Method;
 use rustix::fs::{Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, fstat};
 use rustix::process::{
@@ -23,9 +23,9 @@ use std::num::NonZeroU32;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{self, Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -708,14 +708,54 @@ impl ExecutionContext<'_> {
     ) -> Result<()> {
         let run_id = required_id(&original["run"], "run_id")?.to_owned();
         let assignment_id = required_id(&original, "assignment_id")?.to_owned();
+        let next_log = required_number(&original, "next_offset")?;
+        let logs_closed = original["run"]["logs_closed"] == true;
         let _lock = job.lock("assignment.lock")?;
+        let logging = log_spool::Delivery::default();
+        thread::scope(|scope| {
+            let logs =
+                scope.spawn(|| logging.publish(self.worker, job, &run_id, next_log, logs_closed));
+            let delivered = self.execute_run(job, original, occupied, newly_claimed, &logging);
+            if !matches!(delivered, Ok(true)) {
+                logging.stop();
+            }
+            let published = logs
+                .join()
+                .map_err(|_| Error::local("A log delivery task stopped unexpectedly"))?;
+            if delivered? {
+                match published {
+                    Ok(true) => job.write_json(
+                        "delivered.json",
+                        &json!({"run_id": run_id, "assignment_id": assignment_id}),
+                    )?,
+                    Ok(false) => {}
+                    Err(error) if !self.interrupted.load(Ordering::Acquire) => {
+                        eprintln!("Run {run_id} log delivery is pending. {error}");
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn execute_run(
+        &self,
+        job: &Dir,
+        original: Value,
+        occupied: &AtomicBool,
+        newly_claimed: bool,
+        logging: &log_spool::Delivery,
+    ) -> Result<bool> {
+        let run_id = required_id(&original["run"], "run_id")?.to_owned();
+        let assignment_id = required_id(&original, "assignment_id")?.to_owned();
         let endpoint = format!("/worker/assignments/{run_id}");
         let mut current = original;
         let mut supervisor = None;
         let mut cancellation_control = None;
         if job.stat("launch.json")?.is_none() {
             if self.interrupted.load(Ordering::Acquire) {
-                return Ok(());
+                return Ok(false);
             }
             let recovering_refusal = !newly_claimed;
             if recovering_refusal {
@@ -817,7 +857,7 @@ impl ExecutionContext<'_> {
                 ));
             }
             if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
-                return Ok(());
+                return Ok(false);
             }
             let validity = checked.earliest(self.worker.validity()?);
             validity.check()?;
@@ -859,7 +899,7 @@ impl ExecutionContext<'_> {
         let mut next_inspection = Instant::now();
         let evidence = loop {
             if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
-                return Ok(());
+                return Ok(false);
             }
             self.worker.validity()?;
             let snapshot = job.live_json("launch.json")?;
@@ -985,14 +1025,8 @@ impl ExecutionContext<'_> {
             )?;
         }
         occupied.store(false, Ordering::Release);
-        if !self.deliver(job, &endpoint, current)? {
-            return Ok(());
-        }
-        job.write_json(
-            "delivered.json",
-            &json!({"run_id": run_id, "assignment_id": assignment_id}),
-        )?;
-        Ok(())
+        logging.terminal(evidence["started_at"].is_string());
+        self.deliver(job, &endpoint, current)
     }
 
     fn deliver(&self, job: &Dir, endpoint: &str, mut current: Value) -> Result<bool> {
@@ -1006,10 +1040,6 @@ impl ExecutionContext<'_> {
                     check_same_assignment(&current, &fresh)?;
                     current = fresh;
                 }
-                if current["run"]["logs_closed"] != true {
-                    let logs = directory_at(job, "execution/logs")?;
-                    publish_logs(self.worker, endpoint, &current, &logs)?;
-                }
                 settle_result(self.worker, self.release, job, endpoint, &current)
                     .map_err(result_delivery_error)
             })();
@@ -1020,7 +1050,7 @@ impl ExecutionContext<'_> {
                         "Run {} delivery is pending. {error}",
                         current["run"]["run_id"]
                     );
-                    wait_to_retry(self.worker, &mut delay, &error)?;
+                    wait_to_retry(self.worker, &mut delay, &error, || false)?;
                     retry = true;
                 }
                 Err(error) => return Err(error),
@@ -1698,9 +1728,7 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
         ));
     }
     let tree = directory_at(&job, "execution")?;
-    let logs = directory_at(&tree, "logs")?;
-    let stdout = logs.append_file("stdout")?;
-    let stderr = logs.append_file("stderr")?;
+    let logs = log_spool::Capture::open(directory_at(&tree, "logs")?)?;
     let mut launch = local_program(&release, &job, &tree, &id)?;
     launch
         .program
@@ -1760,12 +1788,7 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
             journal["started_at"] = json!(began);
             journal["process_id"] = json!(process.id());
             job.write_json("launch.json", &journal)?;
-            journal["state"] = json!(settle_local_process(
-                process,
-                stdout,
-                stderr,
-                &cancellation
-            )?);
+            journal["state"] = json!(settle_local_process(process, logs, &cancellation)?);
         }
         Err(_) => {
             journal["state"] = json!("failed");
@@ -1803,8 +1826,7 @@ fn supervisor_cancellation() -> Result<Receiver<Validity>> {
 
 fn settle_local_process(
     mut child: Child,
-    stdout: File,
-    stderr: File,
+    capture: log_spool::Capture,
     cancellation: &Receiver<Validity>,
 ) -> Result<&'static str> {
     let group = i32::try_from(child.id())
@@ -1819,9 +1841,12 @@ fn settle_local_process(
         .stderr
         .take()
         .ok_or_else(|| Error::local("Missing stderr pipe"))?;
+    let capture = Mutex::new(capture);
     thread::scope(|scope| {
-        let output = scope.spawn(move || drain_log(output, stdout));
-        let diagnostics = scope.spawn(move || drain_log(diagnostics, stderr));
+        let output =
+            scope.spawn(|| log_spool::drain(output, crate::logging::Stream::Stdout, &capture));
+        let diagnostics =
+            scope.spawn(|| log_spool::drain(diagnostics, crate::logging::Stream::Stderr, &capture));
         let mut grace = None;
         let mut escalated = false;
         let mut terminated_live_leader = false;
@@ -1870,10 +1895,13 @@ fn settle_local_process(
         {
             thread::sleep(Duration::from_millis(20));
         }
-        for drain in [output, diagnostics] {
-            drain
-                .join()
-                .map_err(|_| Error::local("A local log reader stopped unexpectedly"))??;
+        let streams_closed = [output, diagnostics]
+            .into_iter()
+            .map(|drain| drain.join().is_ok_and(|result| result.is_ok()))
+            .fold(true, |settled, closed| settled & closed);
+        // A missing seal keeps log delivery incomplete, without changing the execution outcome.
+        if let Ok(mut capture) = capture.lock() {
+            let _ = capture.seal(streams_closed);
         }
         Ok(
             if (terminated_live_leader && status.signal() == Some(Signal::TERM.as_raw()))
@@ -1952,15 +1980,22 @@ fn signal_local_group(group: Pid, signal: Signal) -> Result<bool> {
     }
 }
 
-fn drain_log(mut stream: impl Read, mut file: File) -> std::io::Result<()> {
-    std::io::copy(&mut stream, &mut file)?;
-    file.sync_all()
-}
-
-fn wait_to_retry(worker: &Worker, delay: &mut Duration, error: &Error) -> Result<()> {
+fn wait_to_retry(
+    worker: &Worker,
+    delay: &mut Duration,
+    error: &Error,
+    stopped: impl Fn() -> bool,
+) -> Result<()> {
     let jitter = Uuid::new_v4().as_u128() % (delay.as_millis() + 1);
     let wait = Duration::from_millis(jitter as u64).max(error.retry_after.unwrap_or_default());
-    transfer::Retry::worker(worker.transfer_authority()).pause(wait)?;
+    let retry = transfer::Retry::worker(worker.transfer_authority());
+    let start = Instant::now();
+    while let Some(left) = wait.checked_sub(start.elapsed()) {
+        if left.is_zero() || stopped() {
+            break;
+        }
+        retry.pause(left.min(Duration::from_millis(100)))?;
+    }
     *delay = (*delay * 2).min(Duration::from_secs(10));
     Ok(())
 }
@@ -1995,7 +2030,7 @@ fn report(
             {
                 // A failed reply can follow an already committed revision.
                 // Preserve both the live lease and the original report.
-                wait_to_retry(worker, &mut delay, &error)?;
+                wait_to_retry(worker, &mut delay, &error, || false)?;
             }
             response => break response?,
         }
@@ -2009,46 +2044,6 @@ fn report(
         ));
     }
     Ok(updated)
-}
-
-fn publish_logs(worker: &Worker, endpoint: &str, assignment: &Value, logs: &Dir) -> Result<()> {
-    let mut offset = 0u64;
-    let skip = required_number(assignment, "next_offset")?;
-    for stream in ["stdout", "stderr"] {
-        let mut file = logs.data_file(stream)?;
-        let mut bytes = vec![0; 65_536];
-        loop {
-            let size = file.read(&mut bytes)?;
-            if size == 0 {
-                break;
-            }
-            let record = json!({"offset": offset, "stream": stream, "data": STANDARD.encode(&bytes[..size])});
-            offset += 1;
-            if offset <= skip {
-                continue;
-            }
-            let response = worker
-                .transfer_request(Method::PUT, &format!("{endpoint}/logs"))?
-                .value(&json!({"items": [record], "close": false}))?
-                .json(&[200])?;
-            if response["next_offset"] != offset {
-                return Err(Error::local(
-                    "The service did not acknowledge the log offset",
-                ));
-            }
-        }
-    }
-    if skip > offset {
-        return Err(Error::local("Saved logs are behind the service log offset"));
-    }
-    let response = worker
-        .transfer_request(Method::PUT, &format!("{endpoint}/logs"))?
-        .value(&json!({"items": [], "close": true}))?
-        .json(&[200])?;
-    if response["closed"] != true || response["next_offset"] != offset {
-        return Err(Error::local("The service did not seal both log streams"));
-    }
-    Ok(())
 }
 
 fn settle_result(

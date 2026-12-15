@@ -5,6 +5,7 @@ mod collection;
 mod data_tree;
 mod input;
 mod local;
+mod logging;
 mod net;
 mod parameters;
 mod publication;
@@ -44,6 +45,8 @@ Development build, API major 2.
                              Resume the saved request and input transfers
   status [RUN] [--watch | --outputs]
                              List, watch or inspect local runs
+  logs [RUN] [--follow] [--stream stdout|stderr|all]
+                             Read retained logs for a workspace run
   cancel [RUN] [--wait]      Request cancellation of an accepted workspace run
   collect [RUN] [--wait] [--output DIR | --file PATH]
                              Verify and save a workspace run's results
@@ -167,6 +170,7 @@ impl Error {
             "upload_expired",
             "blob_expired",
             "blob_conflict",
+            "log_conflict",
             "digest_mismatch",
             "part_conflict",
             "parts_missing",
@@ -572,6 +576,7 @@ enum Command {
     },
     Submit(submission::Options),
     Status(submission::Status),
+    Logs(logging::Options),
     Cancel {
         selector: Option<String>,
         wait: bool,
@@ -621,6 +626,7 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
                         | "init"
                         | "submit"
                         | "status"
+                        | "logs"
                         | "cancel"
                         | "collect"
                 )
@@ -673,6 +679,7 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
         }
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
         [verb, rest @ ..] if *verb == "status" => Command::Status(parse_status(rest)?),
+        [verb, rest @ ..] if *verb == "logs" => Command::Logs(parse_logs(rest)?),
         [verb, rest @ ..] if *verb == "cancel" => {
             let (mut selector, mut wait, mut literal) = (None, false, false);
             for argument in rest {
@@ -864,6 +871,51 @@ fn parse_status(args: &[&OsStr]) -> Result<submission::Status> {
         }
     }
     Ok(options)
+}
+
+fn parse_logs(args: &[&OsStr]) -> Result<logging::Options> {
+    use logging::{Filter, Stream};
+    let mut rest = args.iter();
+    let mut selector = None;
+    let mut filter = None;
+    let mut follow = false;
+    let mut literal = false;
+    while let Some(argument) = rest.next() {
+        if !literal {
+            if *argument == "--" {
+                literal = true;
+                continue;
+            }
+            if *argument == "--follow" && !follow {
+                follow = true;
+                continue;
+            }
+            if let Some(value) = value_option(argument, "--stream", &mut rest)? {
+                let stream = match value.to_str() {
+                    Some("all") => Filter::All,
+                    Some("stdout") => Filter::Only(Stream::Stdout),
+                    Some("stderr") => Filter::Only(Stream::Stderr),
+                    _ => return Err(Error::usage()),
+                };
+                if filter.replace(stream).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+        }
+        let run = argument
+            .to_str()
+            .filter(|value| submission::is_selector(value))
+            .ok_or_else(Error::usage)?;
+        if selector.replace(run.to_owned()).is_some() {
+            return Err(Error::usage());
+        }
+    }
+    Ok(logging::Options {
+        selector,
+        filter: filter.unwrap_or_default(),
+        follow,
+    })
 }
 
 fn help_flag(value: &OsStr) -> bool {
@@ -1143,6 +1195,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
         }
         Command::Submit(options) => submission::submit(&session, &root, options, output),
         Command::Status(options) => submission::status(&session, &root, options, output),
+        Command::Logs(options) => logging::read(&session, &root, options, output),
         Command::Cancel { selector, wait } => {
             submission::cancel(&session, &root, selector.as_deref(), wait, output)
         }
@@ -1178,6 +1231,7 @@ fn invocation_command(values: &[OsString]) -> &'static str {
         Some("init") => "init",
         Some("submit") => "submit",
         Some("status") => "status",
+        Some("logs") => "logs",
         Some("cancel") => "cancel",
         Some("collect") => "collect",
         Some("auth") => match words.next() {
@@ -1244,6 +1298,7 @@ fn main() -> ExitCode {
             Command::Init { .. } => "init",
             Command::Submit(_) => "submit",
             Command::Status(_) => "status",
+            Command::Logs(_) => "logs",
             Command::Cancel { .. } => "cancel",
             Command::Collect(_) => "collect",
         },

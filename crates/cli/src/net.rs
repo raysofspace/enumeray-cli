@@ -16,7 +16,9 @@ use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 use std::{env, fs};
 
@@ -513,6 +515,68 @@ pub(crate) fn collection_expired() -> Error {
 
 pub(crate) fn check_collection_deadline(deadline: Option<Instant>) -> Result<()> {
     deadline.map(collection_remaining).transpose().map(|_| ())
+}
+
+pub(crate) struct InterruptibleRequest<T> {
+    stopped: Arc<AtomicBool>,
+    requests: mpsc::SyncSender<T>,
+    replies: mpsc::Receiver<Result<Value>>,
+    message: &'static str,
+}
+
+impl<T: Send + 'static> InterruptibleRequest<T> {
+    pub(crate) fn open(
+        message: &'static str,
+        perform: impl Fn(T, &AtomicBool) -> Result<Value> + Send + 'static,
+    ) -> Result<Self> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopped))?;
+        let background = Arc::clone(&stopped);
+        let (requests, next) = mpsc::sync_channel(1);
+        let (send, replies) = mpsc::sync_channel(1);
+        // The HTTPS thread never owns local records or command output.
+        thread::Builder::new().spawn(move || {
+            while let Ok(request) = next.recv() {
+                if send.send(perform(request, &background)).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self {
+            stopped,
+            requests,
+            replies,
+            message,
+        })
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        check_interrupt(&self.stopped, self.message)
+    }
+
+    pub(crate) fn request(&self, request: T) -> Result<Value> {
+        self.check()?;
+        self.requests.send(request).map_err(|_| Error::network())?;
+        loop {
+            self.check()?;
+            match self.replies.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => {
+                    self.check()?;
+                    return result;
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::network()),
+            }
+        }
+    }
+}
+
+pub(crate) fn check_interrupt(stopped: &AtomicBool, message: &'static str) -> Result<()> {
+    if stopped.load(Ordering::Acquire) {
+        Err(Error::new(130, "interrupted", message))
+    } else {
+        Ok(())
+    }
 }
 
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
