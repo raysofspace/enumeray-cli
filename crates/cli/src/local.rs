@@ -575,6 +575,24 @@ impl Dir {
         Ok(file)
     }
 
+    pub(crate) fn wait_for_lock(&self, name: &str) -> Result<File> {
+        let file = self.open_lock(name)?;
+        loop {
+            match fs::flock(&file, FlockOperation::LockExclusive) {
+                Err(rustix::io::Errno::INTR) => continue,
+                result => map_fs(result)?,
+            }
+            let locked = map_fs(fs::fstat(&file))?;
+            if !self
+                .stat(name)?
+                .is_some_and(|visible| same_file(&locked, &visible))
+            {
+                return Err(Error::local("The lock changed while waiting"));
+            }
+            return Ok(file);
+        }
+    }
+
     pub(crate) fn lock_until(&self, name: &str, deadline: Instant) -> Result<Option<File>> {
         if Instant::now() >= deadline {
             return Ok(None);

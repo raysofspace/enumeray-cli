@@ -34,13 +34,14 @@ Development build, API major 2.
   shares                     List accessible published shares
   describe SHARE             Show a published share's contract
   init SHARE [PATH]          Prepare a recipient workspace
-  submit [SHARE] [--invite-file PATH] [--inputs DIR] [--set KEY=JSON] [--wait]
+  submit [SHARE] [--name NAME] [--invite-file PATH] [--inputs DIR] [--set KEY=JSON] [--wait]
                              Submit to a published share
   submit [SHARE] --validate-only [--inputs DIR] [--set KEY=JSON] [--expect-version ID]
                              Check inputs and report effective parameters
   submit --resume RUN [--wait]
                              Resume the saved request and input transfers
-  collect RUN [--wait] [--output DIR | --file PATH]
+  status [RUN]              List workspace runs or inspect a local run
+  collect [RUN] [--wait] [--output DIR | --file PATH]
                              Verify and save a workspace run's results
   access invite SHARE EMAIL  Create a private invitation file
   access list SHARE          List invitations and grants
@@ -464,6 +465,22 @@ impl Output {
                         }
                     }
                 }
+                "result" if self.command == "status" => {
+                    submission::render_status(&mut stdout, &data)?;
+                }
+                "result" | "pending" if self.command == "submit" && data["receipt"].is_object() => {
+                    let id = local::required_string(&data, "local_id")?;
+                    let path = terminal_line(local::required_string(&data, "path")?);
+                    let state = data["collection"].as_str().unwrap_or("accepted");
+                    writeln!(stdout, "{id} {path} ({state})")?;
+                    if let Some(alias) = data["alias"].as_str() {
+                        writeln!(stdout, "Alias {alias}")?;
+                    }
+                    let receipt = &data["receipt"];
+                    let run = local::required_id(receipt, "run_id")?;
+                    let version = local::required_id(receipt, "version_id")?;
+                    writeln!(stdout, "Service run {run}, version {version}")?;
+                }
                 "result" | "pending" => writeln!(
                     stdout,
                     "{} {} ({})",
@@ -528,6 +545,7 @@ enum Command {
         path: PathBuf,
     },
     Submit(submission::Options),
+    Status(Option<String>),
     Collect(submission::Collect),
 }
 
@@ -622,9 +640,22 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
             }
         }
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
+        [verb, rest @ ..] if *verb == "status" => {
+            let selector = match positional(rest).as_slice() {
+                [] => None,
+                [run] => Some(
+                    run.to_str()
+                        .filter(|run| submission::is_selector(run))
+                        .ok_or_else(Error::usage)?
+                        .to_owned(),
+                ),
+                _ => return Err(Error::usage()),
+            };
+            Command::Status(selector)
+        }
         [verb, rest @ ..] if *verb == "collect" => {
             let mut options = submission::Collect {
-                selector: String::new(),
+                selector: None,
                 wait: false,
                 file: None,
                 output: None,
@@ -651,13 +682,13 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
                 match argument.to_str() {
                     Some("--") if !literal => literal = true,
                     Some("--wait") if !literal && !options.wait => options.wait = true,
-                    Some(run) if options.selector.is_empty() && submission::is_selector(run) => {
-                        options.selector = run.to_owned()
+                    Some(run) if options.selector.is_none() && submission::is_selector(run) => {
+                        options.selector = Some(run.to_owned())
                     }
                     _ => return Err(Error::usage()),
                 }
             }
-            if options.selector.is_empty() || (options.output.is_some() && options.file.is_some()) {
+            if options.output.is_some() && options.file.is_some() {
                 return Err(Error::usage());
             }
             Command::Collect(options)
@@ -686,6 +717,16 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
             }
             if let Some(path) = path_option(argument, "--invite-file", &mut rest)? {
                 if options.invite_file.replace(path.into()).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(name) = value_option(argument, "--name", &mut rest)? {
+                let alias = name
+                    .to_str()
+                    .filter(|name| submission::is_selector(name))
+                    .ok_or_else(Error::usage)?;
+                if options.alias.replace(alias.to_owned()).is_some() {
                     return Err(Error::usage());
                 }
                 continue;
@@ -752,9 +793,11 @@ fn parse_submit(args: &[&OsStr]) -> Result<submission::Options> {
         }
     }
     if (!options.wait.enabled && (options.wait.timeout.is_some() || options.wait.require_success))
-        || (options.validate_only && (options.wait.enabled || options.invite_file.is_some()))
+        || (options.validate_only
+            && (options.wait.enabled || options.invite_file.is_some() || options.alias.is_some()))
         || (options.resume.is_some()
             && (options.share.is_some()
+                || options.alias.is_some()
                 || options.invite_file.is_some()
                 || options.input_root.is_some()
                 || options.expected_version.is_some()
@@ -1014,6 +1057,9 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             submission::init(&session, &local::resolve(&root.path, &path), &share, output)
         }
         Command::Submit(options) => submission::submit(&session, &root, options, output),
+        Command::Status(selector) => {
+            submission::status(&session, &root, selector.as_deref(), output)
+        }
         Command::Collect(options) => submission::collect(&session, &root, options, output),
         _ => unreachable!(),
     }
@@ -1045,6 +1091,7 @@ fn invocation_command(values: &[OsString]) -> &'static str {
         Some("describe") => "describe",
         Some("init") => "init",
         Some("submit") => "submit",
+        Some("status") => "status",
         Some("collect") => "collect",
         Some("auth") => match words.next() {
             Some("login") => "auth login",
@@ -1109,6 +1156,7 @@ fn main() -> ExitCode {
             Command::Revoke { .. } => "access revoke",
             Command::Init { .. } => "init",
             Command::Submit(_) => "submit",
+            Command::Status(_) => "status",
             Command::Collect(_) => "collect",
         },
         Err(_) => invocation_command(&values),
