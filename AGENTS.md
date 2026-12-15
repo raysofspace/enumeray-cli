@@ -15,6 +15,8 @@ in `ROADMAP.md` on v2. Check the service's recorded public pin against this
 checkout. Keep delivery status in that one progress record. For standalone
 public changes, use the requested feature and its catalogue evidence here.
 The service checkout's `CODEX-GOAL.md` coordinates delivery through M10.
+Use the [first M5 slice goal](CODEX-GOAL-M5-ISOLATION.md) after the maintainer
+authorizes concurrent-run isolation.
 
 ## Start with the specification
 
@@ -79,6 +81,20 @@ evidence and unresolved findings in the linked PRs. Resolve blocking
 findings and recheck the final candidate revisions before integration.
 Spawn a fresh reviewer for the combined milestone exit criteria before
 advancing the handoff.
+
+## Handle a Codex safety stop
+
+Treat a safety stop as a checkpoint for the affected slice. End automatic
+retries for that slice. Preserve the candidate commits and record the service
+and CLI SHAs, the last passing check and any outstanding assertion in the
+service `PROGRESS.md`. A required assertion stays open until evidence covers
+it on the candidate pair.
+
+Review the notice and any available findings. Use Codex's Resume option only
+after confirming the work can safely continue and the maintainer's holds and
+approvals allow it. For recurring stops, give the maintainer the exact notice,
+turn times and intended check for Codex Feedback. Keep credentials and user
+data out of that report.
 
 ## Boundaries
 
