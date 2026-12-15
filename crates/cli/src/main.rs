@@ -9,6 +9,7 @@ mod logging;
 mod net;
 mod parameters;
 mod publication;
+mod retained;
 mod sharing;
 mod submission;
 mod transfer;
@@ -43,6 +44,7 @@ Development build, API major 2.
                              Check inputs and report effective parameters
   submit --resume RUN [--wait]
                              Resume the saved request and input transfers
+  runs                       List your retained service runs
   status [RUN] [--watch | --outputs]
                              List, watch or inspect local runs
   logs [RUN] [--follow] [--stream stdout|stderr|all]
@@ -491,6 +493,7 @@ impl Output {
                         }
                     }
                 }
+                "result" if self.command == "runs" => retained::render_list(&mut stdout, &data)?,
                 "result" | "status" if self.command == "status" => {
                     submission::render_status(&mut stdout, &data, false)?;
                 }
@@ -580,6 +583,7 @@ enum Command {
         path: PathBuf,
     },
     Submit(submission::Options),
+    Runs,
     Status(submission::Status),
     Logs(logging::Options),
     Cancel {
@@ -630,6 +634,7 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
                         | "access"
                         | "init"
                         | "submit"
+                        | "runs"
                         | "status"
                         | "logs"
                         | "cancel"
@@ -683,6 +688,7 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
             }
         }
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
+        [verb, rest @ ..] if *verb == "runs" && positional(rest).is_empty() => Command::Runs,
         [verb, rest @ ..] if *verb == "status" => Command::Status(parse_status(rest)?),
         [verb, rest @ ..] if *verb == "logs" => Command::Logs(parse_logs(rest)?),
         [verb, rest @ ..] if *verb == "cancel" => {
@@ -1199,6 +1205,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             submission::init(&session, &local::resolve(&root.path, &path), &share, output)
         }
         Command::Submit(options) => submission::submit(&session, &root, options, output),
+        Command::Runs => finite(output, retained::list(&session)),
         Command::Status(options) => submission::status(&session, &root, options, output),
         Command::Logs(options) => logging::read(&session, &root, options, output),
         Command::Cancel { selector, wait } => {
@@ -1235,6 +1242,7 @@ fn invocation_command(values: &[OsString]) -> &'static str {
         Some("describe") => "describe",
         Some("init") => "init",
         Some("submit") => "submit",
+        Some("runs") => "runs",
         Some("status") => "status",
         Some("logs") => "logs",
         Some("cancel") => "cancel",
@@ -1302,6 +1310,7 @@ fn main() -> ExitCode {
             Command::Revoke { .. } => "access revoke",
             Command::Init { .. } => "init",
             Command::Submit(_) => "submit",
+            Command::Runs => "runs",
             Command::Status(_) => "status",
             Command::Logs(_) => "logs",
             Command::Cancel { .. } => "cancel",

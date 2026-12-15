@@ -57,13 +57,9 @@ pub(crate) fn validate_observation(run: &Value) -> Result<()> {
         "expires_at",
     ];
     let publisher = &run["publisher"];
-    let recovery = &run["recovery"];
     let budget = &run["execution_budget"];
     if !has_fields(run, &fields)
-        || !["run_id", "version_id"]
-            .iter()
-            .all(|field| run[*field].as_str().is_some_and(local::uuid))
-        || !run["share"].as_str().is_some_and(local::share_ref)
+        || !valid_run_metadata(run)
         || !has_fields(publisher, &["user_id", "email"])
         || !publisher["user_id"].as_str().is_some_and(local::uuid)
         || !publisher["email"].as_str().is_some_and(|email| {
@@ -79,26 +75,13 @@ pub(crate) fn validate_observation(run: &Value) -> Result<()> {
             .as_u64()
             .is_some_and(|revision| revision <= 9_007_199_254_740_991)
         || !matches!(
-            run["state"].as_str(),
-            Some("queued" | "running" | "unknown" | "succeeded" | "failed" | "cancelled")
-        )
-        || !matches!(
             run["cancellation"].as_str(),
             Some("none" | "requested" | "unsupported" | "confirmed" | "superseded")
         )
-        || !valid_timestamp(&run["accepted_at"])
-        || !["started_at", "finished_at", "expires_at"]
+        || !["started_at", "finished_at"]
             .iter()
             .all(|field| nullable_timestamp(&run[*field]))
         || !run["logs_closed"].is_boolean()
-        || (!recovery.is_null()
-            && !(has_fields(recovery, &["reason", "deadline", "closed_at"])
-                && matches!(
-                    recovery["reason"].as_str(),
-                    Some("worker_unavailable" | "execution_or_delivery")
-                )
-                && valid_timestamp(&recovery["deadline"])
-                && nullable_timestamp(&recovery["closed_at"])))
         || (!budget.is_null()
             && !(has_fields(budget, &["seconds", "deadline", "requested_at"])
                 && budget["seconds"]
@@ -121,6 +104,54 @@ pub(crate) fn validate_observation(run: &Value) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_run_summary(run: &Value) -> Result<()> {
+    let fields = [
+        "run_id",
+        "share",
+        "share_name",
+        "version_id",
+        "accepted_at",
+        "state",
+        "result_ready",
+        "recovery",
+        "expires_at",
+    ];
+    if !has_fields(run, &fields)
+        || !valid_run_metadata(run)
+        || !run["share_name"]
+            .as_str()
+            .is_some_and(|name| crate::publication::label(name).is_ok())
+        || !run["result_ready"].is_boolean()
+    {
+        return Err(Error::local(
+            "The service returned invalid retained run metadata",
+        ));
+    }
+    Ok(())
+}
+
+fn valid_run_metadata(run: &Value) -> bool {
+    let recovery = &run["recovery"];
+    ["run_id", "version_id"]
+        .iter()
+        .all(|field| run[*field].as_str().is_some_and(local::uuid))
+        && run["share"].as_str().is_some_and(local::share_ref)
+        && matches!(
+            run["state"].as_str(),
+            Some("queued" | "running" | "unknown" | "succeeded" | "failed" | "cancelled")
+        )
+        && valid_timestamp(&run["accepted_at"])
+        && nullable_timestamp(&run["expires_at"])
+        && (recovery.is_null()
+            || (has_fields(recovery, &["reason", "deadline", "closed_at"])
+                && matches!(
+                    recovery["reason"].as_str(),
+                    Some("worker_unavailable" | "execution_or_delivery")
+                )
+                && valid_timestamp(&recovery["deadline"])
+                && nullable_timestamp(&recovery["closed_at"])))
 }
 
 fn has_fields(value: &Value, fields: &[&str]) -> bool {
