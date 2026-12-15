@@ -1166,7 +1166,10 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
         }
         Command::Runs => {
             if let Some(path) = &args.root {
-                local::Dir::open(&local::resolve(&env::current_dir()?, path), false)?;
+                let directory = local::resolve(&env::current_dir()?, path);
+                if !std::fs::metadata(directory).is_ok_and(|entry| entry.is_dir()) {
+                    return Err(Error::local("Could not access a safe local path"));
+                }
             }
             return finite(output, retained::list(&net::load_session()?));
         }

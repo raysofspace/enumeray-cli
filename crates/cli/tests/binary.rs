@@ -71,7 +71,9 @@ fn retained_listing_reaches_configuration_from_a_search_only_directory() {
         .unwrap()
         .join(format!("enumeray-runs-{}", uuid::Uuid::new_v4()));
     let directory = fixture.join("search-only");
+    let file = fixture.join("file");
     fs::create_dir_all(&directory).unwrap();
+    fs::write(&file, b"ordinary file").unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o100)).unwrap();
     let invoke = |options: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_enumeray"))
@@ -83,24 +85,32 @@ fn retained_listing_reaches_configuration_from_a_search_only_directory() {
             .unwrap()
     };
     let ordinary = invoke(&[]);
+    let selected = invoke(&["-C", "."]);
     let relative = invoke(&["-C", ".."]);
-    let missing = invoke(&["-C", "missing"]);
+    let missing = invoke(&["-C", "../missing"]);
+    let not_directory = invoke(&["-C", "../file"]);
     fs::remove_dir(&directory).unwrap();
+    fs::remove_file(&file).unwrap();
     fs::remove_dir(&fixture).unwrap();
 
-    for output in [ordinary, relative] {
+    for output in [ordinary, selected, relative] {
         assert_eq!(output.status.code(), Some(2));
         let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(body["command"], "runs");
         assert_eq!(body["event"], "error");
         assert_eq!(body["data"]["message"], "ENUMERAY_CONFIG must be absolute");
     }
-    assert_eq!(missing.status.code(), Some(1));
-    let body: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
-    assert_eq!(
-        body["data"]["message"],
-        "Could not access a safe local path"
-    );
+    for output in [missing, not_directory] {
+        assert_eq!(output.status.code(), Some(1));
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["command"], "runs");
+        assert_eq!(body["event"], "error");
+        assert_eq!(body["data"]["code"], "local_error");
+        assert_eq!(
+            body["data"]["message"],
+            "Could not access a safe local path"
+        );
+    }
 }
 
 #[test]
