@@ -15,8 +15,6 @@ in `ROADMAP.md` on v2. Check the service's recorded public pin against this
 checkout. Keep delivery status in that one progress record. For standalone
 public changes, use the requested feature and its catalogue evidence here.
 The service checkout's `CODEX-GOAL.md` coordinates delivery through M10.
-Use the [first M5 slice goal](CODEX-GOAL-M5-ISOLATION.md) after the maintainer
-authorizes concurrent-run isolation.
 
 ## Start with the specification
 
