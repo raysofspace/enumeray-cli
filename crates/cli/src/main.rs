@@ -158,6 +158,7 @@ impl Error {
             "share_offline",
             "version_changed",
             "run_expired",
+            "recovery_closed",
             "queue_full",
             "cancellation_unsupported",
             "invalid_transition",
@@ -191,6 +192,10 @@ impl Error {
         error.http_status = Some(status);
         if code == "cancellation_unsupported" {
             error.message = "The assigned job does not support cancellation".into();
+        }
+        if code == "recovery_closed" {
+            error.message =
+                "Recovery closed. Committed data remains available until expiry.".into();
         }
         let service_message = object["message"].as_str().unwrap_or_default();
         if code == "limit_exceeded"

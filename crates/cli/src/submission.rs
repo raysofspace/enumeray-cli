@@ -1482,7 +1482,7 @@ fn merge(run: &Dir, record: &mut Value, observation: Value) -> Result<()> {
     Ok(())
 }
 
-fn observation_order(previous: &Value, observation: &Value) -> Result<Ordering> {
+pub(crate) fn observation_order(previous: &Value, observation: &Value) -> Result<Ordering> {
     let revision = required_number(observation, "observation_revision")?;
     let older = required_number(previous, "observation_revision")?;
     match revision.cmp(&older) {
@@ -1496,7 +1496,15 @@ fn observation_order(previous: &Value, observation: &Value) -> Result<Ordering> 
         }
         Ordering::Greater => {}
     }
-    let fixed = ["publisher", "max_output_bytes", "description"];
+    let fixed = [
+        "run_id",
+        "share",
+        "version_id",
+        "accepted_at",
+        "publisher",
+        "max_output_bytes",
+        "description",
+    ];
     let settled = ["started_at", "finished_at", "result", "expires_at"];
     if fixed.iter().any(|key| previous[*key] != observation[*key])
         || settled
@@ -1509,8 +1517,7 @@ fn observation_order(previous: &Value, observation: &Value) -> Result<Ordering> 
             !previous["execution_budget"][*key].is_null()
                 && previous["execution_budget"][*key] != observation["execution_budget"][*key]
         })
-        || (previous["recovery"]["closed_at"].is_string()
-            && previous["recovery"] != observation["recovery"])
+        || previous["recovery"]["closed_at"].is_string()
     {
         return Err(revision_conflict());
     }

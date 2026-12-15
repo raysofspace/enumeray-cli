@@ -549,9 +549,7 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
             if assignment["assignment_id"] != journal["assignment_id"] {
                 return Err(Error::local("The journaled assignment did not reconcile"));
             }
-            if assignment["run"]["recovery"]["closed_at"].is_null() {
-                pending.push(assignment);
-            }
+            pending.push(assignment);
         }
     }
     Ok(pending)
@@ -578,6 +576,10 @@ fn claim(worker: &Worker, home: &Dir) -> Result<Option<Value>> {
 
 fn execution_terminal(state: &Value) -> bool {
     matches!(state.as_str(), Some("succeeded" | "failed" | "cancelled"))
+}
+
+fn recovery_closed(assignment: &Value) -> bool {
+    assignment["run"]["recovery"]["closed_at"].is_string()
 }
 
 struct RunTask<'scope> {
@@ -709,7 +711,7 @@ impl ExecutionContext<'_> {
         let run_id = required_id(&original["run"], "run_id")?.to_owned();
         let assignment_id = required_id(&original, "assignment_id")?.to_owned();
         let next_log = required_number(&original, "next_offset")?;
-        let logs_closed = original["run"]["logs_closed"] == true;
+        let logs_closed = original["run"]["logs_closed"] == true || recovery_closed(&original);
         let _lock = job.lock("assignment.lock")?;
         let logging = log_spool::Delivery::default();
         thread::scope(|scope| {
@@ -751,10 +753,11 @@ impl ExecutionContext<'_> {
         let assignment_id = required_id(&original, "assignment_id")?.to_owned();
         let endpoint = format!("/worker/assignments/{run_id}");
         let mut current = original;
+        let mut closed = recovery_closed(&current);
         let mut supervisor = None;
         let mut cancellation_control = None;
         if job.stat("launch.json")?.is_none() {
-            if self.interrupted.load(Ordering::Acquire) {
+            if closed || self.interrupted.load(Ordering::Acquire) {
                 return Ok(false);
             }
             let recovering_refusal = !newly_claimed;
@@ -831,11 +834,6 @@ impl ExecutionContext<'_> {
             let mut intent = json!({"schema_version": 1, "run_id": run_id, "assignment_id": assignment_id,
                 "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent",
                 "input_identity_sha256": input_identity});
-            if recovering_refusal {
-                job.remove_file("prelaunch-refusal.json")?;
-                job.sync()?;
-            }
-            job.write_json("launch.json", &intent)?;
             let checked = self.worker.validity()?;
             current = self.worker.inspect(&endpoint)?;
             if current["assignment_id"] != assignment_id
@@ -845,6 +843,9 @@ impl ExecutionContext<'_> {
                     != job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?["submission"]
             {
                 return Err(Error::local("The assignment changed before launch"));
+            }
+            if recovery_closed(&current) {
+                return Ok(false);
             }
             if current["run"]["state"] != "queued"
                 && !(recovering_refusal
@@ -861,6 +862,11 @@ impl ExecutionContext<'_> {
             }
             let validity = checked.earliest(self.worker.validity()?);
             validity.check()?;
+            if recovering_refusal {
+                job.remove_file("prelaunch-refusal.json")?;
+                job.sync()?;
+            }
+            job.write_json("launch.json", &intent)?;
             if current["run"]["cancellation"] == "requested" {
                 intent["state"] = json!("cancelled");
                 intent["started_at"] = Value::Null;
@@ -912,11 +918,12 @@ impl ExecutionContext<'_> {
                 ));
             }
             let state = required_string(&snapshot, "state")?;
-            if snapshot["started_at"].is_string()
+            if !closed
+                && snapshot["started_at"].is_string()
                 && (current["run"]["state"] == "queued"
                     || (supervisor.is_some() && current["run"]["state"] == "unknown"))
             {
-                current = report(
+                match report(
                     self.worker,
                     &endpoint,
                     &current,
@@ -924,7 +931,19 @@ impl ExecutionContext<'_> {
                     &snapshot["started_at"],
                     &Value::Null,
                     false,
-                )?;
+                ) {
+                    Ok(fresh) => {
+                        current = fresh;
+                        closed = recovery_closed(&current);
+                    }
+                    Err(error) if error.code == "recovery_closed" => closed = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            if closed {
+                logging.stop();
+                // Closing service recovery does not destroy or cancel the live local execution.
+                cancellation_control = None;
             }
             if matches!(state, "succeeded" | "failed" | "cancelled") {
                 break snapshot;
@@ -942,12 +961,16 @@ impl ExecutionContext<'_> {
                         "The local supervisor stopped without a durable outcome",
                     ));
                 }
-                if Instant::now() >= next_inspection {
+                if !closed && Instant::now() >= next_inspection {
                     next_inspection = Instant::now() + Duration::from_secs(1);
                     match self.worker.inspect(&endpoint) {
                         Ok(fresh) => {
                             check_same_assignment(&current, &fresh)?;
                             current = fresh;
+                            if recovery_closed(&current) {
+                                closed = true;
+                                continue;
+                            }
                         }
                         Err(error) if error.retryable() => continue,
                         Err(error) => return Err(error),
@@ -969,7 +992,17 @@ impl ExecutionContext<'_> {
                             &Value::Null,
                             true,
                         ) {
-                            Ok(updated) => current = updated,
+                            Ok(updated) => {
+                                current = updated;
+                                if recovery_closed(&current) {
+                                    closed = true;
+                                    continue;
+                                }
+                            }
+                            Err(error) if error.code == "recovery_closed" => {
+                                closed = true;
+                                continue;
+                            }
                             Err(error) if error.code == "invalid_transition" => continue,
                             Err(error) => return Err(error),
                         }
@@ -1003,7 +1036,7 @@ impl ExecutionContext<'_> {
                         }
                     }
                 }
-            } else {
+            } else if !closed {
                 return Err(Error::local(
                     "The prior launch has no proven terminal outcome",
                 ));
@@ -1013,8 +1046,8 @@ impl ExecutionContext<'_> {
         if let Some(mut supervisor) = supervisor {
             let _ = supervisor.wait();
         }
-        if !execution_terminal(&current["run"]["state"]) {
-            current = report(
+        if !closed && !execution_terminal(&current["run"]["state"]) {
+            match report(
                 self.worker,
                 &endpoint,
                 &current,
@@ -1022,9 +1055,19 @@ impl ExecutionContext<'_> {
                 &evidence["started_at"],
                 &evidence["finished_at"],
                 false,
-            )?;
+            ) {
+                Ok(fresh) => {
+                    current = fresh;
+                    closed = recovery_closed(&current);
+                }
+                Err(error) if error.code == "recovery_closed" => closed = true,
+                Err(error) => return Err(error),
+            }
         }
         occupied.store(false, Ordering::Release);
+        if closed {
+            return Ok(false);
+        }
         logging.terminal(evidence["started_at"].is_string());
         self.deliver(job, &endpoint, current)
     }
@@ -1040,11 +1083,15 @@ impl ExecutionContext<'_> {
                     check_same_assignment(&current, &fresh)?;
                     current = fresh;
                 }
+                if recovery_closed(&current) {
+                    return Err(Error::new(1, "recovery_closed", "Run recovery is closed"));
+                }
                 settle_result(self.worker, self.release, job, endpoint, &current)
                     .map_err(result_delivery_error)
             })();
             match outcome {
                 Ok(()) => return Ok(true),
+                Err(error) if error.code == "recovery_closed" => return Ok(false),
                 Err(error) if error.retryable() => {
                     eprintln!(
                         "Run {} delivery is pending. {error}",

@@ -1,7 +1,7 @@
 use crate::data_tree::{self, Entry, Fingerprint, directory_at, split};
 use crate::local::{self, Dir, canonical, required_number};
 use crate::net::{Session, check_collection_deadline};
-use crate::submission::copy_hashed;
+use crate::submission::{copy_hashed, observation_order};
 use crate::transfer::{self, Blob};
 use crate::{Error, Result};
 use rustix::fs::{FileType, Mode};
@@ -543,28 +543,10 @@ fn compatible(left: &Value, right: &Value) -> Result<bool> {
     } else {
         (right, left)
     };
-    let fixed = [
-        "run_id",
-        "share",
-        "version_id",
-        "accepted_at",
-        "publisher",
-        "max_output_bytes",
-        "description",
-        "state",
-        "cancellation",
-        "result",
-    ];
-    let settled = ["started_at", "finished_at", "expires_at"];
     Ok(!older["result"].is_null()
-        && fixed.iter().all(|key| older[*key] == newer[*key])
-        && settled
-            .iter()
-            .all(|key| older[*key].is_null() || older[*key] == newer[*key])
-        && (older["logs_closed"] != true || newer["logs_closed"] == true)
-        && ["execution_budget", "recovery"]
-            .iter()
-            .all(|key| older[*key] == newer[*key]))
+        && older["cancellation"] == newer["cancellation"]
+        && older["execution_budget"] == newer["execution_budget"]
+        && observation_order(older, newer).is_ok())
 }
 
 fn valid_finalized_observation(observation: &Value) -> bool {
