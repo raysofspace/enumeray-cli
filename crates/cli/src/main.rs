@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,7 +29,7 @@ const HELP: &str = "enumeray [--json] [-C DIR] <command>
 Development build, API major 2.
 
   auth login|status|logout   Manage the active account
-  share [PATH] [--name NAME] [--with EMAIL] [--max-input-bytes BYTES|default]
+  share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT] [--max-input-bytes BYTES|default]
                              Publish and serve a local program
   shares                     List accessible published shares
   describe SHARE             Show a published share's contract
@@ -504,6 +505,7 @@ enum Command {
         path: PathBuf,
         name: Option<String>,
         invite: Option<String>,
+        max_parallel: Option<NonZeroU32>,
         max_input_bytes: Option<Option<u64>>,
     },
     Shares,
@@ -825,6 +827,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
     let mut name = None;
     let mut invite = None;
     let mut max_input_bytes = None;
+    let mut max_parallel = None;
     let mut literal = false;
     while let Some(arg) = rest.next() {
         if !literal {
@@ -841,6 +844,19 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
                     ));
                 }
                 if name.replace(value.to_owned()).is_some() {
+                    return Err(Error::usage());
+                }
+                continue;
+            }
+            if let Some(value) = value_option(arg, "--max-parallel", &mut rest)? {
+                let count = value
+                    .to_str()
+                    .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
+                    .and_then(|text| text.parse::<NonZeroU32>().ok())
+                    .ok_or_else(|| {
+                        Error::invalid("Expected --max-parallel from 1 to 4294967295")
+                    })?;
+                if max_parallel.replace(count).is_some() {
                     return Err(Error::usage());
                 }
                 continue;
@@ -888,6 +904,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
         path: path.unwrap_or_else(|| PathBuf::from(".")),
         name,
         invite,
+        max_parallel,
         max_input_bytes,
     })
 }
@@ -966,6 +983,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             path,
             name,
             invite,
+            max_parallel,
             max_input_bytes,
         } => {
             let project = local::Dir::open(&local::resolve(&root.path, &path), false)?;
@@ -974,6 +992,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
                 &project,
                 name.as_deref(),
                 invite.as_deref(),
+                max_parallel,
                 max_input_bytes,
                 output,
             )

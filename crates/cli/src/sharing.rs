@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
+use std::num::NonZeroU32;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Child, Command, ExitStatus, Stdio};
@@ -38,6 +39,7 @@ pub fn serve(
     project: &Dir,
     name: Option<&str>,
     invite: Option<&str>,
+    max_parallel: Option<NonZeroU32>,
     max_input_bytes: Option<Option<u64>>,
     output: &Output,
 ) -> Result<u8> {
@@ -47,6 +49,7 @@ pub fn serve(
     let _project_lock = project_meta.lock("project.lock")?;
     let (binding, home) = prepare_binding(session, &project_meta)?;
     let _worker_lock = home.lock("worker.lock")?;
+    let max_parallel = parallel_limit(&home, max_parallel)?;
     let releases = home.ensure("releases")?;
     let runs = home.ensure("runs")?;
     let share = required_string(&binding, "share")?;
@@ -214,17 +217,7 @@ pub fn serve(
             interrupted: &interrupted,
             authority: &authority,
         };
-        for assignment in queued {
-            context.execute(assignment)?;
-        }
-        while !interrupted.load(Ordering::Acquire) && authority.load(Ordering::Acquire) {
-            worker.validity()?;
-            if let Some(assignment) = claim(&worker, &home, share, version)? {
-                context.execute(assignment)?;
-            } else {
-                thread::sleep(Duration::from_millis(200));
-            }
-        }
+        context.run_jobs(&home, queued, max_parallel)?;
         if !authority.load(Ordering::Acquire) {
             return Err(Error::local("The live worker lease could not be renewed"));
         }
@@ -245,6 +238,25 @@ pub fn serve(
         json!({"code": "interrupted", "message": "Sharing stopped", "retryable": false}),
     )?;
     Ok(130)
+}
+
+fn parallel_limit(home: &Dir, requested: Option<NonZeroU32>) -> Result<usize> {
+    let file = "settings.json";
+    let count = if let Some(requested) = requested {
+        requested.get()
+    } else if home.stat(file)?.is_some() {
+        let saved = home.json(file)?;
+        return saved["max_parallel"]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .and_then(NonZeroU32::new)
+            .map(|value| value.get() as usize)
+            .ok_or_else(|| Error::local("The saved parallel job limit is invalid"));
+    } else {
+        2
+    };
+    home.write_json(file, &json!({"max_parallel": count}))?;
+    Ok(count as usize)
 }
 
 fn project_binding(session: &Session, project: &Dir) -> Result<Option<Value>> {
@@ -528,7 +540,7 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
     Ok(pending)
 }
 
-fn claim(worker: &Worker, home: &Dir, share: &str, version: &str) -> Result<Option<Value>> {
+fn claim(worker: &Worker, home: &Dir) -> Result<Option<Value>> {
     let body = json!({"lease_id": worker.lease});
     let key = saved_key(home, "claim.json", &body)?;
     let assignment = worker
@@ -544,12 +556,16 @@ fn claim(worker: &Worker, home: &Dir, share: &str, version: &str) -> Result<Opti
         home.sync()?;
         return Ok(None);
     }
-    if assignment["run"]["share"] != share || assignment["run"]["version_id"] != version {
-        return Err(Error::local(
-            "The assignment does not match the live release",
-        ));
-    }
     Ok(Some(assignment))
+}
+
+fn execution_terminal(state: &Value) -> bool {
+    matches!(state.as_str(), Some("succeeded" | "failed" | "cancelled"))
+}
+
+struct RunTask<'scope> {
+    occupied: Arc<AtomicBool>,
+    thread: thread::ScopedJoinHandle<'scope, Result<()>>,
 }
 
 struct ExecutionContext<'a> {
@@ -563,9 +579,69 @@ struct ExecutionContext<'a> {
 }
 
 impl ExecutionContext<'_> {
-    fn execute(&self, original: Value) -> Result<()> {
-        let run_id = required_id(&original["run"], "run_id")?.to_owned();
-        let assignment_id = required_id(&original, "assignment_id")?.to_owned();
+    fn run_jobs(&self, home: &Dir, recovered: Vec<Value>, limit: usize) -> Result<()> {
+        thread::scope(|scope| {
+            let start = |assignment: Value, claimed: bool| -> Result<RunTask<'_>> {
+                let job = self.journal(&assignment)?;
+                if claimed {
+                    // This is the only writer of the claim key. A second
+                    // request can use a new key after the assignment is durable.
+                    home.remove_file("claim.json")?;
+                    home.sync()?;
+                }
+                let occupied = Arc::new(AtomicBool::new(!execution_terminal(
+                    &assignment["run"]["state"],
+                )));
+                let slot = Arc::clone(&occupied);
+                let thread = thread::Builder::new()
+                    .spawn_scoped(scope, move || self.execute(&job, assignment, &slot))?;
+                Ok(RunTask { occupied, thread })
+            };
+            let mut tasks = Vec::new();
+            let result = (|| {
+                for assignment in recovered {
+                    tasks.push(start(assignment, false)?);
+                }
+                loop {
+                    while let Some(index) = tasks.iter().position(|task| task.thread.is_finished())
+                    {
+                        tasks
+                            .swap_remove(index)
+                            .thread
+                            .join()
+                            .map_err(|_| Error::local("A run task stopped unexpectedly"))??;
+                    }
+                    if self.interrupted.load(Ordering::Acquire)
+                        || !self.authority.load(Ordering::Acquire)
+                    {
+                        return Ok(());
+                    }
+                    self.worker.validity()?;
+                    let occupied = tasks
+                        .iter()
+                        .filter(|task| task.occupied.load(Ordering::Acquire))
+                        .count();
+                    // Only the coordinator can claim. Its synchronous call owns
+                    // the last available reservation until a definitive reply.
+                    if occupied < limit
+                        && let Some(assignment) = claim(self.worker, home)?
+                    {
+                        tasks.push(start(assignment, true)?);
+                    } else {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            })();
+            if result.is_err() {
+                self.authority.store(false, Ordering::Release);
+            }
+            result
+        })
+    }
+
+    fn journal(&self, original: &Value) -> Result<Dir> {
+        let run_id = required_id(&original["run"], "run_id")?;
+        let assignment_id = required_id(original, "assignment_id")?;
         if original["digest"] != self.release.digest
             || original["run"]["version_id"] != self.version
             || original["run"]["share"] != self.share
@@ -576,10 +652,10 @@ impl ExecutionContext<'_> {
                 "Assignment does not match the pinned executable and input contract",
             ));
         }
-        let job = self.runs.ensure(&run_id)?;
+        let job = self.runs.ensure(run_id)?;
         let _lock = job.lock("assignment.lock")?;
         if job.stat("assignment.json")?.is_none() {
-            job.write_json("assignment.json", &original)?;
+            job.write_json("assignment.json", original)?;
         } else {
             let existing =
                 job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
@@ -592,6 +668,13 @@ impl ExecutionContext<'_> {
                 ));
             }
         }
+        Ok(job)
+    }
+
+    fn execute(&self, job: &Dir, original: Value, occupied: &AtomicBool) -> Result<()> {
+        let run_id = required_id(&original["run"], "run_id")?.to_owned();
+        let assignment_id = required_id(&original, "assignment_id")?.to_owned();
+        let _lock = job.lock("assignment.lock")?;
         let endpoint = format!("/worker/assignments/{run_id}");
         let mut current = original;
         let mut supervisor = None;
@@ -612,7 +695,7 @@ impl ExecutionContext<'_> {
             }
             let input = assigned_inputs(&declaration["files"], &submitted["entries"])?;
             let scratch = job.ensure("downloads")?;
-            let input_identity = prepare_execution(&job, &parameters, |inputs| {
+            let input_identity = prepare_execution(job, &parameters, |inputs| {
                 for entry in &input {
                     let (parent, name) = split(entry.path);
                     let folder = directory_at(inputs, parent)?;
@@ -745,10 +828,7 @@ impl ExecutionContext<'_> {
         if let Some(mut supervisor) = supervisor {
             let _ = supervisor.wait();
         }
-        if !matches!(
-            current["run"]["state"].as_str(),
-            Some("succeeded" | "failed" | "cancelled")
-        ) {
+        if !execution_terminal(&current["run"]["state"]) {
             current = report(
                 self.worker,
                 &endpoint,
@@ -758,24 +838,14 @@ impl ExecutionContext<'_> {
                 &evidence["finished_at"],
             )?;
         }
-        if !self.deliver(&job, &endpoint, current)? {
+        occupied.store(false, Ordering::Release);
+        if !self.deliver(job, &endpoint, current)? {
             return Ok(());
         }
         job.write_json(
             "delivered.json",
             &json!({"run_id": run_id, "assignment_id": assignment_id}),
         )?;
-        let home = Dir::open(
-            self.runs
-                .path
-                .parent()
-                .ok_or_else(|| Error::local("Missing worker state"))?,
-            false,
-        )?;
-        if home.stat("claim.json")?.is_some() {
-            home.remove_file("claim.json")?;
-            home.sync()?;
-        }
         Ok(())
     }
 
