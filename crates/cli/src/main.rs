@@ -51,6 +51,8 @@ Development build, API major 2.
                              Inspect a retained service run's output inventory
   logs [RUN] [--follow] [--stream stdout|stderr|all]
                              Read retained logs for a workspace run
+  logs --run-id RUN_ID [--follow] [--stream stdout|stderr|all]
+                             Read retained logs by service run ID
   cancel [RUN] [--wait]      Request cancellation of an accepted workspace run
   collect [RUN] [--wait] [--output DIR | --file PATH]
                              Verify and save a workspace run's results
@@ -591,7 +593,14 @@ enum Command {
     Runs,
     RetainedStatus(String),
     Status(submission::Status),
-    Logs(logging::Options),
+    Logs {
+        selector: Option<String>,
+        options: logging::Options,
+    },
+    RetainedLogs {
+        run_id: String,
+        options: logging::Options,
+    },
     Cancel {
         selector: Option<String>,
         wait: bool,
@@ -696,7 +705,7 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
         [verb, rest @ ..] if *verb == "submit" => Command::Submit(parse_submit(rest)?),
         [verb, rest @ ..] if *verb == "runs" && positional(rest).is_empty() => Command::Runs,
         [verb, rest @ ..] if *verb == "status" => parse_status(rest)?,
-        [verb, rest @ ..] if *verb == "logs" => Command::Logs(parse_logs(rest)?),
+        [verb, rest @ ..] if *verb == "logs" => parse_logs(rest)?,
         [verb, rest @ ..] if *verb == "cancel" => {
             let (mut selector, mut wait, mut literal) = (None, false, false);
             for argument in rest {
@@ -875,14 +884,7 @@ fn parse_status(args: &[&OsStr]) -> Result<Command> {
     let mut literal = false;
     let mut arguments = args.iter();
     while let Some(argument) = arguments.next() {
-        if !literal && let Some(value) = value_option(argument, "--run-id", &mut arguments)? {
-            let id = value
-                .to_str()
-                .filter(|value| local::uuid(value))
-                .ok_or_else(Error::usage)?;
-            if run_id.replace(id.to_owned()).is_some() {
-                return Err(Error::usage());
-            }
+        if !literal && run_id_option(argument, &mut arguments, &mut run_id)? {
             continue;
         }
         match argument.to_str() {
@@ -908,10 +910,11 @@ fn parse_status(args: &[&OsStr]) -> Result<Command> {
     }
 }
 
-fn parse_logs(args: &[&OsStr]) -> Result<logging::Options> {
+fn parse_logs(args: &[&OsStr]) -> Result<Command> {
     use logging::{Filter, Stream};
     let mut rest = args.iter();
     let mut selector = None;
+    let mut run_id = None;
     let mut filter = None;
     let mut follow = false;
     let mut literal = false;
@@ -919,6 +922,9 @@ fn parse_logs(args: &[&OsStr]) -> Result<logging::Options> {
         if !literal {
             if *argument == "--" {
                 literal = true;
+                continue;
+            }
+            if run_id_option(argument, &mut rest, &mut run_id)? {
                 continue;
             }
             if *argument == "--follow" && !follow {
@@ -946,11 +952,33 @@ fn parse_logs(args: &[&OsStr]) -> Result<logging::Options> {
             return Err(Error::usage());
         }
     }
-    Ok(logging::Options {
-        selector,
+    let options = logging::Options {
         filter: filter.unwrap_or_default(),
         follow,
-    })
+    };
+    match run_id {
+        Some(run_id) if selector.is_none() => Ok(Command::RetainedLogs { run_id, options }),
+        Some(_) => Err(Error::usage()),
+        None => Ok(Command::Logs { selector, options }),
+    }
+}
+
+fn run_id_option<'a>(
+    argument: &'a OsStr,
+    rest: &mut std::slice::Iter<'a, &'a OsStr>,
+    run_id: &mut Option<String>,
+) -> Result<bool> {
+    let Some(value) = value_option(argument, "--run-id", rest)? else {
+        return Ok(false);
+    };
+    let id = value
+        .to_str()
+        .filter(|value| local::uuid(value))
+        .ok_or_else(Error::usage)?;
+    if run_id.replace(id.to_owned()).is_some() {
+        return Err(Error::usage());
+    }
+    Ok(true)
 }
 
 fn help_flag(value: &OsStr) -> bool {
@@ -1188,7 +1216,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             )?;
             return Ok(0);
         }
-        command @ (Command::Runs | Command::RetainedStatus(_)) => {
+        command @ (Command::Runs | Command::RetainedStatus(_) | Command::RetainedLogs { .. }) => {
             if let Some(path) = &args.root {
                 let directory = local::resolve(&env::current_dir()?, path);
                 if !std::fs::metadata(directory).is_ok_and(|entry| entry.is_dir()) {
@@ -1196,12 +1224,16 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
                 }
             }
             let session = net::load_session()?;
-            let result = if let Command::RetainedStatus(run_id) = command {
-                retained::status(&session, &run_id)
-            } else {
-                retained::list(&session)
+            return match command {
+                Command::Runs => finite(output, retained::list(&session)),
+                Command::RetainedStatus(run_id) => {
+                    finite(output, retained::status(&session, &run_id))
+                }
+                Command::RetainedLogs { run_id, options } => {
+                    logging::read_retained(&session, &run_id, options, output)
+                }
+                _ => unreachable!(),
             };
-            return finite(output, result);
         }
         _ => {}
     }
@@ -1245,7 +1277,9 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
         }
         Command::Submit(options) => submission::submit(&session, &root, options, output),
         Command::Status(options) => submission::status(&session, &root, options, output),
-        Command::Logs(options) => logging::read(&session, &root, options, output),
+        Command::Logs { selector, options } => {
+            logging::read(&session, &root, selector.as_deref(), options, output)
+        }
         Command::Cancel { selector, wait } => {
             submission::cancel(&session, &root, selector.as_deref(), wait, output)
         }
@@ -1350,7 +1384,7 @@ fn main() -> ExitCode {
             Command::Submit(_) => "submit",
             Command::Runs => "runs",
             Command::Status(_) | Command::RetainedStatus(_) => "status",
-            Command::Logs(_) => "logs",
+            Command::Logs { .. } | Command::RetainedLogs { .. } => "logs",
             Command::Cancel { .. } => "cancel",
             Command::Collect(_) => "collect",
         },

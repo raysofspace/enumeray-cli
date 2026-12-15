@@ -39,11 +39,30 @@ fn nullable_offset<'de, D: Deserializer<'de>>(
 pub(crate) fn read(
     session: &Session,
     workspace: &Dir,
+    selector: Option<&str>,
     options: Options,
     output: &Output,
 ) -> Result<u8> {
-    let (local_id, run) =
-        submission::accepted_log_run(session, workspace, options.selector.as_deref())?;
+    let (local_id, run) = submission::accepted_log_run(session, workspace, selector)?;
+    read_run(session, &run, Some(&local_id), options, output)
+}
+
+pub(crate) fn read_retained(
+    session: &Session,
+    run: &str,
+    options: Options,
+    output: &Output,
+) -> Result<u8> {
+    read_run(session, run, None, options, output)
+}
+
+fn read_run(
+    session: &Session,
+    run: &str,
+    local_id: Option<&str>,
+    options: Options,
+    output: &Output,
+) -> Result<u8> {
     let session = session.clone();
     let endpoint = format!(
         "/runs/{run}/logs?stream={}&limit={PAGE_LIMIT}",
@@ -68,7 +87,7 @@ pub(crate) fn read(
             })
         },
     )?;
-    let mut sink = Sink::new(output, &options, &local_id)?;
+    let mut sink = Sink::new(output, &options, run, local_id)?;
     let diagnostic = match &sink {
         Sink::Human(human) => human.diagnostic(),
         _ => None,
@@ -78,6 +97,9 @@ pub(crate) fn read(
         Err(error) => {
             if let Sink::Human(mut human) = sink {
                 let _ = human.finish();
+                if local_id.is_none() && !human.started && diagnostic.is_none() {
+                    return Err(error);
+                }
             }
             Err(error)
         }
@@ -180,17 +202,23 @@ enum Sink<'a> {
 }
 
 impl<'a> Sink<'a> {
-    fn new(output: &'a Output, options: &Options, local_id: &str) -> Result<Self> {
+    fn new(
+        output: &'a Output,
+        options: &Options,
+        run: &str,
+        local_id: Option<&str>,
+    ) -> Result<Self> {
         if output.json {
             if options.follow {
                 return Ok(Self::Follow(output));
             }
-            return Ok(Self::Finite(Spool::open(local_id, options.filter)?));
+            return Ok(Self::Finite(Spool::open(run, local_id, options.filter)?));
         }
         Ok(Self::Human(Human {
             filter: options.filter,
             stdout: Text::stdout(),
             stderr: Text::stderr(),
+            started: false,
         }))
     }
 
@@ -239,13 +267,18 @@ struct Spool {
 }
 
 impl Spool {
-    fn open(local_id: &str, filter: Filter) -> Result<Self> {
+    fn open(run: &str, local_id: Option<&str>, filter: Filter) -> Result<Self> {
         let temp = std::env::temp_dir().canonicalize()?;
         let file = Dir::open(&temp, false)?.private_scratch()?;
-        let retry = format!(
-            "enumeray logs {local_id} --stream {} --follow --json",
-            filter.name()
-        );
+        let stream = filter.name();
+        let retry = match local_id {
+            Some(id) => format!(
+                "From the selected workspace, run `enumeray logs {id} --stream {stream} --follow --json`."
+            ),
+            None => {
+                format!("Run `enumeray logs --run-id {run} --stream {stream} --follow --json`.")
+            }
+        };
         let mut spool = Self {
             file,
             bytes: 0,
@@ -264,11 +297,7 @@ impl Spool {
                 "log_output_too_large",
                 "The finite log result exceeds its output limit",
             );
-            error.message = format!(
-                "{}. From the selected workspace, run `{}`.",
-                error.message, self.retry
-            )
-            .into();
+            error.message = format!("{}. {}", error.message, self.retry).into();
             return Err(error);
         }
         self.file.write_all(bytes)?;
@@ -306,6 +335,7 @@ struct Human {
     filter: Filter,
     stdout: Text,
     stderr: Text,
+    started: bool,
 }
 
 enum Diagnostic {
@@ -326,6 +356,7 @@ impl Diagnostic {
 
 impl Human {
     fn item(&mut self, stream: Stream, bytes: &[u8]) -> Result<()> {
+        self.started = true;
         match stream {
             Stream::Stdout => self.stdout.write(bytes, &mut io::stdout().lock()),
             Stream::Stderr => self.stderr.write(bytes, &mut io::stderr().lock()),
@@ -420,4 +451,33 @@ fn escaped_bytes(bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
         write!(out, "\\x{byte:02X}")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finite_overflow_keeps_the_log_selector_in_the_follow_hint() {
+        let run = "550e8400-e29b-41d4-a716-446655440003";
+        let filter = Filter::Only(Stream::Stderr);
+        for (local_id, hint) in [
+            (
+                Some("LocalRun"),
+                "From the selected workspace, run `enumeray logs LocalRun --stream stderr --follow --json`."
+                    .to_owned(),
+            ),
+            (
+                None,
+                format!("Run `enumeray logs --run-id {run} --stream stderr --follow --json`."),
+            ),
+        ] {
+            let mut spool = Spool::open(run, local_id, filter).unwrap();
+            spool.bytes = SPOOL_BYTES;
+            let error = spool.write(b"x").unwrap_err();
+            assert_eq!(error.code, "log_output_too_large");
+            assert!(!error.retryable());
+            assert!(error.message.ends_with(&hint));
+        }
+    }
 }

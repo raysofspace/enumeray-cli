@@ -50,6 +50,7 @@ fn sharing_help_needs_neither_a_deployment_nor_a_workspace() {
         vec!["shares", "-h"],
         vec!["runs", "--help"],
         vec!["status", "--help"],
+        vec!["logs", "--help"],
         vec!["describe", "--help"],
         vec!["access", "invite", "--help"],
         vec!["access", "accept", "-h"],
@@ -93,6 +94,8 @@ fn retained_run_commands_reach_configuration_from_a_search_only_directory() {
         vec!["runs"],
         vec!["status", "--run-id", SERVICE_RUN_ID, "--outputs"],
         vec!["status", "--outputs", joined.as_str()],
+        vec!["logs", "--run-id", SERVICE_RUN_ID, "--stream", "stderr"],
+        vec!["logs", "--follow", "--stream=all", joined.as_str()],
     ];
     let invocations = commands.map(|args| {
         (
@@ -135,25 +138,46 @@ fn retained_run_commands_reach_configuration_from_a_search_only_directory() {
 }
 
 #[test]
-fn service_run_status_rejects_bad_selectors_before_deployment_lookup() {
+fn service_run_commands_reject_bad_selectors_before_deployment_lookup() {
     let uppercase = SERVICE_RUN_ID.to_uppercase();
     for args in [
-        vec!["--run-id", "invalid", "--outputs"],
-        vec!["--run-id", uppercase.as_str(), "--outputs"],
-        vec!["--run-id", SERVICE_RUN_ID],
-        vec!["--run-id", SERVICE_RUN_ID, "--watch", "--outputs"],
-        vec!["--run-id", SERVICE_RUN_ID, "--watch"],
-        vec!["LocalAlias", "--run-id", SERVICE_RUN_ID, "--outputs"],
+        vec!["status", "--run-id", "invalid", "--outputs"],
+        vec!["status", "--run-id", uppercase.as_str(), "--outputs"],
+        vec!["status", "--run-id", SERVICE_RUN_ID],
+        vec!["status", "--run-id", SERVICE_RUN_ID, "--watch", "--outputs"],
+        vec!["status", "--run-id", SERVICE_RUN_ID, "--watch"],
         vec![
+            "status",
+            "LocalAlias",
+            "--run-id",
+            SERVICE_RUN_ID,
+            "--outputs",
+        ],
+        vec![
+            "status",
             "--run-id",
             SERVICE_RUN_ID,
             "--run-id",
             SERVICE_RUN_ID,
             "--outputs",
         ],
+        vec!["logs", "--run-id"],
+        vec!["logs", "--run-id", "invalid"],
+        vec!["logs", "--run-id", uppercase.as_str()],
+        vec!["logs", "LocalAlias", "--run-id", SERVICE_RUN_ID],
+        vec!["logs", "--run-id", SERVICE_RUN_ID, "LocalAlias"],
+        vec![
+            "logs",
+            "--run-id",
+            SERVICE_RUN_ID,
+            "--run-id",
+            SERVICE_RUN_ID,
+        ],
+        vec!["logs", "--run-id", SERVICE_RUN_ID, "--stream", "invalid"],
     ] {
+        let command = args[0];
         let output = Command::new(env!("CARGO_BIN_EXE_enumeray"))
-            .args(["--json", "status"])
+            .arg("--json")
             .args(args)
             .env("ENUMERAY_CONFIG", "relative-config.json")
             .output()
@@ -161,7 +185,7 @@ fn service_run_status_rejects_bad_selectors_before_deployment_lookup() {
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stderr.is_empty());
         let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(body["command"], "status");
+        assert_eq!(body["command"], command);
         assert_eq!(body["event"], "error");
         assert_eq!(body["data"]["code"], "invalid_invocation");
     }

@@ -2,7 +2,7 @@ mod reader;
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use reader::read;
+pub(crate) use reader::{read, read_retained};
 
 pub(crate) const RECORD_BYTES: usize = 65_536;
 pub(crate) const MAX_OFFSET: u64 = 9_007_199_254_740_991;
@@ -53,7 +53,6 @@ impl Filter {
 }
 
 pub(crate) struct Options {
-    pub selector: Option<String>,
     pub filter: Filter,
     pub follow: bool,
 }
