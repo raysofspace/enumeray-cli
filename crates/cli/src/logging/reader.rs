@@ -93,7 +93,8 @@ fn read_run(
         _ => None,
     };
     let consumed = consume(&requests, &options, &mut sink);
-    let payload_started = matches!(&sink, Sink::Human(human) if human.started);
+    let payload_started =
+        matches!(&sink, Sink::Human(human) if human.stdout.raw_started || human.stderr.raw_started);
     let result = match consumed {
         Ok((closed, truncated)) => sink.finish(closed, truncated, || requests.check()),
         Err(error) => {
@@ -258,7 +259,7 @@ impl<'a> Sink<'a> {
             filter: options.filter,
             stdout: Text::stdout(),
             stderr: Text::stderr(),
-            started: false,
+            retained: local_id.is_none(),
         }))
     }
 
@@ -375,7 +376,7 @@ struct Human {
     filter: Filter,
     stdout: Text,
     stderr: Text,
-    started: bool,
+    retained: bool,
 }
 
 enum Diagnostic {
@@ -401,7 +402,6 @@ impl Diagnostic {
 
 impl Human {
     fn item(&mut self, stream: Stream, bytes: &[u8]) -> Result<()> {
-        self.started = true;
         match stream {
             Stream::Stdout => self.stdout.write(bytes, &mut io::stdout().lock()),
             Stream::Stderr => self.stderr.write(bytes, &mut io::stderr().lock()),
@@ -419,8 +419,11 @@ impl Human {
     }
 
     fn truncated(&mut self, offset: u64) -> Result<()> {
+        let message = format!("enumeray: logs truncated at offset {offset}");
         if let Some(diagnostic) = self.diagnostic() {
-            diagnostic.write(&format!("enumeray: logs truncated at offset {offset}"))?;
+            diagnostic.write(&message)?;
+        } else if self.retained {
+            let _ = Diagnostic::Tty.write(&message);
         }
         Ok(())
     }
@@ -433,6 +436,7 @@ impl Human {
 
 struct Text {
     terminal: bool,
+    raw_started: bool,
     suffix: Vec<u8>,
 }
 
@@ -440,6 +444,7 @@ impl Text {
     fn stdout() -> Self {
         Self {
             terminal: io::stdout().is_terminal(),
+            raw_started: false,
             suffix: Vec::new(),
         }
     }
@@ -447,13 +452,24 @@ impl Text {
     fn stderr() -> Self {
         Self {
             terminal: io::stderr().is_terminal(),
+            raw_started: false,
             suffix: Vec::new(),
         }
     }
 
-    fn write(&mut self, bytes: &[u8], out: &mut impl Write) -> Result<()> {
+    fn write(&mut self, mut bytes: &[u8], out: &mut impl Write) -> Result<()> {
         if !self.terminal {
-            out.write_all(bytes)?;
+            while !bytes.is_empty() {
+                match out.write(bytes) {
+                    Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                    Ok(written) => {
+                        self.raw_started = true;
+                        bytes = &bytes[written..];
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
             out.flush()?;
             return Ok(());
         }
@@ -501,6 +517,24 @@ fn escaped_bytes(bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_payload_starts_only_after_a_successful_write() {
+        let mut text = Text {
+            terminal: false,
+            raw_started: false,
+            suffix: Vec::new(),
+        };
+        let mut unavailable = &mut [][..];
+        assert!(text.write(b"output", &mut unavailable).is_err());
+        assert!(!text.raw_started);
+
+        let mut one_byte = [0];
+        let mut partial = &mut one_byte[..];
+        assert!(text.write(b"output", &mut partial).is_err());
+        assert!(text.raw_started);
+        assert_eq!(one_byte, [b'o']);
+    }
 
     #[test]
     fn retained_raw_log_error_falls_back_to_standard_diagnostic_only_before_payload() {
