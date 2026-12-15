@@ -54,6 +54,8 @@ Development build, API major 2.
   logs --run-id RUN_ID [--follow] [--stream stdout|stderr|all]
                              Read retained logs by service run ID
   cancel [RUN] [--wait]      Request cancellation of an accepted workspace run
+  cancel --run-id RUN_ID [--wait]
+                             Request cancellation by service run ID
   collect [RUN] [--wait] [--output DIR | --file PATH]
                              Verify and save a workspace run's results
   access invite SHARE EMAIL  Create a private invitation file
@@ -505,7 +507,11 @@ impl Output {
                     submission::render_status(&mut stdout, &data, false)?;
                 }
                 "result" if self.command == "cancel" => {
-                    let id = local::required_string(&data, "local_id")?;
+                    let id = if data["run_id"].is_string() {
+                        local::required_id(&data, "run_id")?
+                    } else {
+                        local::required_string(&data, "local_id")?
+                    };
                     let observation = &data["observation"];
                     let state = local::required_string(observation, "state")?;
                     let cancellation = local::required_string(observation, "cancellation")?;
@@ -603,6 +609,10 @@ enum Command {
     },
     Cancel {
         selector: Option<String>,
+        wait: bool,
+    },
+    RetainedCancel {
+        run_id: String,
         wait: bool,
     },
     Collect(submission::Collect),
@@ -708,7 +718,12 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
         [verb, rest @ ..] if *verb == "logs" => parse_logs(rest)?,
         [verb, rest @ ..] if *verb == "cancel" => {
             let (mut selector, mut wait, mut literal) = (None, false, false);
-            for argument in rest {
+            let mut run_id = None;
+            let mut arguments = rest.iter();
+            while let Some(argument) = arguments.next() {
+                if !literal && run_id_option(argument, &mut arguments, &mut run_id)? {
+                    continue;
+                }
                 match argument.to_str() {
                     Some("--") if !literal => literal = true,
                     Some("--wait") if !literal && !wait => wait = true,
@@ -718,7 +733,11 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
                     _ => return Err(Error::usage()),
                 }
             }
-            Command::Cancel { selector, wait }
+            match run_id {
+                Some(run_id) if selector.is_none() => Command::RetainedCancel { run_id, wait },
+                Some(_) => return Err(Error::usage()),
+                None => Command::Cancel { selector, wait },
+            }
         }
         [verb, rest @ ..] if *verb == "collect" => {
             let mut options = submission::Collect {
@@ -1216,7 +1235,10 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             )?;
             return Ok(0);
         }
-        command @ (Command::Runs | Command::RetainedStatus(_) | Command::RetainedLogs { .. }) => {
+        command @ (Command::Runs
+        | Command::RetainedStatus(_)
+        | Command::RetainedLogs { .. }
+        | Command::RetainedCancel { .. }) => {
             if let Some(path) = &args.root {
                 let directory = local::resolve(&env::current_dir()?, path);
                 if !std::fs::metadata(directory).is_ok_and(|entry| entry.is_dir()) {
@@ -1231,6 +1253,9 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
                 }
                 Command::RetainedLogs { run_id, options } => {
                     logging::read_retained(&session, &run_id, options, output)
+                }
+                Command::RetainedCancel { run_id, wait } => {
+                    finite(output, retained::cancel(&session, &run_id, wait))
                 }
                 _ => unreachable!(),
             };
@@ -1385,7 +1410,7 @@ fn main() -> ExitCode {
             Command::Runs => "runs",
             Command::Status(_) | Command::RetainedStatus(_) => "status",
             Command::Logs { .. } | Command::RetainedLogs { .. } => "logs",
-            Command::Cancel { .. } => "cancel",
+            Command::Cancel { .. } | Command::RetainedCancel { .. } => "cancel",
             Command::Collect(_) => "collect",
         },
         Err(_) => invocation_command(&values),

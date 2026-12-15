@@ -1346,7 +1346,7 @@ fn verify_frozen_inputs(run: &Dir, record: &Value, deadline: Option<Instant>) ->
     check()
 }
 
-fn terminal(state: &Value) -> bool {
+pub(crate) fn terminal(state: &Value) -> bool {
     state
         .as_str()
         .is_some_and(|s| matches!(s, "succeeded" | "failed" | "cancelled"))

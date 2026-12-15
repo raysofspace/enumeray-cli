@@ -1,11 +1,14 @@
 use crate::collection::{validate_observation, validate_run_summary};
 use crate::local::{required_id, required_string};
-use crate::net::{Session, with_cursor};
+use crate::net::{InterruptibleRequest, Session, with_cursor};
 use crate::{Error, Result, submission, terminal_line, transfer};
 use reqwest::Method;
 use serde_json::{Value, json};
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::thread;
+use std::time::Duration;
 
 pub(crate) fn list(session: &Session) -> Result<Value> {
     let runs = pages(|path| {
@@ -20,13 +23,77 @@ pub(crate) fn status(session: &Session, run_id: &str) -> Result<Value> {
 }
 
 fn status_result(run_id: &str, observation: Value) -> Result<Value> {
-    validate_observation(&observation)?;
+    validate_selected_observation(run_id, &observation)?;
+    Ok(json!({"run_id": run_id, "observation": observation}))
+}
+
+fn validate_selected_observation(run_id: &str, observation: &Value) -> Result<()> {
+    validate_observation(observation)?;
     if observation["run_id"] != run_id {
         return Err(Error::local(
             "The observation does not match the selected service run",
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn cancel(session: &Session, run_id: &str, wait: bool) -> Result<Value> {
+    let session = session.clone();
+    let selected = run_id.to_owned();
+    let requests =
+        InterruptibleRequest::open("Run cancellation stopped", move |method, stopped| {
+            submission::request_observation(&session, &selected, method, None, Some(stopped))
+        })?;
+    cancel_result(run_id, wait, |method| {
+        if method == Method::GET {
+            thread::sleep(Duration::from_millis(200));
+        }
+        requests.request(method)
+    })
+}
+
+fn cancel_result(
+    run_id: &str,
+    wait: bool,
+    mut request: impl FnMut(Method) -> Result<Value>,
+) -> Result<Value> {
+    let mut fetch = |method| {
+        let observation = request(method)?;
+        validate_selected_observation(run_id, &observation)?;
+        Ok(observation)
+    };
+    let mut observation =
+        fetch(Method::POST).map_err(|error| cancel_error(error, run_id, wait, None))?;
+    while wait && !submission::terminal(&observation["state"]) {
+        let on_failure = |error| cancel_error(error, run_id, wait, Some(&observation));
+        if observation["recovery"]["closed_at"].is_string() {
+            return Err(on_failure(Error::new(
+                1,
+                "recovery_closed",
+                "Run recovery closed before termination",
+            )));
+        }
+        let next = fetch(Method::GET).map_err(&on_failure)?;
+        if submission::observation_order(&observation, &next).map_err(on_failure)?
+            == Ordering::Greater
+        {
+            observation = next;
+        }
+    }
     Ok(json!({"run_id": run_id, "observation": observation}))
+}
+
+fn cancel_error(error: Error, run_id: &str, wait: bool, observation: Option<&Value>) -> Error {
+    let flag = if wait { " --wait" } else { "" };
+    let mut details = json!({"run_id": run_id});
+    if let Some(observation) = observation {
+        details["observation"] = observation.clone();
+    }
+    error
+        .with_recovery_action(&format!(
+            "Repeat `enumeray cancel --run-id {run_id}{flag}` to reconcile the cancellation request."
+        ))
+        .with_details(details)
 }
 
 fn pages(mut fetch: impl FnMut(&str) -> Result<Value>) -> Result<Vec<Value>> {
@@ -144,6 +211,13 @@ fn render_recovery(out: &mut impl Write, recovery: &Value) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn meter_observation() -> Value {
+        let record: Value =
+            serde_json::from_str(include_str!("../../../spec/verification/meter-run.json"))
+                .unwrap();
+        record["observation"].clone()
+    }
+
     fn summary(number: u8) -> Value {
         json!({
             "run_id": format!("550e8400-e29b-41d4-a716-4466554400{number:02}"),
@@ -243,11 +317,9 @@ mod tests {
 
     #[test]
     fn service_status_validates_the_selected_run_and_renders_each_inventory_state() {
-        let record: Value =
-            serde_json::from_str(include_str!("../../../spec/verification/meter-run.json"))
-                .unwrap();
-        let run_id = required_id(&record["observation"], "run_id").unwrap();
-        let mut observation = record["observation"].clone();
+        let original_observation = meter_observation();
+        let run_id = required_id(&original_observation, "run_id").unwrap();
+        let mut observation = original_observation.clone();
         let original = status_result(run_id, observation.clone()).unwrap();
         assert_eq!(
             original,
@@ -301,5 +373,95 @@ mod tests {
                 .contains("Output inventory unavailable\n  Download deadline 2026-12-16T11:00:06Z")
         );
         assert!(output.contains("Recovery closed 2026-12-11T11:00:06Z"));
+    }
+
+    fn pending_cancellation() -> Value {
+        let mut observation = meter_observation();
+        observation["observation_revision"] = json!(2);
+        observation["state"] = json!("running");
+        observation["cancellation"] = json!("requested");
+        observation["finished_at"] = Value::Null;
+        observation["result"] = Value::Null;
+        observation["logs_closed"] = json!(false);
+        observation["expires_at"] = Value::Null;
+        observation
+    }
+
+    #[test]
+    fn retained_cancellation_waits_for_current_execution_without_waiting_for_delivery() {
+        let pending = pending_cancellation();
+        let run_id = required_id(&pending, "run_id").unwrap();
+        let result = cancel_result(run_id, false, |method| {
+            assert_eq!(method, Method::POST);
+            Ok(pending.clone())
+        })
+        .unwrap();
+        assert_eq!(result, json!({"run_id": run_id, "observation": pending}));
+
+        let mut older = pending.clone();
+        older["observation_revision"] = json!(1);
+        older["cancellation"] = json!("none");
+        let mut terminal = pending.clone();
+        terminal["observation_revision"] = json!(3);
+        terminal["state"] = json!("succeeded");
+        terminal["cancellation"] = json!("superseded");
+        terminal["finished_at"] = json!("2026-12-11T09:00:08Z");
+        let mut replies = [
+            (Method::POST, pending.clone()),
+            (Method::GET, older),
+            (Method::GET, pending.clone()),
+            (Method::GET, terminal.clone()),
+        ]
+        .into_iter();
+        let result = cancel_result(run_id, true, |method| {
+            let (expected, observation) = replies.next().expect("unexpected cancellation poll");
+            assert_eq!(method, expected);
+            Ok(observation)
+        })
+        .unwrap();
+        assert_eq!(result, json!({"run_id": run_id, "observation": terminal}));
+        assert!(replies.next().is_none());
+    }
+
+    #[test]
+    fn retained_cancellation_preserves_last_trustworthy_observation_on_failure() {
+        let pending = pending_cancellation();
+        let run_id = required_id(&pending, "run_id").unwrap();
+        let mut conflicting = pending.clone();
+        conflicting["cancellation"] = json!("none");
+        let mut foreign = pending.clone();
+        foreign["run_id"] = json!("550e8400-e29b-41d4-a716-446655440004");
+        let mut closed = pending.clone();
+        closed["observation_revision"] = json!(3);
+        closed["state"] = json!("unknown");
+        closed["recovery"] = json!({"reason": "execution_or_delivery",
+            "deadline": "2026-12-11T11:00:05Z", "closed_at": "2026-12-11T11:00:06Z"});
+        closed["expires_at"] = json!("2026-12-16T11:00:06Z");
+
+        for (next, code, last) in [
+            (Ok(conflicting), "revision_conflict", &pending),
+            (Ok(foreign), "local_error", &pending),
+            (Ok(closed.clone()), "recovery_closed", &closed),
+            (Err(Error::network()), "network_error", &pending),
+        ] {
+            let mut replies =
+                [(Method::POST, Ok(pending.clone())), (Method::GET, next)].into_iter();
+            let error = cancel_result(run_id, true, |method| {
+                let (expected, reply) = replies.next().expect("unexpected cancellation poll");
+                assert_eq!(method, expected);
+                reply
+            })
+            .unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(error.data()["run_id"], run_id);
+            assert_eq!(&error.data()["observation"], last);
+            if code == "network_error" {
+                assert!(
+                    error
+                        .message
+                        .contains(&format!("enumeray cancel --run-id {run_id} --wait"))
+                );
+            }
+        }
     }
 }

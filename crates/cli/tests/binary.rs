@@ -51,6 +51,7 @@ fn sharing_help_needs_neither_a_deployment_nor_a_workspace() {
         vec!["runs", "--help"],
         vec!["status", "--help"],
         vec!["logs", "--help"],
+        vec!["cancel", "--help"],
         vec!["describe", "--help"],
         vec!["access", "invite", "--help"],
         vec!["access", "accept", "-h"],
@@ -96,6 +97,8 @@ fn retained_run_commands_reach_configuration_from_a_search_only_directory() {
         vec!["status", "--outputs", joined.as_str()],
         vec!["logs", "--run-id", SERVICE_RUN_ID, "--stream", "stderr"],
         vec!["logs", "--follow", "--stream=all", joined.as_str()],
+        vec!["cancel", "--run-id", SERVICE_RUN_ID],
+        vec!["cancel", "--wait", joined.as_str()],
     ];
     let invocations = commands.map(|args| {
         (
@@ -174,6 +177,19 @@ fn service_run_commands_reject_bad_selectors_before_deployment_lookup() {
             SERVICE_RUN_ID,
         ],
         vec!["logs", "--run-id", SERVICE_RUN_ID, "--stream", "invalid"],
+        vec!["cancel", "--run-id"],
+        vec!["cancel", "--run-id", "invalid"],
+        vec!["cancel", "--run-id", uppercase.as_str()],
+        vec!["cancel", "LocalAlias", "--run-id", SERVICE_RUN_ID],
+        vec!["cancel", "--run-id", SERVICE_RUN_ID, "LocalAlias"],
+        vec![
+            "cancel",
+            "--run-id",
+            SERVICE_RUN_ID,
+            "--run-id",
+            SERVICE_RUN_ID,
+        ],
+        vec!["cancel", "--run-id", SERVICE_RUN_ID, "--wait", "--wait"],
     ] {
         let command = args[0];
         let output = Command::new(env!("CARGO_BIN_EXE_enumeray"))
