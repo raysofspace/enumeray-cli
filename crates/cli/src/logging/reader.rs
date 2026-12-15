@@ -141,15 +141,19 @@ fn report_human_error(
     Ok(error.status)
 }
 
-fn retained_log_error(error: Error, run: &str, options: &Options, json: bool) -> Error {
+fn retained_log_error(mut error: Error, run: &str, options: &Options, json: bool) -> Error {
     let stream = options.filter.name();
     let follow = if options.follow { " --follow" } else { "" };
     let json = if json { " --json" } else { "" };
-    error
-        .with_recovery_action(&format!(
-            "Run `enumeray logs --run-id {run} --stream {stream}{follow}{json}` to replay retained history."
-        ))
-        .with_details(json!({"run_id": run}))
+    let recovery = format!(
+        "Run `enumeray logs --run-id {run} --stream {stream}{follow}{json}` to replay retained history."
+    );
+    if error.code == "log_gap" {
+        error.message = format!("{}. {recovery}", error.message.trim_end_matches('.')).into();
+    } else {
+        error = error.with_recovery_action(&recovery);
+    }
+    error.with_details(json!({"run_id": run}))
 }
 
 fn consume(
