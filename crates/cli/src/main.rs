@@ -1164,6 +1164,12 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             )?;
             return Ok(0);
         }
+        Command::Runs => {
+            if let Some(path) = &args.root {
+                local::Dir::open(&local::resolve(&env::current_dir()?, path), false)?;
+            }
+            return finite(output, retained::list(&net::load_session()?));
+        }
         _ => {}
     }
     let current = env::current_dir()?;
@@ -1205,7 +1211,6 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             submission::init(&session, &local::resolve(&root.path, &path), &share, output)
         }
         Command::Submit(options) => submission::submit(&session, &root, options, output),
-        Command::Runs => finite(output, retained::list(&session)),
         Command::Status(options) => submission::status(&session, &root, options, output),
         Command::Logs(options) => logging::read(&session, &root, options, output),
         Command::Cancel { selector, wait } => {
