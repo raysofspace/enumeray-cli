@@ -42,7 +42,8 @@ pub(crate) fn read(
     options: Options,
     output: &Output,
 ) -> Result<u8> {
-    let run = submission::accepted_run_id(session, workspace, options.selector.as_deref())?;
+    let (local_id, run) =
+        submission::accepted_log_run(session, workspace, options.selector.as_deref())?;
     let session = session.clone();
     let endpoint = format!(
         "/runs/{run}/logs?stream={}&limit={PAGE_LIMIT}",
@@ -67,7 +68,38 @@ pub(crate) fn read(
             })
         },
     )?;
-    let mut sink = Sink::new(output, &options)?;
+    let mut sink = Sink::new(output, &options, &local_id)?;
+    let diagnostic = match &sink {
+        Sink::Human(human) => human.diagnostic(),
+        _ => None,
+    };
+    let result = match consume(&requests, &options, &mut sink) {
+        Ok((closed, truncated)) => sink.finish(closed, truncated, || requests.check()),
+        Err(error) => {
+            if let Sink::Human(mut human) = sink {
+                let _ = human.finish();
+            }
+            Err(error)
+        }
+    };
+    match result {
+        Ok(()) => Ok(0),
+        Err(error) if output.json => Err(error),
+        Err(error) => {
+            if let Some(diagnostic) = diagnostic {
+                let _ = diagnostic.write(&format!("enumeray: {error}"));
+            }
+            Ok(error.status)
+        }
+    }
+}
+
+fn consume(
+    requests: &InterruptibleRequest<(Option<String>, bool)>,
+    options: &Options,
+    sink: &mut Sink<'_>,
+) -> Result<(bool, Option<u64>)> {
+    let follow = options.follow;
     let mut cursor = None;
     let mut drained = false;
     let mut last = None;
@@ -125,8 +157,7 @@ pub(crate) fn read(
         }
         if (follow && page.closed) || (!follow && page.snapshot_end) {
             requests.check()?;
-            sink.finish(page.closed, truncated, || requests.check())?;
-            return Ok(0);
+            return Ok((page.closed, truncated));
         }
         // A cursor becomes reusable only after its complete page is consumed.
         cursor = Some(page.next_cursor);
@@ -149,12 +180,12 @@ enum Sink<'a> {
 }
 
 impl<'a> Sink<'a> {
-    fn new(output: &'a Output, options: &Options) -> Result<Self> {
+    fn new(output: &'a Output, options: &Options, local_id: &str) -> Result<Self> {
         if output.json {
             if options.follow {
                 return Ok(Self::Follow(output));
             }
-            return Ok(Self::Finite(Spool::open(options)?));
+            return Ok(Self::Finite(Spool::open(local_id, options.filter)?));
         }
         Ok(Self::Human(Human {
             filter: options.filter,
@@ -208,16 +239,12 @@ struct Spool {
 }
 
 impl Spool {
-    fn open(options: &Options) -> Result<Self> {
+    fn open(local_id: &str, filter: Filter) -> Result<Self> {
         let temp = std::env::temp_dir().canonicalize()?;
         let file = Dir::open(&temp, false)?.private_scratch()?;
-        let selector = options
-            .selector
-            .as_ref()
-            .map_or_else(String::new, |run| format!(" {run}"));
         let retry = format!(
-            "enumeray logs{selector} --stream {} --follow --json",
-            options.filter.name()
+            "enumeray logs {local_id} --stream {} --follow --json",
+            filter.name()
         );
         let mut spool = Self {
             file,
@@ -232,12 +259,17 @@ impl Spool {
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
         let written = self.bytes + bytes.len() as u64;
         if written > SPOOL_BYTES {
-            return Err(Error::new(
+            let mut error = Error::new(
                 1,
                 "log_output_too_large",
                 "The finite log result exceeds its output limit",
+            );
+            error.message = format!(
+                "{}. From the selected workspace, run `{}`.",
+                error.message, self.retry
             )
-            .with_recovery_action(&format!("Stream the same history with `{}`.", self.retry)));
+            .into();
+            return Err(error);
         }
         self.file.write_all(bytes)?;
         self.bytes = written;
@@ -276,6 +308,22 @@ struct Human {
     stderr: Text,
 }
 
+enum Diagnostic {
+    Stdout,
+    Stderr,
+}
+
+impl Diagnostic {
+    fn write(self, message: &str) -> Result<()> {
+        let message = terminal_text(message);
+        match self {
+            Self::Stdout => writeln!(io::stdout().lock(), "{message}")?,
+            Self::Stderr => writeln!(io::stderr().lock(), "{message}")?,
+        }
+        Ok(())
+    }
+}
+
 impl Human {
     fn item(&mut self, stream: Stream, bytes: &[u8]) -> Result<()> {
         match stream {
@@ -284,12 +332,19 @@ impl Human {
         }
     }
 
-    fn truncated(&mut self, offset: u64) -> Result<()> {
-        let message = format!("enumeray: logs truncated at offset {offset}\n");
+    fn diagnostic(&self) -> Option<Diagnostic> {
         if self.stderr.terminal || !self.filter.includes(Stream::Stderr) {
-            io::stderr().lock().write_all(message.as_bytes())?;
+            Some(Diagnostic::Stderr)
         } else if self.stdout.terminal || !self.filter.includes(Stream::Stdout) {
-            io::stdout().lock().write_all(message.as_bytes())?;
+            Some(Diagnostic::Stdout)
+        } else {
+            None
+        }
+    }
+
+    fn truncated(&mut self, offset: u64) -> Result<()> {
+        if let Some(diagnostic) = self.diagnostic() {
+            diagnostic.write(&format!("enumeray: logs truncated at offset {offset}"))?;
         }
         Ok(())
     }

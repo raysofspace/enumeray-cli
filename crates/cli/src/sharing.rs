@@ -1166,9 +1166,7 @@ fn prepare_execution<T>(
         let captured = fill(inputs)?;
         staging.mkdir("outputs")?;
         staging.mkdir("work")?;
-        let logs = staging.mkdir_data_directory("logs")?;
-        logs.write_new("stdout", b"", PRIVATE)?;
-        logs.write_new("stderr", b"", PRIVATE)?;
+        staging.mkdir_data_directory("logs")?;
         staging.mkdir("state")?;
         if !execution_bound(job, ".prepare", &staging, Some(inputs))? {
             return Err(Error::local(
@@ -1394,6 +1392,8 @@ fn smoke_trial(
     })?;
     let tree = directory_at(&job, "execution")?;
     let logs = directory_at(&tree, "logs")?;
+    logs.write_new("stdout", b"", PRIVATE)?;
+    logs.write_new("stderr", b"", PRIVATE)?;
     let mut launch = local_program(release, &job, &tree, id)?;
     launch
         .program

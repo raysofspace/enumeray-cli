@@ -735,11 +735,11 @@ pub fn cancel(
     Ok(0)
 }
 
-pub(crate) fn accepted_run_id(
+pub(crate) fn accepted_log_run(
     session: &Session,
     workspace: &Dir,
     selector: Option<&str>,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let runs = workspace_runs(workspace, session)?;
     let reference = select(&runs.references, selector)?;
     let run = runs.open(reference)?;
@@ -749,7 +749,10 @@ pub(crate) fn accepted_run_id(
     if record["phase"] != "accepted" {
         return Err(Error::invalid("Logs require an accepted run"));
     }
-    Ok(required_id(&record["receipt"], "run_id")?.to_owned())
+    Ok((
+        resolve_local_id(&record)?.to_owned(),
+        required_id(&record["receipt"], "run_id")?.to_owned(),
+    ))
 }
 
 struct ObservationPoll(InterruptibleRequest<Method>);

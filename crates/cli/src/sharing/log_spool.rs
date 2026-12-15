@@ -231,7 +231,11 @@ impl Delivery {
                 if logs.stat(CHECKPOINT)?.is_some() {
                     break logs;
                 }
-                if self.terminal.get() == Some(&true) && logs.stat(RECORDS)?.is_none() {
+                if self.terminal.get() == Some(&true)
+                    && logs.stat(RECORDS)?.is_none()
+                    && logs.stat("stdout")?.is_some()
+                    && logs.stat("stderr")?.is_some()
+                {
                     return self.publish_legacy(worker, &path, already, &logs);
                 }
             }
@@ -350,14 +354,11 @@ impl Delivery {
                 }
                 let item = json!({"offset": next, "stream": stream, "data": STANDARD.encode(&buffer[..size])});
                 next += 1;
-                if !self.stopped() && next <= already {
-                    continue;
-                }
                 if !self.send(
                     worker,
                     path,
                     &json!({"items": [item], "close": false}),
-                    next,
+                    next.max(already),
                     None,
                 )? {
                     return Ok(false);
