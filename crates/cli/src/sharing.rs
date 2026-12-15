@@ -508,8 +508,8 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
                 {
                     return Err(Error::local("Unsafe worker run state"));
                 }
-                let journal = runs
-                    .child(id)?
+                let directory = runs.child(id)?;
+                let journal = directory
                     .json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
                 if journal["assignment_id"] != item["assignment_id"]
                     || journal["digest"] != item["digest"]
@@ -518,6 +518,7 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
                         "The recovered assignment differs from the local journal",
                     ));
                 }
+                check_retained_local_execution(&directory, item, &worker.lease)?;
             } else {
                 return Err(Error::local(
                     "The recovered assignment has no independent local launch evidence",
@@ -557,6 +558,7 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
             if assignment["assignment_id"] != journal["assignment_id"] {
                 return Err(Error::local("The journaled assignment did not reconcile"));
             }
+            check_retained_local_execution(&directory, &assignment, &worker.lease)?;
             pending.push(assignment);
         }
     }
@@ -586,18 +588,28 @@ fn execution_terminal(state: &Value) -> bool {
     matches!(state.as_str(), Some("succeeded" | "failed" | "cancelled"))
 }
 
+fn check_retained_local_execution(job: &Dir, assignment: &Value, lease: &str) -> Result<()> {
+    if recovery_closed(assignment)
+        && !execution_terminal(&assignment["run"]["state"])
+        && job.stat("launch.json")?.is_none()
+    {
+        let refusal = unstarted_refusal(job, assignment, lease)?.ok_or_else(invalid_prelaunch)?;
+        check_prelaunch_revision(&refusal, assignment)?;
+    }
+    Ok(())
+}
+
 fn settled_local_execution(job: &Dir, assignment: &Value, id: &str, lease: &str) -> Result<bool> {
     if assignment["run"]["run_id"] != id {
         return Ok(false);
     }
     if job.stat("launch.json")?.is_none() {
-        if job.stat("prelaunch-refusal.json")?.is_none() || job.stat("execution")?.is_some() {
+        if unstarted_refusal(job, assignment, lease)?.is_none() {
             return Ok(false);
         }
         // The authorized expiry confirms there is no more service work. The
         // bound refusal proves that this assignment also has no local job.
         check_before_first_launch(assignment)?;
-        saved_prelaunch_refusal(job, assignment, lease)?;
         return Ok(true);
     }
     let launch = job.live_json("launch.json")?;
@@ -648,11 +660,22 @@ fn saved_prelaunch_refusal(job: &Dir, assignment: &Value, lease: &str) -> Result
     Ok(saved)
 }
 
+fn unstarted_refusal(job: &Dir, assignment: &Value, lease: &str) -> Result<Option<Value>> {
+    if job.stat("prelaunch-refusal.json")?.is_none() || job.stat("execution")?.is_some() {
+        return Ok(None);
+    }
+    saved_prelaunch_refusal(job, assignment, lease).map(Some)
+}
+
 fn check_before_first_launch(assignment: &Value) -> Result<()> {
-    let run = &assignment["run"];
     if recovery_closed(assignment) {
         return Err(Error::new(1, "recovery_closed", "Run recovery is closed"));
     }
+    check_unstarted(assignment)
+}
+
+fn check_unstarted(assignment: &Value) -> Result<()> {
+    let run = &assignment["run"];
     if !matches!(run["state"].as_str(), Some("queued" | "unknown"))
         || !run["started_at"].is_null()
         || !run["finished_at"].is_null()
@@ -663,7 +686,7 @@ fn check_before_first_launch(assignment: &Value) -> Result<()> {
 }
 
 fn check_prelaunch_revision(refusal: &Value, assignment: &Value) -> Result<u64> {
-    check_before_first_launch(assignment)?;
+    check_unstarted(assignment)?;
     let recorded = if refusal.get("queued_revision").is_some() {
         required_number(refusal, "queued_revision")?
     } else {
@@ -886,7 +909,11 @@ impl ExecutionContext<'_> {
         let mut supervisor = None;
         let mut cancellation_control = None;
         if job.stat("launch.json")?.is_none() {
-            if closed || self.interrupted.load(Ordering::Acquire) {
+            if self.interrupted.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            if closed {
+                check_retained_local_execution(job, &current, &self.worker.lease)?;
                 return Ok(false);
             }
             let mut refusal = if newly_claimed {
@@ -2676,6 +2703,46 @@ fn snapshot_outputs(
 mod tests {
     use super::*;
     use crate::local::hash;
+
+    #[test]
+    fn retained_closed_assignment_requires_proof_that_execution_never_started() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let assignment = json!({
+            "assignment_id": Uuid::new_v4(),
+            "digest": hash(b"release"),
+            "revision": 0,
+            "run": {"run_id": Uuid::new_v4(), "share": "example/meter",
+                "state": "queued", "started_at": null, "finished_at": null, "recovery": null},
+        });
+        job.write_json("assignment.json", &assignment).unwrap();
+        let lease = Uuid::new_v4().to_string();
+        let mut closed = assignment.clone();
+        closed["run"]["state"] = json!("unknown");
+        closed["run"]["recovery"] = json!({"reason": "execution_or_delivery",
+            "deadline": "2026-01-01T00:00:00Z", "closed_at": "2026-01-01T00:00:01Z"});
+
+        let unresolved = check_retained_local_execution(&job, &closed, &lease);
+        assert!(matches!(unresolved, Err(error) if error.message == invalid_prelaunch().message));
+        assert_eq!(job.names().unwrap(), ["assignment.json"]);
+        assert_eq!(job.json("assignment.json").unwrap(), assignment);
+
+        let predecessor = Uuid::new_v4().to_string();
+        let mut refusal = prelaunch_refusal(&job, &assignment, &predecessor).unwrap();
+        refusal["queued_revision"] = json!(1);
+        job.write_json("prelaunch-refusal.json", &refusal).unwrap();
+        check_retained_local_execution(&job, &closed, &lease).unwrap();
+        assert_eq!(
+            job.names().unwrap(),
+            ["assignment.json", "prelaunch-refusal.json"]
+        );
+        assert_eq!(job.json("assignment.json").unwrap(), assignment);
+        assert_eq!(job.json("prelaunch-refusal.json").unwrap(), refusal);
+        std::fs::remove_dir_all(&job.path).unwrap();
+    }
 
     #[test]
     fn result_delivery_retries_temporary_storage_failures() {
