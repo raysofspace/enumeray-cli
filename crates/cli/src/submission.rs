@@ -9,6 +9,7 @@ use reqwest::Method;
 use rustix::fs::Mode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -655,6 +656,15 @@ fn reload_accepted(run: &Dir, record: &mut Value) -> Result<()> {
     {
         return Err(Error::corruption());
     }
+    let before = &record["observation"];
+    let saved = &current["observation"];
+    if !saved.is_null() {
+        validate_observation_for_receipt(&current["receipt"], saved)?;
+    }
+    if !before.is_null() && (saved.is_null() || observation_order(before, saved)? == Ordering::Less)
+    {
+        return Err(revision_conflict());
+    }
     *record = current;
     Ok(())
 }
@@ -1139,7 +1149,6 @@ fn wait_for_collection(
             // A status refresh can have merged a newer observation during I/O.
             let _record_lock = run.wait_for_lock("record.lock")?;
             reload_accepted(run, record)?;
-            validate_observation_for_receipt(&record["receipt"], &record["observation"])?;
             let complete =
                 save_collection_result(run, record, selected.is_some(), output_missing, installed)?;
             return Ok(complete.then_some(installed_guard));
@@ -1212,36 +1221,11 @@ fn validate_observation_for_receipt(receipt: &Value, observation: &Value) -> Res
 fn merge(run: &Dir, record: &mut Value, observation: Value) -> Result<()> {
     let receipt = &record["receipt"];
     validate_observation_for_receipt(receipt, &observation)?;
-    let revision = required_number(&observation, "observation_revision")?;
     let previous = &record["observation"];
     if !previous.is_null() {
         validate_observation_for_receipt(receipt, previous)?;
-        let older = required_number(previous, "observation_revision")?;
-        if revision < older || (revision == older && *previous == observation) {
+        if observation_order(previous, &observation)? != Ordering::Greater {
             return Ok(());
-        }
-        let fixed = ["publisher", "max_output_bytes", "description"];
-        let settled = ["started_at", "finished_at", "result", "expires_at"];
-        if revision == older
-            || fixed.iter().any(|key| previous[*key] != observation[*key])
-            || settled
-                .iter()
-                .any(|key| !previous[*key].is_null() && previous[*key] != observation[*key])
-            || (terminal(&previous["state"]) && previous["state"] != observation["state"])
-            || (previous["logs_closed"] == true && observation["logs_closed"] != true)
-            || previous["execution_budget"]["seconds"] != observation["execution_budget"]["seconds"]
-            || ["deadline", "requested_at"].iter().any(|key| {
-                !previous["execution_budget"][*key].is_null()
-                    && previous["execution_budget"][*key] != observation["execution_budget"][*key]
-            })
-            || (previous["recovery"]["closed_at"].is_string()
-                && previous["recovery"] != observation["recovery"])
-        {
-            return Err(Error::new(
-                1,
-                "revision_conflict",
-                "The run observation conflicts with saved facts",
-            ));
         }
     }
     let previous = std::mem::replace(&mut record["observation"], observation);
@@ -1250,6 +1234,49 @@ fn merge(run: &Dir, record: &mut Value, observation: Value) -> Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+fn observation_order(previous: &Value, observation: &Value) -> Result<Ordering> {
+    let revision = required_number(observation, "observation_revision")?;
+    let older = required_number(previous, "observation_revision")?;
+    match revision.cmp(&older) {
+        Ordering::Less => return Ok(Ordering::Less),
+        Ordering::Equal => {
+            return if previous == observation {
+                Ok(Ordering::Equal)
+            } else {
+                Err(revision_conflict())
+            };
+        }
+        Ordering::Greater => {}
+    }
+    let fixed = ["publisher", "max_output_bytes", "description"];
+    let settled = ["started_at", "finished_at", "result", "expires_at"];
+    if fixed.iter().any(|key| previous[*key] != observation[*key])
+        || settled
+            .iter()
+            .any(|key| !previous[*key].is_null() && previous[*key] != observation[*key])
+        || (terminal(&previous["state"]) && previous["state"] != observation["state"])
+        || (previous["logs_closed"] == true && observation["logs_closed"] != true)
+        || previous["execution_budget"]["seconds"] != observation["execution_budget"]["seconds"]
+        || ["deadline", "requested_at"].iter().any(|key| {
+            !previous["execution_budget"][*key].is_null()
+                && previous["execution_budget"][*key] != observation["execution_budget"][*key]
+        })
+        || (previous["recovery"]["closed_at"].is_string()
+            && previous["recovery"] != observation["recovery"])
+    {
+        return Err(revision_conflict());
+    }
+    Ok(Ordering::Greater)
+}
+
+fn revision_conflict() -> Error {
+    Error::new(
+        1,
+        "revision_conflict",
+        "The run observation conflicts with saved facts",
+    )
 }
 
 pub fn copy_hashed(mut source: impl Read, mut target: impl Write) -> Result<(u64, String)> {
