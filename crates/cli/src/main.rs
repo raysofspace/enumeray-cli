@@ -9,6 +9,7 @@ mod logging;
 mod net;
 mod parameters;
 mod publication;
+mod recovery;
 mod retained;
 mod sharing;
 mod submission;
@@ -58,6 +59,8 @@ Development build, API major 2.
                              Request cancellation by service run ID
   collect [RUN] [--wait] [--output DIR | --file PATH]
                              Verify and save a workspace run's results
+  collect --run-id RUN_ID [--output DIR] [--file PATH] [--wait]
+                             Recover retained results from the service
   access invite SHARE EMAIL  Create a private invitation file
   access list SHARE          List invitations and grants
   access accept --invite-file PATH
@@ -533,6 +536,9 @@ impl Output {
                     let version = local::required_id(receipt, "version_id")?;
                     writeln!(stdout, "Service run {run}, version {version}")?;
                 }
+                "result" | "pending" if self.command == "collect" && data["run_id"].is_string() => {
+                    recovery::render(&mut stdout, &data)?;
+                }
                 "result" | "pending" => writeln!(
                     stdout,
                     "{} {} ({})",
@@ -616,6 +622,7 @@ enum Command {
         wait: bool,
     },
     Collect(submission::Collect),
+    RetainedCollect(String, submission::Collect),
 }
 
 struct Arguments {
@@ -746,10 +753,21 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
                 file: None,
                 output: None,
             };
+            let mut run_id = None;
             let mut literal = false;
             let mut arguments = rest.iter();
             while let Some(argument) = arguments.next() {
                 if !literal {
+                    if let Some(id) = value_option(argument, "--run-id", &mut arguments)? {
+                        let id = id
+                            .to_str()
+                            .filter(|id| local::uuid(id))
+                            .ok_or_else(Error::usage)?;
+                        if run_id.replace(id.to_owned()).is_some() {
+                            return Err(Error::usage());
+                        }
+                        continue;
+                    }
                     if let Some(path) = path_option(argument, "--output", &mut arguments)? {
                         if options.output.replace(path.into()).is_some() {
                             return Err(Error::usage());
@@ -774,10 +792,13 @@ fn parse(values: &[OsString]) -> Result<Arguments> {
                     _ => return Err(Error::usage()),
                 }
             }
-            if options.output.is_some() && options.file.is_some() {
-                return Err(Error::usage());
+            match run_id {
+                Some(id) if options.selector.is_none() => Command::RetainedCollect(id, options),
+                None if options.output.is_none() || options.file.is_none() => {
+                    Command::Collect(options)
+                }
+                _ => return Err(Error::usage()),
             }
-            Command::Collect(options)
         }
 
         _ => return Err(Error::usage()),
@@ -1235,6 +1256,16 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             )?;
             return Ok(0);
         }
+        Command::RetainedCollect(run_id, options) => {
+            let base = local::resolve(
+                &env::current_dir()?,
+                args.root.as_deref().unwrap_or(Path::new(".")),
+            );
+            if args.root.is_some() && !std::fs::metadata(&base).is_ok_and(|entry| entry.is_dir()) {
+                return Err(Error::local("Could not access a safe local path"));
+            }
+            return recovery::collect(&net::load_session()?, &base, &run_id, options, output);
+        }
         command @ (Command::Runs
         | Command::RetainedStatus(_)
         | Command::RetainedLogs { .. }
@@ -1411,7 +1442,7 @@ fn main() -> ExitCode {
             Command::Status(_) | Command::RetainedStatus(_) => "status",
             Command::Logs { .. } | Command::RetainedLogs { .. } => "logs",
             Command::Cancel { .. } | Command::RetainedCancel { .. } => "cancel",
-            Command::Collect(_) => "collect",
+            Command::Collect(_) | Command::RetainedCollect(_, _) => "collect",
         },
         Err(_) => invocation_command(&values),
     };

@@ -610,6 +610,14 @@ impl Dir {
         }
     }
 
+    /// Keep the exclusive advisory lock for the lifetime of this directory handle.
+    pub(crate) fn try_lock_directory(&self) -> Result<bool> {
+        match fs::flock(&self.file, FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+            result => map_fs(result).map(|()| true),
+        }
+    }
+
     pub(crate) fn try_lock(&self, name: &str) -> Result<Option<File>> {
         let file = self.open_lock(name)?;
         Ok(self.try_acquire_lock(name, &file)?.then_some(file))

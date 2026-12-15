@@ -249,6 +249,7 @@ impl Transport {
             worker: None,
             authority: None,
             collection_deadline: None,
+            stopped: None,
             user: None,
         }
     }
@@ -260,6 +261,7 @@ impl Transport {
             worker: None,
             authority: None,
             collection_deadline: None,
+            stopped: None,
             user: Some(user),
         }
     }
@@ -271,6 +273,7 @@ pub struct Request {
     worker: Option<TransferAuthority>,
     authority: Option<Validity>,
     collection_deadline: Option<Instant>,
+    stopped: Option<Arc<AtomicBool>>,
     user: Option<Arc<Active>>,
 }
 
@@ -326,6 +329,11 @@ impl Request {
         self
     }
 
+    pub(crate) fn interruptible(mut self, stopped: &Arc<AtomicBool>) -> Self {
+        self.stopped = Some(Arc::clone(stopped));
+        self
+    }
+
     fn send_response(self) -> Result<Response> {
         let collection = self.collection_deadline;
         let send = |builder: reqwest::blocking::RequestBuilder| {
@@ -376,7 +384,8 @@ impl Request {
             return Ok(response);
         }
         if let Some(user) = self.user {
-            let stopped = AtomicBool::new(false);
+            let active = AtomicBool::new(false);
+            let stopped = self.stopped.as_deref().unwrap_or(&active);
             let auth_deadline = || match collection {
                 Some(end) => Deadline::Monotonic(end.min(Instant::now() + REQUEST_TIMEOUT)),
                 None => Deadline::Authority(
@@ -386,7 +395,7 @@ impl Request {
             };
             let deadline = auth_deadline();
             let access = user
-                .bearer(None, deadline, &stopped)
+                .bearer(None, deadline, stopped)
                 .map_err(Error::before_operation)?;
             let first = self.builder.try_clone().ok_or_else(Error::network)?;
             deadline.remaining()?;
@@ -397,7 +406,7 @@ impl Request {
                 // A healthy bulk request can outlast the first authorization attempt's cap.
                 let deadline = if bulk { auth_deadline() } else { deadline };
                 let renewed = user
-                    .bearer(Some(&access), deadline, &stopped)
+                    .bearer(Some(&access), deadline, stopped)
                     .map_err(Error::before_operation)?;
                 deadline.remaining()?;
                 return send(self.builder.bearer_auth(renewed));
@@ -436,9 +445,18 @@ impl Request {
         let deadline = self.collection_deadline;
         let transport = self.bulk.clone();
         let worker = self.worker.clone();
+        let stopped = self.stopped.clone();
         let response = self.send_authorized(
             true,
-            |request| transport.send(request, bytes.clone(), deadline, worker.clone()),
+            |request| {
+                transport.send(
+                    request,
+                    bytes.clone(),
+                    deadline,
+                    worker.clone(),
+                    stopped.clone(),
+                )
+            },
             BulkResponse::status,
         );
         check_collection_deadline(deadline)?;
@@ -667,6 +685,7 @@ mod tests {
                 worker: Some(worker.clone()),
                 authority: None,
                 collection_deadline: None,
+                stopped: None,
                 user: None,
             }
             .lease("original-lease")
@@ -760,6 +779,7 @@ mod tests {
                 worker: None,
                 authority: None,
                 collection_deadline: None,
+                stopped: None,
                 user: None,
             };
             let result = request

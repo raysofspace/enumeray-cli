@@ -99,6 +99,16 @@ fn retained_run_commands_reach_configuration_from_a_search_only_directory() {
         vec!["logs", "--follow", "--stream=all", joined.as_str()],
         vec!["cancel", "--run-id", SERVICE_RUN_ID],
         vec!["cancel", "--wait", joined.as_str()],
+        vec!["collect", "--run-id", SERVICE_RUN_ID],
+        vec![
+            "collect",
+            joined.as_str(),
+            "--file",
+            "reports/summary.csv",
+            "--output",
+            "recovered",
+            "--wait",
+        ],
     ];
     let invocations = commands.map(|args| {
         (
@@ -258,5 +268,28 @@ fn sharing_parse_errors_are_redacted_and_structured() {
         let body: serde_json::Value = serde_json::from_str(stdout).unwrap();
         assert_eq!(body["command"], command);
         assert_eq!(body["event"], "error");
+    }
+}
+
+#[test]
+fn service_collection_rejects_combined_selectors_and_unsafe_file_paths_before_connecting() {
+    for options in [
+        vec!["--run-id", "invalid"],
+        vec!["LocalAlias", "--run-id", SERVICE_RUN_ID],
+        vec!["--run-id", SERVICE_RUN_ID, "--run-id", SERVICE_RUN_ID],
+        vec!["--run-id", SERVICE_RUN_ID, "--file", "../summary.csv"],
+        vec!["--file", "summary.csv", "--output", "recovered"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_enumeray"))
+            .args(["--json", "collect"])
+            .args(options)
+            .env("ENUMERAY_CONFIG", "relative-config.json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["command"], "collect");
+        assert_eq!(body["event"], "error");
+        assert_ne!(body["data"]["message"], "ENUMERAY_CONFIG must be absolute");
     }
 }

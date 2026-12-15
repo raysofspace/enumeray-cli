@@ -160,6 +160,19 @@ fn valid_value(spec: &Value, value: &Value) -> bool {
 
 /// Apply defaults and validate values against an already checked declaration.
 /// A nonempty error names the offending parameter without exposing its value.
+pub(crate) fn validate_recovered(parameters: &Value) -> Result<(), crate::Error> {
+    if !parameters.as_object().is_some_and(|object| {
+        object.len() <= 256
+            && object
+                .iter()
+                .all(|(name, value)| valid_name(name) && scalar(value).is_some())
+    }) || crate::local::canonical(parameters)?.len() > MAX_BYTES
+    {
+        return Err(crate::Error::corruption());
+    }
+    Ok(())
+}
+
 pub fn effective(schema: &Value, supplied: &Value) -> Result<Value, String> {
     let mut values = supplied.as_object().cloned().ok_or_else(String::new)?;
     let properties = schema["properties"].as_object().ok_or_else(String::new)?;

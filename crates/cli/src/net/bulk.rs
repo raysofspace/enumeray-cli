@@ -1,4 +1,4 @@
-use super::check_collection_deadline;
+use super::{check_collection_deadline, check_interrupt};
 use crate::worker_session::TransferAuthority;
 use crate::{Error, Result};
 use bytes::Bytes;
@@ -10,7 +10,7 @@ use reqwest::{
 use std::convert::Infallible;
 use std::io;
 use std::pin::{Pin, pin};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Runtime};
@@ -51,6 +51,7 @@ impl Transport {
         bytes: Option<Bytes>,
         deadline: Option<Instant>,
         worker: Option<TransferAuthority>,
+        stopped: Option<Arc<AtomicBool>>,
     ) -> Result<BulkResponse> {
         let request = request.build().map_err(|_| Error::network())?;
         // The blocking builder already holds the canonical request body. Use
@@ -73,6 +74,7 @@ impl Transport {
             idle: self.idle,
             deadline,
             worker,
+            stopped,
         };
         let response = runtime()?.block_on(self.response(bulk, bytes, &limits))?;
         Ok(BulkResponse {
@@ -106,11 +108,15 @@ struct Limits {
     idle: Duration,
     deadline: Option<Instant>,
     worker: Option<TransferAuthority>,
+    stopped: Option<Arc<AtomicBool>>,
 }
 
 impl Limits {
     fn check(&self) -> Result<()> {
         check_collection_deadline(self.deadline)?;
+        if let Some(stopped) = &self.stopped {
+            check_interrupt(stopped, "Result recovery stopped")?;
+        }
         if let Some(worker) = &self.worker {
             worker.check()?;
         }
@@ -127,7 +133,7 @@ impl Limits {
             self.check()?;
             let idle = last_progress() + self.idle;
             let mut end = self.deadline.map_or(idle, |limit| idle.min(limit));
-            if self.worker.is_some() {
+            if self.worker.is_some() || self.stopped.is_some() {
                 end = end.min(Instant::now() + TransferAuthority::POLL_INTERVAL);
             }
             let result = timeout_at(end.into(), &mut operation).await;
@@ -251,6 +257,7 @@ mod tests {
             worker: None,
             authority: None,
             collection_deadline: None,
+            stopped: None,
             user: None,
         }
     }
@@ -311,7 +318,7 @@ mod tests {
                 let request = reqwest::blocking::Client::new().request(Method::PUT, url);
                 let start = Instant::now();
                 let mut response = loopback(idle)
-                    .send(request, Some(part), None, None)
+                    .send(request, Some(part), None, None, None)
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::OK);
                 let mut receipt = [0; 2];
@@ -341,7 +348,9 @@ mod tests {
                     let request = reqwest::blocking::Client::new().get(url);
                     let start = Instant::now();
                     let deadline = bounded.then(|| start + Duration::from_millis(350));
-                    let mut response = loopback(idle).send(request, None, deadline, None).unwrap();
+                    let mut response = loopback(idle)
+                        .send(request, None, deadline, None, None)
+                        .unwrap();
                     let mut output = Vec::new();
                     let mut byte = [0];
                     loop {
@@ -381,7 +390,7 @@ mod tests {
                         .request(if uploading { Method::PUT } else { Method::GET }, url);
                     let bytes = uploading.then(|| Bytes::from(vec![7; 16 * 1024 * 1024]));
                     let start = Instant::now();
-                    let result = loopback(idle).send(request, bytes, None, None);
+                    let result = loopback(idle).send(request, bytes, None, None, None);
                     assert!(result.is_err());
                     assert!(start.elapsed() < Duration::from_secs(2));
                     release.send(()).unwrap();
@@ -406,7 +415,7 @@ mod tests {
             |url| {
                 let request = reqwest::blocking::Client::new().get(url);
                 let mut response = loopback(Duration::from_millis(200))
-                    .send(request, None, None, None)
+                    .send(request, None, None, None, None)
                     .unwrap();
                 let mut byte = [0];
                 assert_eq!(response.read_into(&mut byte).unwrap(), 1);

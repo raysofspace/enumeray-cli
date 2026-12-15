@@ -2,7 +2,7 @@ use crate::data_tree::{self, Entry, Fingerprint, directory_at, split};
 use crate::local::{self, Dir, canonical, required_number};
 use crate::net::{Session, check_collection_deadline};
 use crate::submission::{copy_hashed, observation_order};
-use crate::transfer::{self, Blob};
+use crate::transfer::{self, Blob, Retry};
 use crate::{Error, Result};
 use rustix::fs::{FileType, Mode};
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ fn blob<'a>(file: &Fingerprint<'a>) -> Blob<'a> {
     }
 }
 
-fn conflict() -> Error {
+pub(crate) fn conflict() -> Error {
     Error::new(
         1,
         "file_conflict",
@@ -169,6 +169,42 @@ pub fn install(
     mut note_missing: impl FnMut(),
 ) -> Result<bool> {
     let manifest = result_entries(result)?;
+    let entries = select_entries(&manifest, selected)?;
+    let existing = open_outputs(run, deadline)?;
+    let retry = Retry::collection(deadline);
+    let present = preflight(existing.as_ref(), &entries, retry, &mut note_missing)?;
+    let was_matching = selected.is_some_and(|path| present.contains(path));
+    check_collection_deadline(deadline)?;
+    let outputs = run.ensure("outputs")?;
+    bound(run, &outputs, "", &outputs)?;
+    check_collection_deadline(deadline)?;
+    let scratch = run.ensure(".download")?;
+    install_entries(
+        run,
+        &outputs,
+        &entries,
+        &present,
+        retry,
+        note_missing,
+        |folder, parent, name, file| {
+            transfer::download(
+                |method, path| Ok(session.request(method, path)),
+                &scratch,
+                file,
+                folder,
+                name,
+                retry,
+                || bound(run, &outputs, parent, folder),
+            )
+        },
+    )?;
+    Ok(was_matching)
+}
+
+pub(crate) fn select_entries<'a, 'b>(
+    manifest: &'a [Entry<'b>],
+    selected: Option<&str>,
+) -> Result<Vec<&'a Entry<'b>>> {
     if let Some(path) = selected {
         local::portable(path)?;
         if !manifest
@@ -180,7 +216,7 @@ pub fn install(
             ));
         }
     }
-    let entries: Vec<_> = manifest
+    Ok(manifest
         .iter()
         .filter(|entry| {
             selected.is_none_or(|path| {
@@ -190,42 +226,37 @@ pub fn install(
                         .is_some_and(|rest| rest.starts_with('/'))
             })
         })
-        .collect();
-    let existing = open_outputs(run, deadline)?;
-    let present = preflight(existing.as_ref(), &entries, deadline, &mut note_missing)?;
-    check_collection_deadline(deadline)?;
-    let outputs = run.ensure("outputs")?;
-    bound(run, &outputs, "", &outputs)?;
-    check_collection_deadline(deadline)?;
-    let scratch = run.ensure(".download")?;
-    for entry in &entries {
-        check_collection_deadline(deadline)?;
+        .collect())
+}
+
+pub(crate) fn install_entries(
+    root: &Dir,
+    outputs: &Dir,
+    entries: &[&Entry<'_>],
+    present: &BTreeSet<&str>,
+    retry: Retry<'_>,
+    mut note_missing: impl FnMut(),
+    mut download: impl FnMut(&Dir, &str, &str, Blob<'_>) -> Result<()>,
+) -> Result<()> {
+    for entry in entries {
+        retry.check()?;
         let (parent, name) = split(entry.path);
-        let folder = directory_at(&outputs, parent)?;
+        let folder = directory_at(outputs, parent)?;
         if present.contains(entry.path) && folder.stat(name)?.is_none() {
             note_missing();
         }
         if let Some(file) = &entry.file {
-            transfer::download(
-                |method, path| Ok(session.request(method, path)),
-                &scratch,
-                blob(file),
-                &folder,
-                name,
-                transfer::Retry::collection(deadline),
-                || bound(run, &outputs, parent, &folder),
-            )?;
+            download(&folder, parent, name, blob(file))?;
         } else {
-            bound(run, &outputs, parent, &folder)?;
-            check_collection_deadline(deadline)?;
+            bound(root, outputs, parent, &folder)?;
+            retry.check()?;
             folder.ensure(name)?;
         }
     }
-    verify_tree(run, &outputs, &entries, deadline, note_missing)?;
-    Ok(selected.is_some_and(|path| present.contains(path)))
+    verify_tree(root, outputs, entries, retry, note_missing)
 }
 
-fn open_outputs(root: &Dir, deadline: Option<Instant>) -> Result<Option<Dir>> {
+pub(crate) fn open_outputs(root: &Dir, deadline: Option<Instant>) -> Result<Option<Dir>> {
     let names = root.names_checked(|| check_collection_deadline(deadline))?;
     if names
         .iter()
@@ -241,17 +272,17 @@ fn open_outputs(root: &Dir, deadline: Option<Instant>) -> Result<Option<Dir>> {
     Ok(Some(outputs))
 }
 
-fn preflight<'a>(
+pub(crate) fn preflight<'a>(
     outputs: Option<&Dir>,
     entries: &[&Entry<'a>],
-    deadline: Option<Instant>,
+    retry: Retry<'_>,
     mut note_missing: impl FnMut(),
 ) -> Result<BTreeSet<&'a str>> {
     let mut present = BTreeSet::new();
     if let Some(outputs) = outputs {
         let mut existing = BTreeMap::new();
         for entry in entries {
-            check_collection_deadline(deadline)?;
+            retry.check()?;
             let (parent, name) = split(entry.path);
             if !parent.is_empty() && !present.contains(parent) {
                 continue;
@@ -259,7 +290,7 @@ fn preflight<'a>(
             let folder = directory_at(outputs, parent).map_err(|_| conflict())?;
             if !existing.contains_key(parent) {
                 let mut names = BTreeMap::new();
-                for name in folder.names_checked(|| check_collection_deadline(deadline))? {
+                for name in folder.names_checked(|| retry.check().map(|_| ()))? {
                     if names.insert(local::folded(&name), name).is_some() {
                         return Err(conflict());
                     }
@@ -277,14 +308,15 @@ fn preflight<'a>(
                 continue;
             }
             if let Some(file) = &entry.file {
-                let matches = transfer::check_local_until(&folder, name, &blob(file), deadline)
-                    .map_err(|error| {
-                        if transfer::deadline_reached(&error) {
+                let matches = transfer::matches_local(&folder, name, &blob(file), retry).map_err(
+                    |error| {
+                        if error.status == 130 || transfer::deadline_reached(&error) {
                             error
                         } else {
                             conflict()
                         }
-                    })?;
+                    },
+                )?;
                 if !matches {
                     return Err(conflict());
                 }
@@ -303,19 +335,19 @@ fn verify_tree(
     root: &Dir,
     outputs: &Dir,
     entries: &[&Entry<'_>],
-    deadline: Option<Instant>,
+    retry: Retry<'_>,
     note_missing: impl FnMut(),
 ) -> Result<()> {
-    check_collection_deadline(deadline)?;
+    retry.check()?;
     bound(root, outputs, "", outputs)?;
-    if preflight(Some(outputs), entries, deadline, note_missing)?.len() != entries.len() {
+    if preflight(Some(outputs), entries, retry, note_missing)?.len() != entries.len() {
         return Err(conflict());
     }
-    check_collection_deadline(deadline)?;
+    retry.check()?;
     bound(root, outputs, "", outputs)
 }
 
-fn bound(root: &Dir, outputs: &Dir, parent: &str, folder: &Dir) -> Result<()> {
+pub(crate) fn bound(root: &Dir, outputs: &Dir, parent: &str, folder: &Dir) -> Result<()> {
     if !root.same_directory(&Dir::open(&root.path, false)?)?
         || !outputs.is_bound_to(root, "outputs")?
         || !root.same_mount_as(outputs)?
@@ -338,7 +370,7 @@ pub fn export(
     let entries = data_tree::inventory(&record["observation"]["result"]["entries"], true)?;
     let entries: Vec<_> = entries.iter().collect();
     let source = run.child("outputs")?;
-    verify_tree(run, &source, &entries, None, || {})?;
+    verify_tree(run, &source, &entries, Retry::default(), || {})?;
     let state = Dir::open(&session.state_dir, false)?;
     let destination = open_export(path, workspace, run, &state)?;
     let identity = destination.identity()?;
@@ -347,7 +379,7 @@ pub fn export(
     let _lock = locks.lock(&lock)?;
     let record_exists = existing_record(&destination, record)?;
     let existing = open_outputs(&destination, None)?;
-    preflight(existing.as_ref(), &entries, None, || {})?;
+    preflight(existing.as_ref(), &entries, Retry::default(), || {})?;
     let outputs = destination.ensure("outputs")?;
     bound(&destination, &outputs, "", &outputs)?;
     with_export_scratch(&destination, &locks, &lock, |scratch| {
@@ -382,7 +414,7 @@ pub fn export(
                 folder.sync()?;
             }
         }
-        verify_tree(&destination, &outputs, &entries, None, || {})?;
+        verify_tree(&destination, &outputs, &entries, Retry::default(), || {})?;
         if record_exists {
             if !existing_record(&destination, record)? {
                 return Err(conflict());
@@ -557,7 +589,7 @@ fn existing_record(root: &Dir, record: &Value) -> Result<bool> {
     Ok(true)
 }
 
-fn compatible(left: &Value, right: &Value) -> Result<bool> {
+pub(crate) fn compatible(left: &Value, right: &Value) -> Result<bool> {
     let lr = required_number(left, "observation_revision").map_err(|_| conflict())?;
     let rr = required_number(right, "observation_revision").map_err(|_| conflict())?;
     if ![left, right]
@@ -580,7 +612,7 @@ fn compatible(left: &Value, right: &Value) -> Result<bool> {
         && observation_order(older, newer).is_ok())
 }
 
-fn valid_finalized_observation(observation: &Value) -> bool {
+pub(crate) fn valid_finalized_observation(observation: &Value) -> bool {
     let Some(logs_closed) = observation["logs_closed"].as_bool() else {
         return false;
     };
@@ -685,7 +717,12 @@ mod tests {
             path: "empty",
             file: None,
         };
-        let result = preflight(Some(&outputs), &[&directory], Some(Instant::now()), || {});
+        let result = preflight(
+            Some(&outputs),
+            &[&directory],
+            Retry::collection(Some(Instant::now())),
+            || {},
+        );
         std::fs::remove_dir_all(&outputs.path).unwrap();
         assert!(transfer::deadline_reached(&result.unwrap_err()));
     }
@@ -710,9 +747,12 @@ mod tests {
             }),
         };
         let mut missing = false;
-        let result = preflight(Some(&outputs), &[&directory, &report], None, || {
-            missing = true
-        });
+        let result = preflight(
+            Some(&outputs),
+            &[&directory, &report],
+            Retry::default(),
+            || missing = true,
+        );
         std::fs::remove_dir_all(&outputs.path).unwrap();
         assert!(missing);
         assert_eq!(result.unwrap_err().code, "file_conflict");

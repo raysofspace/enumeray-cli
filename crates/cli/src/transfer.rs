@@ -1,5 +1,5 @@
 use crate::local::{self, Dir, required_number, required_string};
-use crate::net::{BulkResponse, Request, collection_remaining};
+use crate::net::{BulkResponse, Request, check_interrupt, collection_remaining};
 use crate::worker_session::TransferAuthority;
 use crate::{Error, Result};
 use bytes::Bytes;
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -24,6 +25,7 @@ type Requests<'a> = dyn Fn(Method, &str) -> Result<Request> + 'a;
 pub(crate) struct Retry<'a> {
     deadline: Option<Instant>,
     authority: Option<&'a TransferAuthority>,
+    stopped: Option<&'a AtomicBool>,
 }
 
 impl<'a> Retry<'a> {
@@ -31,6 +33,7 @@ impl<'a> Retry<'a> {
         Self {
             deadline,
             authority: None,
+            stopped: None,
         }
     }
 
@@ -38,10 +41,21 @@ impl<'a> Retry<'a> {
         Self {
             deadline: None,
             authority: Some(authority),
+            stopped: None,
         }
     }
 
-    fn check(self) -> Result<Option<Duration>> {
+    pub(crate) fn interruptible(stopped: &'a AtomicBool) -> Self {
+        Self {
+            stopped: Some(stopped),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn check(self) -> Result<Option<Duration>> {
+        if let Some(stopped) = self.stopped {
+            check_interrupt(stopped, "Result recovery stopped")?;
+        }
         if let Some(authority) = self.authority {
             authority.check()?;
         }
@@ -57,7 +71,7 @@ impl<'a> Retry<'a> {
                 return Ok(());
             }
             let left = budget.map_or(left, |budget| left.min(budget));
-            thread::sleep(if self.authority.is_some() {
+            thread::sleep(if self.authority.is_some() || self.stopped.is_some() {
                 left.min(TransferAuthority::POLL_INTERVAL)
             } else {
                 left
@@ -559,16 +573,16 @@ struct DownloadJournal {
 
 impl DownloadJournal {
     fn saved(
-        scratch: &Dir,
+        records: &Dir,
         scope: &Dir,
         record: &str,
         blob: &Blob<'_>,
         target: &std::path::Path,
     ) -> Result<Option<Self>> {
-        if scratch.stat(record)?.is_none() {
+        if records.stat(record)?.is_none() {
             return Ok(None);
         }
-        let journal: Self = read_as(scratch.json(record)?)?;
+        let journal: Self = read_as(records.json(record)?)?;
         if journal.blob_id != blob.id
             || journal.size != blob.size
             || journal.digest != blob.digest
@@ -583,15 +597,15 @@ impl DownloadJournal {
     }
 
     fn open(
-        scratch: &Dir,
-        scope: &Dir,
+        location: &DownloadLocation<'_>,
         record: &str,
         blob: &Blob<'_>,
         target: std::path::PathBuf,
     ) -> Result<(Self, File)> {
-        let root = identity(&scope.identity()?);
+        let scratch = location.scratch;
+        let root = identity(&location.scope.identity()?);
         let count = blob.size.div_ceil(PART_BYTES).max(1);
-        let saved = Self::saved(scratch, scope, record, blob, &target)?;
+        let saved = Self::saved(location.records, location.scope, record, blob, &target)?;
         let journal = if let Some(journal) = saved
             && scratch.stat(&journal.temporary)?.is_some()
         {
@@ -602,6 +616,7 @@ impl DownloadJournal {
             fs::fchmod(&created, PRIVATE)
                 .map_err(|_| Error::local("Could not secure the temporary download"))?;
             created.sync_all()?;
+            scratch.sync()?;
             let journal = Self {
                 blob_id: blob.id.to_owned(),
                 size: blob.size,
@@ -612,7 +627,7 @@ impl DownloadJournal {
                 temporary,
                 ranges: vec![None; count as usize],
             };
-            scratch.write_json(record, &json!(journal))?;
+            location.records.write_json(record, &json!(journal))?;
             journal
         };
         let pending = scratch.update_file(&journal.temporary)?;
@@ -652,6 +667,65 @@ pub(crate) fn download(
     retry: Retry<'_>,
     recheck_parent: impl Fn() -> Result<()>,
 ) -> Result<()> {
+    let target = destination.path.join(name);
+    let scope = scratch
+        .path
+        .parent()
+        .filter(|root| target.starts_with(root))
+        .ok_or_else(Error::corruption)?;
+    let scope = Dir::open(scope, false)?;
+    download_at(
+        request,
+        DownloadLocation {
+            scope: &scope,
+            scratch,
+            scratch_parent: &scope,
+            records: scratch,
+        },
+        blob,
+        destination,
+        name,
+        retry,
+        recheck_parent,
+    )
+}
+
+/// Transfer records can live on a different filesystem from staging bytes.
+/// The staging directory and intended destination must share a mount.
+#[derive(Clone, Copy)]
+pub(crate) struct DownloadLocation<'a> {
+    pub(crate) scope: &'a Dir,
+    pub(crate) scratch: &'a Dir,
+    pub(crate) scratch_parent: &'a Dir,
+    pub(crate) records: &'a Dir,
+}
+
+impl DownloadLocation<'_> {
+    fn check(&self, destination: &Dir) -> Result<()> {
+        let name = self
+            .scratch
+            .path
+            .file_name()
+            .ok_or_else(Error::corruption)?;
+        if !destination.path.starts_with(&self.scope.path)
+            || !self.scratch.is_bound_to(self.scratch_parent, name)?
+            || !self.scratch.same_mount_as(destination)?
+        {
+            return Err(Error::corruption());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn download_at(
+    request: impl Fn(Method, &str) -> Result<Request>,
+    location: DownloadLocation<'_>,
+    blob: Blob<'_>,
+    destination: &Dir,
+    name: &str,
+    retry: Retry<'_>,
+    recheck_parent: impl Fn() -> Result<()>,
+) -> Result<()> {
     retry.check()?;
     local::portable(name)?;
     if name.contains('/')
@@ -662,41 +736,30 @@ pub(crate) fn download(
         return Err(Error::corruption());
     }
     recheck_parent()?;
+    location.check(destination)?;
+    let scratch = location.scratch;
+    let records = location.records;
     let record = format!("{}.json", blob.id);
     let target = destination.path.join(name);
-    let scope = scratch
-        .path
-        .parent()
-        .filter(|root| target.starts_with(root))
-        .ok_or_else(Error::corruption)?;
-    let scope = Dir::open(scope, false)?;
-    let scratch_name = scratch
-        .path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(Error::corruption)?;
-    if !scratch.is_bound_to(&scope, scratch_name)? || !scope.same_mount_as(scratch)? {
-        return Err(Error::corruption());
-    }
     if destination.stat(name)?.is_some() {
         if !matches_local(destination, name, &blob, retry)? {
             return Err(file_conflict());
         }
         recheck_parent()?;
         destination.sync()?;
-        if let Some(journal) = DownloadJournal::saved(scratch, &scope, &record, &blob, &target)?
+        if let Some(journal) =
+            DownloadJournal::saved(records, location.scope, &record, &blob, &target)?
             && scratch.stat(&journal.temporary)?.is_none()
         {
             // The final rename can survive an interruption before journal removal.
-            scratch.remove_file(&record)?;
-            scratch.sync()?;
+            records.remove_file(&record)?;
+            records.sync()?;
         }
         return Ok(());
     }
-    let (mut journal, mut pending) =
-        DownloadJournal::open(scratch, &scope, &record, &blob, target)?;
+    let (mut journal, mut pending) = DownloadJournal::open(&location, &record, &blob, target)?;
     if journal.recheck_ranges(&mut pending, retry)? {
-        scratch.write_json(&record, &json!(journal))?;
+        records.write_json(&record, &json!(journal))?;
     }
 
     for index in 0..journal.ranges.len() {
@@ -722,7 +785,7 @@ pub(crate) fn download(
         })?;
         pending.sync_all()?;
         journal.ranges[index] = Some(digest);
-        scratch.write_json(&record, &json!(journal))?;
+        records.write_json(&record, &json!(journal))?;
     }
 
     let verified = file_stat(&pending)?;
@@ -738,15 +801,14 @@ pub(crate) fn download(
     if pending.metadata()?.len() != blob.size || actual.as_deref() != Some(blob.digest) {
         // Checkpoint hashes establish local continuity. The full digest is authoritative.
         scratch.remove_file(&journal.temporary)?;
-        scratch.remove_file(&record)?;
+        records.remove_file(&record)?;
+        records.sync()?;
         scratch.sync()?;
         return Err(Error::corruption());
     }
     retry.check()?;
     recheck_parent()?;
-    if !scratch.is_bound_to(&scope, scratch_name)? || !scope.same_mount_as(scratch)? {
-        return Err(Error::corruption());
-    }
+    location.check(destination)?;
     if !scratch.install_exclusive(&journal.temporary, destination, name)? {
         if !matches_local(destination, name, &blob, retry)? {
             return Err(file_conflict());
@@ -760,8 +822,9 @@ pub(crate) fn download(
             scratch.remove_file(&journal.temporary)?;
         }
     }
-    scratch.remove_file(&record)?;
-    scratch.sync()
+    records.remove_file(&record)?;
+    scratch.sync()?;
+    records.sync()
 }
 
 fn span(size: u64, index: usize) -> (u64, u64) {
@@ -841,7 +904,12 @@ pub(crate) fn check_local_until(
     matches_local(root, name, blob, Retry::collection(deadline))
 }
 
-fn matches_local(root: &Dir, name: &str, blob: &Blob<'_>, retry: Retry<'_>) -> Result<bool> {
+pub(crate) fn matches_local(
+    root: &Dir,
+    name: &str,
+    blob: &Blob<'_>,
+    retry: Retry<'_>,
+) -> Result<bool> {
     retry.check()?;
     let file = root.data_file(name).map_err(|_| file_conflict())?;
     Ok(verified_fingerprint(root, name, file, blob.size, blob.digest, retry)?.is_some())
