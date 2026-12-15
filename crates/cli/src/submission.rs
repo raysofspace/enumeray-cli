@@ -1569,11 +1569,29 @@ pub(crate) fn observation_order(previous: &Value, observation: &Value) -> Result
             !previous["execution_budget"][*key].is_null()
                 && previous["execution_budget"][*key] != observation["execution_budget"][*key]
         })
-        || previous["recovery"]["closed_at"].is_string()
+        || (previous["recovery"]["closed_at"].is_string()
+            && !closed_run_cancellation_correction(previous, observation))
     {
         return Err(revision_conflict());
     }
     Ok(Ordering::Greater)
+}
+
+fn closed_run_cancellation_correction(previous: &Value, observation: &Value) -> bool {
+    // Migration 0010 corrects legacy cancellation metadata on retained runs,
+    // including closed runs whose execution and delivery evidence stays fixed.
+    previous["cancellation"] == "none"
+        && observation["cancellation"] == "unsupported"
+        && previous
+            .as_object()
+            .zip(observation.as_object())
+            .is_some_and(|(previous, observation)| {
+                previous.len() == observation.len()
+                    && previous.iter().all(|(field, value)| {
+                        matches!(field.as_str(), "cancellation" | "observation_revision")
+                            || observation.get(field) == Some(value)
+                    })
+            })
 }
 
 fn revision_conflict() -> Error {

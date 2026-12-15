@@ -592,10 +592,11 @@ fn existing_record(root: &Dir, record: &Value) -> Result<bool> {
 pub(crate) fn compatible(left: &Value, right: &Value) -> Result<bool> {
     let lr = required_number(left, "observation_revision").map_err(|_| conflict())?;
     let rr = required_number(right, "observation_revision").map_err(|_| conflict())?;
-    if ![left, right]
-        .into_iter()
-        .all(|run| validate_observation(run).is_ok() && valid_finalized_observation(run))
-    {
+    if ![left, right].into_iter().all(|run| {
+        !run["result"].is_null()
+            && validate_observation(run).is_ok()
+            && valid_finalized_observation(run)
+    }) {
         return Ok(false);
     }
     if lr == rr {
@@ -606,10 +607,7 @@ pub(crate) fn compatible(left: &Value, right: &Value) -> Result<bool> {
     } else {
         (right, left)
     };
-    Ok(!older["result"].is_null()
-        && older["cancellation"] == newer["cancellation"]
-        && older["execution_budget"] == newer["execution_budget"]
-        && observation_order(older, newer).is_ok())
+    Ok(observation_order(older, newer).is_ok())
 }
 
 pub(crate) fn valid_finalized_observation(observation: &Value) -> bool {
@@ -650,6 +648,68 @@ fn nullable_timestamp(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_retry_preserves_a_snapshot_with_legacy_cancellation_metadata() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let parent = Dir::open(&parent, false).unwrap();
+        let destination = parent.mkdir(&local::unique()).unwrap();
+        let original: Value =
+            serde_json::from_str(include_str!("../../../spec/verification/meter-run.json"))
+                .unwrap();
+        let mut results = Vec::new();
+        for recovery in [
+            Value::Null,
+            json!({"reason": "execution_or_delivery", "deadline": "2026-12-11T09:00:10Z",
+                   "closed_at": "2026-12-11T09:00:10Z"}),
+        ] {
+            let closed = !recovery.is_null();
+            let mut older = original.clone();
+            older["observation"]["recovery"] = recovery;
+            if closed {
+                older["observation"]["logs_closed"] = json!(false);
+            }
+            let saved = canonical(&older).unwrap();
+            destination.write_json("run.json", &older).unwrap();
+
+            let mut migrated = older.clone();
+            migrated["observation"]["cancellation"] = json!("unsupported");
+            let same_revision_rejected = match existing_record(&destination, &migrated) {
+                Err(error) => error.code == "file_conflict",
+                _ => false,
+            };
+            migrated["observation"]["observation_revision"] = json!(5);
+            if closed {
+                let mut late_log_closure = migrated.clone();
+                late_log_closure["observation"]["logs_closed"] = json!(true);
+                assert_eq!(
+                    existing_record(&destination, &late_log_closure)
+                        .unwrap_err()
+                        .code,
+                    "file_conflict"
+                );
+            }
+            let migration_accepted = existing_record(&destination, &migrated).unwrap_or(false);
+            let mut rewritten = migrated.clone();
+            rewritten["observation"]["result"]["complete"] = json!(false);
+            let changed_result_rejected = match existing_record(&destination, &rewritten) {
+                Err(error) => error.code == "file_conflict",
+                _ => false,
+            };
+            let snapshot_preserved = destination
+                .read("run.json", data_tree::MAX_RUN_JSON_BYTES)
+                .unwrap()
+                == saved;
+            results.push((
+                same_revision_rejected,
+                migration_accepted,
+                changed_result_rejected,
+                snapshot_preserved,
+            ));
+        }
+        std::fs::remove_dir_all(&destination.path).unwrap();
+        assert_eq!(results, [(true, true, true, true); 2]);
+    }
 
     #[test]
     fn export_retry_removes_only_the_recorded_scratch() {
