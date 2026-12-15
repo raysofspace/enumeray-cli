@@ -11,7 +11,7 @@ use crate::worker_session::{Validity, Worker};
 use crate::{Error, Output, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::Method;
-use rustix::fs::{Mode, Stat, fstat};
+use rustix::fs::{Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, fstat};
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
 };
@@ -596,8 +596,9 @@ impl ExecutionContext<'_> {
                     &assignment["run"]["state"],
                 )));
                 let slot = Arc::clone(&occupied);
-                let thread = thread::Builder::new()
-                    .spawn_scoped(scope, move || self.execute(&job, assignment, &slot))?;
+                let thread = thread::Builder::new().spawn_scoped(scope, move || {
+                    self.execute(&job, assignment, &slot, claimed)
+                })?;
                 Ok(RunTask { occupied, thread })
             };
             let mut tasks = Vec::new();
@@ -674,18 +675,64 @@ impl ExecutionContext<'_> {
         Ok(job)
     }
 
-    fn execute(&self, job: &Dir, original: Value, occupied: &AtomicBool) -> Result<()> {
+    fn prelaunch_refusal(&self, job: &Dir, assignment: &Value, lease: &str) -> Result<Value> {
+        let claim = job.stat("assignment.json")?.ok_or_else(Error::corruption)?;
+        Ok(json!({
+            "share": self.share, "lease_id": lease,
+            "run_id": assignment["run"]["run_id"], "assignment_id": assignment["assignment_id"],
+            "digest": assignment["digest"], "claim_device": claim.st_dev, "claim_inode": claim.st_ino,
+            "claim_changed_at": [claim.st_ctime, claim.st_ctime_nsec],
+        }))
+    }
+
+    fn execute(
+        &self,
+        job: &Dir,
+        original: Value,
+        occupied: &AtomicBool,
+        newly_claimed: bool,
+    ) -> Result<()> {
         let run_id = required_id(&original["run"], "run_id")?.to_owned();
         let assignment_id = required_id(&original, "assignment_id")?.to_owned();
         let _lock = job.lock("assignment.lock")?;
         let endpoint = format!("/worker/assignments/{run_id}");
         let mut current = original;
         let mut supervisor = None;
+        let mut cancellation_control = None;
         if job.stat("launch.json")?.is_none() {
             if self.interrupted.load(Ordering::Acquire) {
                 return Ok(());
             }
-            self.release.revalidate()?;
+            let recovering_refusal = !newly_claimed;
+            if recovering_refusal {
+                let saved = job.json("prelaunch-refusal.json")?;
+                let predecessor = required_id(&saved, "lease_id")?;
+                if predecessor == self.worker.lease
+                    || !matches!(current["run"]["state"].as_str(), Some("queued" | "unknown"))
+                    || current["revision"] != 0
+                    || !current["run"]["started_at"].is_null()
+                    || saved != self.prelaunch_refusal(job, &current, predecessor)?
+                {
+                    return Err(Error::local(
+                        "No matching prelaunch refusal for the original assignment",
+                    ));
+                }
+            } else if current["run"]["state"] != "queued" {
+                return Err(Error::local(
+                    "A new claim is not queued for its first launch",
+                ));
+            }
+            if let Err(error) = self.release.revalidate() {
+                if current["run"]["state"] == "queued"
+                    && current["revision"] == 0
+                    && current["run"]["started_at"].is_null()
+                    && job.stat("execution")?.is_none()
+                {
+                    let evidence = self.prelaunch_refusal(job, &current, &self.worker.lease)?;
+                    job.write_json("prelaunch-refusal.json", &evidence)?;
+                }
+                return Err(error);
+            }
             let submitted = &current["submission"];
             let declaration = &self.release.manifest["inputs"];
             let parameters =
@@ -730,6 +777,10 @@ impl ExecutionContext<'_> {
             let mut intent = json!({"schema_version": 1, "run_id": run_id, "assignment_id": assignment_id,
                 "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent",
                 "input_identity_sha256": input_identity});
+            if recovering_refusal {
+                job.remove_file("prelaunch-refusal.json")?;
+                job.sync()?;
+            }
             job.write_json("launch.json", &intent)?;
             let checked = self.worker.validity()?;
             current = self.worker.inspect(&endpoint)?;
@@ -740,6 +791,16 @@ impl ExecutionContext<'_> {
                     != job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?["submission"]
             {
                 return Err(Error::local("The assignment changed before launch"));
+            }
+            if current["run"]["state"] != "queued"
+                && !(recovering_refusal
+                    && current["run"]["state"] == "unknown"
+                    && current["revision"] == 0
+                    && current["run"]["started_at"].is_null())
+            {
+                return Err(Error::local(
+                    "The assignment no longer permits its first launch",
+                ));
             }
             if !self.authority.load(Ordering::Acquire) || self.interrupted.load(Ordering::Acquire) {
                 return Ok(());
@@ -752,25 +813,26 @@ impl ExecutionContext<'_> {
                 intent["finished_at"] = json!(local::now()?);
                 job.write_json("launch.json", &intent)?;
             } else {
-                if current["run"]["state"] != "queued" {
-                    return Err(Error::local(
-                        "The assignment is no longer queued for its first launch",
-                    ));
-                }
                 let executable = std::env::current_exe()?;
                 let mut launch = Command::new(executable);
+                let (control, writer) = io::pipe()?;
+                let flags = fcntl_getfl(&writer).map_err(io::Error::from)?;
+                fcntl_setfl(&writer, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
                 launch
                     .arg0(SUPERVISOR)
                     .args([job.path.as_os_str(), self.release.dir.path.as_os_str()])
                     .args(validity.local_arguments())
                     .process_group(0)
                     .env_clear()
-                    .stdin(Stdio::piped())
+                    .stdin(control)
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 validity.check()?;
                 match launch.spawn() {
-                    Ok(process) => supervisor = Some(process),
+                    Ok(process) => {
+                        supervisor = Some(process);
+                        cancellation_control = Some(writer);
+                    }
                     Err(_) => {
                         intent["state"] = json!("failed");
                         intent["started_at"] = Value::Null;
@@ -796,7 +858,10 @@ impl ExecutionContext<'_> {
                 ));
             }
             let state = required_string(&snapshot, "state")?;
-            if snapshot["started_at"].is_string() && current["run"]["state"] == "queued" {
+            if snapshot["started_at"].is_string()
+                && (current["run"]["state"] == "queued"
+                    || (supervisor.is_some() && current["run"]["state"] == "unknown"))
+            {
                 current = report(
                     self.worker,
                     &endpoint,
@@ -856,14 +921,30 @@ impl ExecutionContext<'_> {
                         }
                     }
                     if current["run"]["cancellation"] == "requested"
-                        && let Some(mut control) = child.stdin.take()
+                        && self.authority.load(Ordering::Acquire)
+                        && !self.interrupted.load(Ordering::Acquire)
+                        && let Some(control) = cancellation_control.as_mut()
                     {
-                        let validity = self.worker.validity()?;
+                        let validity = self
+                            .worker
+                            .validity()?
+                            .earliest(Validity::budget(Duration::from_secs(2)));
                         validity.check()?;
                         let [monotonic, wall] = validity.local_arguments();
-                        match writeln!(control, "{monotonic} {wall}") {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                        let frame = format!("{monotonic} {wall}\n");
+                        // This single small pipe write is atomic. The next live poll can retry it.
+                        match control.write(frame.as_bytes()) {
+                            Ok(size) if size == frame.len() => {}
+                            Ok(_) => {
+                                return Err(Error::local(
+                                    "The supervisor control frame was truncated",
+                                ));
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::BrokenPipe | io::ErrorKind::WouldBlock
+                                ) => {}
                             Err(error) => return Err(error.into()),
                         }
                     }
@@ -1685,12 +1766,22 @@ fn supervisor_cancellation() -> Result<Receiver<Validity>> {
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new().spawn(move || {
         // Stdin is the original sharing process's private control pipe. The job still uses /dev/null.
+        let mut input = io::stdin().lock();
         let mut line = String::new();
-        if io::stdin().lock().take(128).read_line(&mut line).is_ok()
-            && let Some((monotonic, wall)) = line.trim_end().split_once(' ')
-            && let Some(validity) = Validity::from_local_arguments(monotonic, wall)
+        while (&mut input)
+            .take(128)
+            .read_line(&mut line)
+            .is_ok_and(|bytes| bytes > 0)
         {
-            let _ = send.send(validity);
+            if let Some((monotonic, wall)) = line
+                .strip_suffix('\n')
+                .and_then(|frame| frame.split_once(' '))
+                && let Some(validity) = Validity::from_local_arguments(monotonic, wall)
+                && validity.check().is_ok()
+            {
+                let _ = send.try_send(validity);
+            }
+            line.clear();
         }
     })?;
     Ok(receive)
@@ -1719,6 +1810,9 @@ fn settle_local_process(
         let diagnostics = scope.spawn(move || drain_log(diagnostics, stderr));
         let mut grace = None;
         let mut escalated = false;
+        let mut terminated_live_leader = false;
+        let mut signalled_live_leader = false;
+        let mut next_membership_check = Instant::now();
         loop {
             // The unreaped direct child pins the process-group identity across both signals.
             let terminal = waitid(
@@ -1727,19 +1821,30 @@ fn settle_local_process(
             )
             .map_err(io::Error::from)?
             .is_some();
-            if let Some(deadline) = grace {
-                if Instant::now() >= deadline {
-                    escalated = signal_local_group(group, Signal::KILL)?;
+            let now = Instant::now();
+            if terminal
+                && output.is_finished()
+                && diagnostics.is_finished()
+                && now >= next_membership_check
+            {
+                if !group_has_other_members(group)? {
                     break;
                 }
-            } else if terminal && output.is_finished() && diagnostics.is_finished() {
-                break;
+                next_membership_check = now + Duration::from_millis(100);
+            }
+            if let Some(deadline) = grace {
+                if now >= deadline && !escalated {
+                    let sent = signal_local_group(group, Signal::KILL)?;
+                    signalled_live_leader = sent && !terminal;
+                    escalated = true;
+                }
             } else if cancellation
                 .try_recv()
                 .is_ok_and(|intent| intent.check().is_ok())
                 && signal_local_group(group, Signal::TERM)?
             {
                 grace = Some(Instant::now() + Duration::from_secs(10));
+                terminated_live_leader = !terminal;
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -1757,8 +1862,8 @@ fn settle_local_process(
                 .map_err(|_| Error::local("A local log reader stopped unexpectedly"))??;
         }
         Ok(
-            if (grace.is_some() && status.signal() == Some(Signal::TERM.as_raw()))
-                || (escalated && status.signal() == Some(Signal::KILL.as_raw()))
+            if (terminated_live_leader && status.signal() == Some(Signal::TERM.as_raw()))
+                || (signalled_live_leader && status.signal() == Some(Signal::KILL.as_raw()))
             {
                 "cancelled"
             } else if status.success() {
@@ -1768,6 +1873,61 @@ fn settle_local_process(
             },
         )
     })
+}
+
+// Membership only decides when to reap. Both signals still require the unreaped original child.
+#[cfg(target_os = "linux")]
+fn group_has_other_members(group: Pid) -> io::Result<bool> {
+    for entry in std::fs::read_dir("/proc")? {
+        let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            .and_then(Pid::from_raw)
+        else {
+            continue;
+        };
+        if pid != group {
+            match rustix::process::getpgid(Some(pid)) {
+                Ok(member) if member == group => return Ok(true),
+                Ok(_) | Err(rustix::io::Errno::SRCH) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+fn group_has_other_members(group: Pid) -> io::Result<bool> {
+    let id = group.as_raw_pid().to_string();
+    let result = Command::new("/bin/ps")
+        .args(["-x", "-g", &id, "-o", "pid=", "-o", "pgid="])
+        .env_clear()
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(
+            "Could not inspect the original local process group",
+        ));
+    }
+    let parsed = String::from_utf8(result.stdout).map_err(io::Error::other)?;
+    let mut leader_seen = false;
+    for line in parsed.lines() {
+        let pair: Vec<_> = line.split_whitespace().collect();
+        match pair.as_slice() {
+            [pid, pgid] if *pgid == id && *pid == id => leader_seen = true,
+            [pid, pgid] if *pgid == id && pid.parse::<u32>().is_ok_and(|pid| pid > 0) => {
+                return Ok(true);
+            }
+            _ => return Err(io::Error::other("Invalid local process-group observation")),
+        }
+    }
+    if !leader_seen {
+        return Err(io::Error::other(
+            "The original process-group leader was not visible",
+        ));
+    }
+    Ok(false)
 }
 
 fn signal_local_group(group: Pid, signal: Signal) -> Result<bool> {
