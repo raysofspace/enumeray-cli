@@ -32,7 +32,7 @@ const HELP: &str = "enumeray [--json] [-C DIR] <command>
 Development build, API major 2.
 
   auth login|status|logout   Manage the active account
-  share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT] [--max-queued LIMIT|unlimited]
+  share [PATH] [--name NAME] [--with EMAIL] [--max-parallel COUNT] [--max-queued LIMIT|unlimited] [--drain-on-stop]
                              [--max-input-bytes BYTES|default]
                              [--max-output-bytes BYTES|default]
                              Publish and serve a local program
@@ -86,12 +86,12 @@ pub struct Error {
 }
 
 impl Error {
-    fn new(status: u8, code: &str, message: &'static str) -> Self {
+    fn new(status: u8, code: &str, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             status,
             http_status: None,
             code: code.to_owned(),
-            message: Cow::Borrowed(message),
+            message: message.into(),
             local_io_failure: false,
             retryable: false,
             retry_after: None,
@@ -484,6 +484,20 @@ impl Output {
                 {
                     access::render(&mut stdout, self.command, &data)?;
                 }
+                "availability" if self.command == "share" && data["online"] == false => {
+                    writeln!(
+                        stdout,
+                        "{} is closed to submissions",
+                        local::required_string(&data, "share")?
+                    )?;
+                }
+                "result" if self.command == "share" && data["drained"] == true => {
+                    writeln!(
+                        stdout,
+                        "{} finished draining",
+                        local::required_string(&data, "share")?
+                    )?;
+                }
                 "result" if self.command == "share" => {}
                 "result" if self.command.starts_with("auth ") => {
                     if data["signed_in"] == true {
@@ -621,6 +635,7 @@ enum Command {
         name: Option<String>,
         invite: Option<String>,
         limits: sharing::Limits,
+        drain_on_stop: bool,
     },
     Shares,
     Describe(String),
@@ -1137,11 +1152,18 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
     let mut name = None;
     let mut invite = None;
     let mut limits = sharing::Limits::default();
+    let mut drain_on_stop = false;
     let mut literal = false;
     while let Some(arg) = rest.next() {
         if !literal {
             if *arg == "--" {
                 literal = true;
+                continue;
+            }
+            if *arg == "--drain-on-stop" {
+                if std::mem::replace(&mut drain_on_stop, true) {
+                    return Err(Error::usage());
+                }
                 continue;
             }
             if let Some(value) = value_option(arg, "--name", &mut rest)? {
@@ -1231,6 +1253,7 @@ fn parse_share(args: &[&OsStr]) -> Result<Command> {
         name,
         invite,
         limits,
+        drain_on_stop,
     })
 }
 
@@ -1344,6 +1367,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
             name,
             invite,
             limits,
+            drain_on_stop,
         } => {
             let project = local::Dir::open(&local::resolve(&root.path, &path), false)?;
             sharing::serve(
@@ -1352,6 +1376,7 @@ fn run(args: Arguments, output: &Output) -> Result<u8> {
                 name.as_deref(),
                 invite.as_deref(),
                 limits,
+                drain_on_stop,
                 output,
             )
         }

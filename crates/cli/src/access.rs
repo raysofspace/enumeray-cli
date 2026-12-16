@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::thread;
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -61,6 +62,25 @@ pub fn describe(session: &Session, share: &str) -> Result<Value> {
     let path = format!("/shares/{share}");
     let description = crate::transfer::Retry::default()
         .run(|| session.request(Method::GET, &path).transfer_json(&[200]))?;
+    validate_description(share, description)
+}
+
+pub(crate) fn describe_interruptible(
+    session: &Session,
+    share: &str,
+    stopped: &Arc<AtomicBool>,
+) -> Result<Value> {
+    let path = format!("/shares/{share}");
+    let description = crate::transfer::Retry::interruptible(stopped).run(|| {
+        session
+            .request(Method::GET, &path)
+            .interruptible(stopped)
+            .transfer_json(&[200])
+    })?;
+    validate_description(share, description)
+}
+
+fn validate_description(share: &str, description: Value) -> Result<Value> {
     summary(&description)?;
     required_id(&description, "version_id")?;
     required_number(&description, "max_input_bytes")?;
@@ -270,6 +290,16 @@ fn read_private_file(directory: &Dir, name: &str, kind: InvitationFile) -> Resul
 }
 
 pub fn invite(session: &Session, directory: &Dir, share: &str, email: &str) -> Result<Value> {
+    invite_interruptible(session, directory, share, email, None)
+}
+
+pub(crate) fn invite_interruptible(
+    session: &Session,
+    directory: &Dir,
+    share: &str,
+    email: &str,
+    stopped: Option<&Arc<AtomicBool>>,
+) -> Result<Value> {
     safe_invitation_root(directory)?;
     let target = directory
         .path
@@ -279,14 +309,19 @@ pub fn invite(session: &Session, directory: &Dir, share: &str, email: &str) -> R
     private_directory(&meta)?;
     let invitations = meta.ensure("invitations")?;
     private_directory(&invitations)?;
-    session.verify()?;
+    if let Some(stopped) = stopped {
+        session.verify_interruptible(stopped)?;
+    } else {
+        session.verify()?;
+    }
     let operation = Operation::begin(session, "invite", share, email, target)?;
     check_invitation_directory(directory, &meta, &invitations)?;
-    let reply = operation.post(
+    let reply = operation.post_interruptible(
         session,
         &format!("/shares/{share}/invitations"),
         &json!({"email": email}),
         201,
+        stopped,
     )?;
     let invitation = Invitation::parse(reply.clone())?;
     if invitation.service != session.transport.origin
@@ -456,16 +491,35 @@ impl Operation {
     }
 
     fn post(&self, session: &Session, path: &str, body: &Value, status: u16) -> Result<Value> {
+        self.post_interruptible(session, path, body, status, None)
+    }
+
+    fn post_interruptible(
+        &self,
+        session: &Session,
+        path: &str,
+        body: &Value,
+        status: u16,
+        stopped: Option<&Arc<AtomicBool>>,
+    ) -> Result<Value> {
         for attempt in 0..3 {
-            let result = session
+            let request = session
                 .request(Method::POST, path)
                 .key(&self.key)
-                .value(body)?
-                .json(&[status]);
+                .value(body)?;
+            let result = if let Some(stopped) = stopped {
+                request.interruptible(stopped).transfer_json(&[status])
+            } else {
+                request.json(&[status])
+            };
             match result {
                 Err(error) => {
                     if let Some(wait) = retry_delay(&error, attempt) {
-                        thread::sleep(wait);
+                        if let Some(stopped) = stopped {
+                            crate::transfer::Retry::interruptible(stopped).pause(wait)?;
+                        } else {
+                            thread::sleep(wait);
+                        }
                         continue;
                     }
                     // A transport, decoding or sign-in failure leaves acceptance uncertain.

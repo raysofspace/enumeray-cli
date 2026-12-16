@@ -192,11 +192,16 @@ impl Spool {
 
 #[derive(Default)]
 pub(super) struct Delivery {
+    source_confirmed: AtomicBool,
     terminal: OnceLock<bool>,
     stopped: AtomicBool,
 }
 
 impl Delivery {
+    pub(super) fn confirm_source(&self) {
+        self.source_confirmed.store(true, Ordering::Release);
+    }
+
     pub(super) fn terminal(&self, started: bool) {
         let _ = self.terminal.set(started);
     }
@@ -219,6 +224,13 @@ impl Delivery {
     ) -> Result<bool> {
         if closed {
             return Ok(true);
+        }
+        while !self.source_confirmed.load(Ordering::Acquire) {
+            if self.stopped() {
+                return Ok(false);
+            }
+            worker.transfer_authority().check()?;
+            thread::sleep(Duration::from_millis(40));
         }
         let path = format!("/worker/assignments/{run}/logs");
         let logs = loop {
