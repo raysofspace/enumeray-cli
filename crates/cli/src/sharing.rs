@@ -150,7 +150,7 @@ pub fn serve(
                 active.is_some(),
                 &worker,
                 &authority,
-                interrupted,
+                &shutdown,
             )?
         } else {
             Value::Null
@@ -164,6 +164,7 @@ pub fn serve(
         let serving = worker.renew(
             &json!({"lease_id": worker.lease, "ready": true, "ready_versions": advertised}),
         )?;
+        shutdown.check()?;
         if serving["ready"] != true || serving["ready_versions"] != advertised {
             return Err(Error::local(
                 "The service did not make the staged release claimable",
@@ -190,25 +191,29 @@ pub fn serve(
                 let activation = json!({"expected_version_id": active, "expected_activation_seq": sequence,
                     "worker_id": worker_id, "lease_id": worker.lease, "name": desired_name, "trial": trial});
                 let key = saved_key(&home, "activation.json", &activation)?;
-                let result = session
+                let request = session
                     .request(
                         Method::POST,
                         &format!("{share_path}/versions/{version}/activate"),
                     )
                     .key(&key)
-                    .value(&activation)?
-                    .json(&[200]);
-                match (result, previous) {
-                    (Ok(description), _) => description,
-                    (Err(error), Some(_)) if worker.validity().is_ok() => {
-                        let current = access::describe(session, share)?;
-                        if current["name"] != activation["name"] {
-                            activation_confirmed = false;
-                            report_candidate_error(output, error, share)?;
+                    .value(&activation)?;
+                shutdown.check()?;
+                if let Some(current) = previous.as_ref().filter(|_| shutdown.draining()) {
+                    current.clone()
+                } else {
+                    match (request.json(&[200]), previous) {
+                        (Ok(description), _) => description,
+                        (Err(error), Some(_)) if worker.validity().is_ok() => {
+                            let current = access::describe(session, share)?;
+                            if current["name"] != activation["name"] {
+                                activation_confirmed = false;
+                                report_candidate_error(output, error, share)?;
+                            }
+                            current
                         }
-                        current
+                        (Err(error), _) => return Err(error),
                     }
-                    (Err(error), _) => return Err(error),
                 }
             }
         };
@@ -615,16 +620,27 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
     Ok(pending)
 }
 
-fn claim(worker: &Worker, key: &str) -> Result<Option<Value>> {
-    let (status, assignment) = worker
+enum ClaimReply {
+    Deferred,
+    Empty,
+    Assigned(Value),
+}
+
+fn claim(worker: &Worker, key: &str, shutdown: &Shutdown, draining: bool) -> Result<ClaimReply> {
+    let request = worker
         .transfer_request(Method::POST, "/worker/claim")?
-        .key(key)
-        .transfer_status_json(&[200, 204], data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
+        .key(key);
+    shutdown.check()?;
+    if !draining && shutdown.draining() {
+        return Ok(ClaimReply::Deferred);
+    }
+    let (status, assignment) =
+        request.transfer_status_json(&[200, 204], data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
     if status == StatusCode::NO_CONTENT {
-        return Ok(None);
+        return Ok(ClaimReply::Empty);
     }
     required_id(&assignment, "assignment_id")?;
-    Ok(Some(assignment))
+    Ok(ClaimReply::Assigned(assignment))
 }
 
 fn retire_claim(home: &Dir) -> Result<()> {
@@ -817,7 +833,7 @@ impl ExecutionContext<'_> {
                 let mut draining = false;
                 let mut queue_empty = false;
                 let mut post_cutoff_poll = false;
-                let mut in_flight = None::<Receiver<Result<Option<Value>>>>;
+                let mut in_flight = None::<Receiver<Result<ClaimReply>>>;
                 let mut unavailable_reported = false;
                 let mut deliveries_reported = false;
                 let mut unconfirmed = BTreeSet::new();
@@ -830,7 +846,18 @@ impl ExecutionContext<'_> {
                     }
                     self.worker.validity()?;
                     if shutdown.draining() && !draining {
-                        self.worker.begin_drain()?;
+                        let mut delay = Duration::from_millis(250);
+                        loop {
+                            match self.worker.begin_drain() {
+                                Err(error) if error.retryable() => {
+                                    wait_to_retry(self.worker, &mut delay, &error, || false)?;
+                                }
+                                result => {
+                                    result?;
+                                    break;
+                                }
+                            }
+                        }
                         shutdown.check()?;
                         draining = true;
                         output.emit(
@@ -856,16 +883,17 @@ impl ExecutionContext<'_> {
                             Ok(result) => {
                                 in_flight = None;
                                 match result {
-                                    Ok(Some(assignment)) => {
+                                    Ok(ClaimReply::Assigned(assignment)) => {
                                         tasks.push(start(assignment, true)?);
                                         claim_delay = Duration::from_millis(250);
                                         unavailable_reported = false;
                                     }
-                                    Ok(None) => {
+                                    Ok(ClaimReply::Empty) => {
                                         retire_claim(home)?;
                                         queue_empty = draining && post_cutoff_poll;
                                         claim_delay = Duration::from_millis(250);
                                     }
+                                    Ok(ClaimReply::Deferred) => post_cutoff_poll = false,
                                     Err(error) if draining && error.code == "share_offline" => {
                                         retire_claim(home)?;
                                         if !unavailable_reported {
@@ -882,7 +910,8 @@ impl ExecutionContext<'_> {
                                         )?;
                                     }
                                     Err(error) if error.retryable() => {
-                                        // Keep the original key after an ambiguous reply.
+                                        // Resolve this key before making another fresh poll.
+                                        post_cutoff_poll = false;
                                         wait_to_retry(
                                             self.worker,
                                             &mut claim_delay,
@@ -949,7 +978,7 @@ impl ExecutionContext<'_> {
                             saved_key(home, "claim.json", &json!({"lease_id": self.worker.lease}))?;
                         let (send, reply) = mpsc::sync_channel(1);
                         scope.spawn(move || {
-                            let _ = send.send(claim(self.worker, &key));
+                            let _ = send.send(claim(self.worker, &key, shutdown, draining));
                         });
                         // This logical poll reserves the only slot not already held by a task.
                         in_flight = Some(reply);
@@ -1750,7 +1779,7 @@ fn smoke_trial(
     already_active: bool,
     worker: &Worker,
     authority: &AtomicBool,
-    interrupted: &AtomicBool,
+    shutdown: &Shutdown,
 ) -> Result<Value> {
     let attestation = json!({"trial_id": id, "digest": release.digest, "outcome": "passed"});
     let job = home.ensure("trials")?.ensure(id)?;
@@ -1789,7 +1818,7 @@ fn smoke_trial(
         .stdout(logs.append_file("stdout")?)
         .stderr(logs.append_file("stderr")?);
     worker.validity()?.check()?;
-    if interrupted.load(Ordering::Acquire) {
+    if shutdown.interrupted() {
         return Err(Error::new(
             130,
             "interrupted",
@@ -1810,7 +1839,7 @@ fn smoke_trial(
     job.write_json("trial.json", &record)?;
     let check = || {
         clock.check()?;
-        if interrupted.load(Ordering::Acquire) {
+        if shutdown.interrupted() {
             return Err(Error::new(
                 130,
                 "interrupted",

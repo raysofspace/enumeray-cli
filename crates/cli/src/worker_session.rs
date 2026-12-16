@@ -303,8 +303,7 @@ impl Worker {
 
     pub(crate) fn begin_drain(&self) -> Result<Value> {
         let body = json!({"lease_id": self.lease, "draining": true});
-        let lease = crate::transfer::Retry::worker(self.transfer_authority())
-            .run(|| self.renew_lease(&body, true))?;
+        let lease = self.renew_lease(&body, true)?;
         if lease["ready"] != true || lease["draining"] != true {
             return Err(Error::local(
                 "The service did not confirm the requested drain",

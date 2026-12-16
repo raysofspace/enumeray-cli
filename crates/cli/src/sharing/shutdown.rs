@@ -11,7 +11,6 @@ pub(super) struct Shutdown {
     pub(super) interrupted: Arc<AtomicBool>,
     serving: Arc<Mutex<bool>>,
     interrupt_seen: Arc<AtomicBool>,
-    drain: Arc<AtomicBool>,
     handlers: Vec<SigId>,
 }
 
@@ -21,7 +20,6 @@ impl Shutdown {
             interrupted: Arc::new(AtomicBool::new(false)),
             serving: Arc::new(Mutex::new(false)),
             interrupt_seen: Arc::new(AtomicBool::new(false)),
-            drain: Arc::new(AtomicBool::new(false)),
             handlers: Vec::new(),
         };
         shutdown.handlers.push(signal_hook::flag::register(
@@ -41,16 +39,17 @@ impl Shutdown {
                 shutdown.interrupted.store(true, Ordering::Release);
             }
             let serving = Arc::clone(&shutdown.serving);
-            let drain = Arc::clone(&shutdown.drain);
             let interrupted = Arc::clone(&shutdown.interrupted);
             // Count pipe bytes in normal thread context. The handler sets
             // the atomic flag before writing, even if the relay is delayed.
             thread::Builder::new().spawn(move || {
+                let mut first = true;
                 while reader.read_exact(&mut [0]).is_ok() {
-                    let before_serving = serving.lock().is_ok_and(|ready| !*ready);
-                    if before_serving || drain.swap(true, Ordering::AcqRel) {
+                    let already_serving = serving.lock().is_ok_and(|ready| *ready);
+                    if !already_serving || !first {
                         interrupted.store(true, Ordering::Release);
                     }
+                    first = false;
                 }
             })?;
         } else {
@@ -75,14 +74,20 @@ impl Shutdown {
             }
             *serving = true;
         }
+        drop(serving);
         self.check()
     }
 
     pub(super) fn draining(&self) -> bool {
-        self.drain.load(Ordering::Acquire)
+        self.interrupt_seen.load(Ordering::SeqCst) && !self.interrupted()
     }
 
     pub(super) fn interrupted(&self) -> bool {
+        if self.interrupt_seen.load(Ordering::SeqCst)
+            && !self.serving.lock().is_ok_and(|ready| *ready)
+        {
+            self.interrupted.store(true, Ordering::Release);
+        }
         self.interrupted.load(Ordering::Acquire)
     }
 
@@ -113,7 +118,6 @@ mod tests {
             interrupted: Arc::new(AtomicBool::new(false)),
             serving: Arc::new(Mutex::new(false)),
             interrupt_seen: Arc::new(AtomicBool::new(true)),
-            drain: Arc::new(AtomicBool::new(false)),
             handlers: Vec::new(),
         };
         assert_eq!(shutdown.serving().unwrap_err().status, 130);
