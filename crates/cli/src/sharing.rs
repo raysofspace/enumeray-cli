@@ -12,7 +12,7 @@ use crate::transfer::{self, Blob};
 use crate::worker_session::{Validity, Worker};
 use crate::{Error, Output, Result, terminal_line};
 use reqwest::{Method, StatusCode};
-use rustix::fs::{Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, fstat};
+use rustix::fs::{FlockOperation, Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, flock, fstat};
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
 };
@@ -40,6 +40,7 @@ const OUTPUT_SNAPSHOT_OWNER: &str = "output-snapshot-owner.json";
 const OUTPUT_SNAPSHOT_MARKER: &str = "owner";
 const OUTPUT_WARNING_REPORTED: &str = "limit-warning-reported";
 const UNPROVEN_EXECUTION: &str = "unproven-execution.json";
+const SUPERVISOR_LOCK: &str = "supervisor.lock";
 
 #[derive(Default)]
 pub struct Limits {
@@ -745,13 +746,30 @@ fn reconcile_recovered(
         let journal = job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
         check_same_assignment(&journal, assignment)?;
         if UnprovenExecution::load(&job, assignment)?.is_none() {
-            let has_launch = job.stat("launch.json")?.is_some();
-            let proven_unstarted = !has_launch
+            let launch = job
+                .stat("launch.json")?
+                .map(|_| job.live_json("launch.json"))
+                .transpose()?;
+            let proven_unstarted = launch.is_none()
                 && job.stat("prelaunch-refusal.json")?.is_some()
                 && (!recovery_closed(assignment) || job.stat("execution")?.is_none())
                 && saved_prelaunch_refusal(&job, assignment, &worker.lease)
                     .is_ok_and(|proof| check_prelaunch_revision(&proof, assignment).is_ok());
-            if has_launch || proven_unstarted {
+            let proven_launch = if let Some(launch) = &launch {
+                check_launch_identity(launch, assignment)?;
+                if execution_terminal(&launch["state"]) || matched_live_supervisor(&job, launch)? {
+                    true
+                } else {
+                    // The supervisor writes its terminal journal before releasing the lock.
+                    let settled = job.live_json("launch.json")?;
+                    check_launch_identity(&settled, assignment)?;
+                    execution_terminal(&settled["state"])
+                        || matched_live_supervisor(&job, &settled)?
+                }
+            } else {
+                false
+            };
+            if proven_launch || proven_unstarted {
                 check_retained_local_execution(&job, assignment, &worker.lease)?;
                 pending.resumable.push(assignment.clone());
                 return Ok(());
@@ -765,27 +783,79 @@ fn reconcile_recovered(
     if !has_journal {
         job.write_json("assignment.json", assignment)?;
     }
-    if state.occupies_slot
-        && assignment["run"]["state"] != "unknown"
-        && !recovery_closed(assignment)
-    {
-        let endpoint = format!("/worker/assignments/{run_id}");
-        match report(
-            worker,
-            &endpoint,
-            assignment,
-            "unknown",
-            &assignment["run"]["started_at"],
-            &Value::Null,
-            false,
-        ) {
-            Ok(reported) => check_same_assignment(assignment, &reported)?,
-            Err(error) if run_write_fenced(&error) => {}
-            Err(error) => return Err(error),
-        }
+    if state.occupies_slot {
+        report_unproven(worker, assignment)?;
     }
     pending.retain_unproven(run_id, state);
     Ok(())
+}
+
+fn report_unproven(worker: &Worker, assignment: &Value) -> Result<()> {
+    if assignment["run"]["state"] == "unknown" || recovery_closed(assignment) {
+        return Ok(());
+    }
+    let run_id = required_id(&assignment["run"], "run_id")?;
+    let endpoint = format!("/worker/assignments/{run_id}");
+    match report(
+        worker,
+        &endpoint,
+        assignment,
+        "unknown",
+        &assignment["run"]["started_at"],
+        &Value::Null,
+        false,
+    ) {
+        Ok(reported) => check_same_assignment(assignment, &reported),
+        Err(error) if run_write_fenced(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_launch_identity(launch: &Value, assignment: &Value) -> Result<()> {
+    if launch["schema_version"] != 1
+        || launch["run_id"] != assignment["run"]["run_id"]
+        || launch["assignment_id"] != assignment["assignment_id"]
+        || launch["digest"] != assignment["digest"]
+    {
+        return Err(Error::local(
+            "The launch journal does not match the assignment",
+        ));
+    }
+    Ok(())
+}
+
+fn supervisor_lock_identity(stat: &Stat) -> Value {
+    json!({"device": stat.st_dev, "inode": stat.st_ino, "changed_at": [stat.st_ctime, stat.st_ctime_nsec]})
+}
+
+fn matched_live_supervisor(job: &Dir, launch: &Value) -> Result<bool> {
+    if !matches!(launch["state"].as_str(), Some("spawning" | "running")) {
+        return Ok(false);
+    }
+    let Some(visible) = job.stat(SUPERVISOR_LOCK)? else {
+        return Ok(false);
+    };
+    if !local::regular(&visible)
+        || visible.st_uid != rustix::process::geteuid().as_raw()
+        || visible.st_mode & 0o7777 != 0o600
+        || supervisor_lock_identity(&visible) != launch["supervisor_lock"]
+    {
+        return Ok(false);
+    }
+    let file = job.open_lock(SUPERVISOR_LOCK)?;
+    let opened = fstat(&file).map_err(io::Error::from)?;
+    if supervisor_lock_identity(&opened) != launch["supervisor_lock"] {
+        return Ok(false);
+    }
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(false),
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            Ok(job.stat(SUPERVISOR_LOCK)?.is_some_and(|visible| {
+                supervisor_lock_identity(&visible) == launch["supervisor_lock"]
+            }))
+        }
+        Err(error) => Err(io::Error::from(error).into()),
+    }
 }
 
 enum ClaimReply {
@@ -1005,6 +1075,7 @@ impl ExecutionContext<'_> {
                 let mut unavailable_reported = false;
                 let mut deliveries_reported = false;
                 let mut unconfirmed = recovered.unsettled;
+                let mut unproven_slots = recovered.unproven_slots;
                 let mut next_snapshot = Instant::now();
                 let mut claim_delay = Duration::from_millis(250);
                 loop {
@@ -1042,6 +1113,15 @@ impl ExecutionContext<'_> {
                             .join()
                             .map_err(|_| Error::local("A run task stopped unexpectedly"))??
                         {
+                            if task.occupied.load(Ordering::Acquire)
+                                && self
+                                    .runs
+                                    .child(&task.run_id)?
+                                    .stat(UNPROVEN_EXECUTION)?
+                                    .is_some()
+                            {
+                                unproven_slots = unproven_slots.saturating_add(1);
+                            }
                             unconfirmed.insert(task.run_id);
                         }
                     }
@@ -1130,7 +1210,7 @@ impl ExecutionContext<'_> {
                         }
                     }
 
-                    let occupied = recovered.unproven_slots.saturating_add(
+                    let occupied = unproven_slots.saturating_add(
                         tasks
                             .iter()
                             .filter(|task| task.occupied.load(Ordering::Acquire))
@@ -1445,19 +1525,34 @@ impl ExecutionContext<'_> {
             }
             self.worker.validity()?;
             let snapshot = job.live_json("launch.json")?;
-            if snapshot["assignment_id"] != assignment_id
-                || snapshot["run_id"] != run_id
-                || snapshot["digest"] != self.release.digest
-            {
-                return Err(Error::local(
-                    "The launch journal does not match the assignment",
-                ));
-            }
+            check_launch_identity(&snapshot, &current)?;
             let state = required_string(&snapshot, "state")?;
+            let terminal = execution_terminal(&snapshot["state"]);
+            let mut attached = false;
+            if supervisor.is_none() && !terminal {
+                if matched_live_supervisor(job, &snapshot)? {
+                    attached = true;
+                } else {
+                    let settled = job.live_json("launch.json")?;
+                    check_launch_identity(&settled, &current)?;
+                    if execution_terminal(&settled["state"]) {
+                        continue;
+                    }
+                    UnprovenExecution::save(job, &current)?;
+                    if !execution_terminal(&current["run"]["state"]) {
+                        report_unproven(self.worker, &current)?;
+                    }
+                    eprintln!(
+                        "Run {run_id} has no verified live supervisor or durable terminal outcome."
+                    );
+                    return Ok(false);
+                }
+            }
             if !closed
+                && !terminal
                 && snapshot["started_at"].is_string()
                 && (current["run"]["state"] == "queued"
-                    || (supervisor.is_some() && current["run"]["state"] == "unknown"))
+                    || ((supervisor.is_some() || attached) && current["run"]["state"] == "unknown"))
             {
                 match report(
                     self.worker,
@@ -1481,105 +1576,97 @@ impl ExecutionContext<'_> {
                 // Closing service recovery does not destroy or cancel the live local execution.
                 cancellation_control = None;
             }
-            if matches!(state, "succeeded" | "failed" | "cancelled") {
+            if terminal {
                 break snapshot;
             }
-            if let Some(child) = supervisor.as_mut() {
-                if child.try_wait()?.is_some() {
-                    let final_snapshot = job.live_json("launch.json")?;
-                    if matches!(
-                        final_snapshot["state"].as_str(),
-                        Some("succeeded" | "failed" | "cancelled")
-                    ) {
+            if let Some(child) = supervisor.as_mut()
+                && child.try_wait()?.is_some()
+            {
+                let final_snapshot = job.live_json("launch.json")?;
+                if execution_terminal(&final_snapshot["state"]) {
+                    continue;
+                }
+                return Err(Error::local(
+                    "The local supervisor stopped without a durable outcome",
+                ));
+            }
+            if !closed && Instant::now() >= next_inspection {
+                next_inspection = Instant::now() + Duration::from_secs(1);
+                match self.worker.inspect_transfer(&endpoint) {
+                    Ok(fresh) => {
+                        check_same_assignment(&current, &fresh)?;
+                        current = fresh;
+                        if recovery_closed(&current) {
+                            closed = true;
+                            continue;
+                        }
+                    }
+                    Err(error) if error.retryable() => continue,
+                    Err(error) if run_write_fenced(&error) => {
+                        closed = true;
                         continue;
                     }
-                    return Err(Error::local(
-                        "The local supervisor stopped without a durable outcome",
-                    ));
+                    Err(error) => return Err(error),
                 }
-                if !closed && Instant::now() >= next_inspection {
-                    next_inspection = Instant::now() + Duration::from_secs(1);
-                    match self.worker.inspect(&endpoint) {
-                        Ok(fresh) => {
-                            check_same_assignment(&current, &fresh)?;
-                            current = fresh;
+                let budget = &current["run"]["execution_budget"];
+                if cancellation_control.is_some()
+                    && state == "running"
+                    && budget["requested_at"].is_null()
+                    && budget["deadline"].as_str().is_some_and(|deadline| {
+                        OffsetDateTime::parse(deadline, &Rfc3339)
+                            .is_ok_and(|deadline| OffsetDateTime::now_utc() >= deadline)
+                    })
+                {
+                    match report(
+                        self.worker,
+                        &endpoint,
+                        &current,
+                        state,
+                        &snapshot["started_at"],
+                        &Value::Null,
+                        true,
+                    ) {
+                        Ok(updated) => {
+                            current = updated;
                             if recovery_closed(&current) {
                                 closed = true;
                                 continue;
                             }
                         }
-                        Err(error) if error.retryable() => continue,
                         Err(error) if run_write_fenced(&error) => {
                             closed = true;
                             continue;
                         }
+                        Err(error) if error.code == "invalid_transition" => continue,
                         Err(error) => return Err(error),
                     }
-                    let budget = &current["run"]["execution_budget"];
-                    if state == "running"
-                        && budget["requested_at"].is_null()
-                        && budget["deadline"].as_str().is_some_and(|deadline| {
-                            OffsetDateTime::parse(deadline, &Rfc3339)
-                                .is_ok_and(|deadline| OffsetDateTime::now_utc() >= deadline)
-                        })
-                    {
-                        match report(
-                            self.worker,
-                            &endpoint,
-                            &current,
-                            state,
-                            &snapshot["started_at"],
-                            &Value::Null,
-                            true,
-                        ) {
-                            Ok(updated) => {
-                                current = updated;
-                                if recovery_closed(&current) {
-                                    closed = true;
-                                    continue;
-                                }
-                            }
-                            Err(error) if run_write_fenced(&error) => {
-                                closed = true;
-                                continue;
-                            }
-                            Err(error) if error.code == "invalid_transition" => continue,
-                            Err(error) => return Err(error),
+                }
+                if current["run"]["cancellation"] == "requested"
+                    && self.authority.load(Ordering::Acquire)
+                    && !self.interrupted.load(Ordering::Acquire)
+                    && let Some(control) = cancellation_control.as_mut()
+                {
+                    let validity = self
+                        .worker
+                        .validity()?
+                        .earliest(Validity::budget(Duration::from_secs(2)));
+                    validity.check()?;
+                    let [monotonic, wall] = validity.local_arguments();
+                    let frame = format!("{monotonic} {wall}\n");
+                    // This single small pipe write is atomic. The next live poll can retry it.
+                    match control.write(frame.as_bytes()) {
+                        Ok(size) if size == frame.len() => {}
+                        Ok(_) => {
+                            return Err(Error::local("The supervisor control frame was truncated"));
                         }
-                    }
-                    if current["run"]["cancellation"] == "requested"
-                        && self.authority.load(Ordering::Acquire)
-                        && !self.interrupted.load(Ordering::Acquire)
-                        && let Some(control) = cancellation_control.as_mut()
-                    {
-                        let validity = self
-                            .worker
-                            .validity()?
-                            .earliest(Validity::budget(Duration::from_secs(2)));
-                        validity.check()?;
-                        let [monotonic, wall] = validity.local_arguments();
-                        let frame = format!("{monotonic} {wall}\n");
-                        // This single small pipe write is atomic. The next live poll can retry it.
-                        match control.write(frame.as_bytes()) {
-                            Ok(size) if size == frame.len() => {}
-                            Ok(_) => {
-                                return Err(Error::local(
-                                    "The supervisor control frame was truncated",
-                                ));
-                            }
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    io::ErrorKind::BrokenPipe | io::ErrorKind::WouldBlock
-                                ) => {}
-                            Err(error) => return Err(error.into()),
-                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::BrokenPipe | io::ErrorKind::WouldBlock
+                            ) => {}
+                        Err(error) => return Err(error.into()),
                     }
                 }
-            } else if !closed {
-                return Err(Error::local(
-                    "The prior launch has no proven terminal outcome",
-                ));
             }
             thread::sleep(Duration::from_millis(30));
         };
@@ -2289,7 +2376,7 @@ fn smoke_mismatch(path: &str) -> Error {
 pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     validity.check()?;
     let job = Dir::open(job, false)?;
-    let _singleton = job.lock("supervisor.lock")?;
+    let singleton = job.lock(SUPERVISOR_LOCK)?;
     let mut journal = job.json("launch.json")?;
     let id = required_id(&journal, "run_id")?.to_owned();
     let digest = required_string(&journal, "digest")?.to_owned();
@@ -2356,6 +2443,8 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     }
     journal["state"] = json!("spawning");
     journal["supervisor_pid"] = json!(process::id());
+    journal["supervisor_lock"] =
+        supervisor_lock_identity(&fstat(&singleton).map_err(io::Error::from)?);
     job.write_json("launch.json", &journal)?;
     let cancellation = supervisor_cancellation()?;
     let began = local::now()?;
@@ -3091,6 +3180,30 @@ fn snapshot_outputs(
 mod tests {
     use super::*;
     use crate::local::hash;
+
+    #[test]
+    fn passive_supervision_requires_the_bound_lock_to_remain_held() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let mut launch = json!({"state": "running", "supervisor_pid": std::process::id()});
+        assert!(!matched_live_supervisor(&job, &launch).unwrap());
+
+        let original_lock = job.lock(SUPERVISOR_LOCK).unwrap();
+        assert!(!matched_live_supervisor(&job, &launch).unwrap());
+        launch["supervisor_lock"] = supervisor_lock_identity(&fstat(&original_lock).unwrap());
+        assert!(matched_live_supervisor(&job, &launch).unwrap());
+        job.rename(SUPERVISOR_LOCK, &job, "replaced.lock").unwrap();
+        let replacement_lock = job.lock(SUPERVISOR_LOCK).unwrap();
+        assert!(!matched_live_supervisor(&job, &launch).unwrap());
+        launch["supervisor_lock"] = supervisor_lock_identity(&fstat(&replacement_lock).unwrap());
+        drop(replacement_lock);
+        assert!(!matched_live_supervisor(&job, &launch).unwrap());
+
+        std::fs::remove_dir_all(&job.path).unwrap();
+    }
 
     #[test]
     fn quarantine_retains_the_original_slot_and_preserves_a_known_terminal_delivery() {
