@@ -11,6 +11,7 @@ pub(super) struct Shutdown {
     pub(super) interrupted: Arc<AtomicBool>,
     serving: Arc<Mutex<bool>>,
     interrupt_seen: Arc<AtomicBool>,
+    drain_on_stop: bool,
     handlers: Vec<SigId>,
 }
 
@@ -20,6 +21,7 @@ impl Shutdown {
             interrupted: Arc::new(AtomicBool::new(false)),
             serving: Arc::new(Mutex::new(false)),
             interrupt_seen: Arc::new(AtomicBool::new(false)),
+            drain_on_stop,
             handlers: Vec::new(),
         };
         shutdown.handlers.push(signal_hook::flag::register(
@@ -28,6 +30,10 @@ impl Shutdown {
         )?);
         if drain_on_stop {
             let (mut reader, writer) = UnixStream::pair()?;
+            shutdown.handlers.push(signal_hook::flag::register(
+                SIGTERM,
+                Arc::clone(&shutdown.interrupt_seen),
+            )?);
             shutdown.handlers.push(signal_hook::flag::register(
                 SIGINT,
                 Arc::clone(&shutdown.interrupt_seen),
@@ -78,6 +84,14 @@ impl Shutdown {
         self.check()
     }
 
+    pub(super) fn owner_io_stop(&self) -> &Arc<AtomicBool> {
+        if self.drain_on_stop {
+            &self.interrupt_seen
+        } else {
+            &self.interrupted
+        }
+    }
+
     pub(super) fn draining(&self) -> bool {
         self.interrupt_seen.load(Ordering::SeqCst) && !self.interrupted()
     }
@@ -118,6 +132,7 @@ mod tests {
             interrupted: Arc::new(AtomicBool::new(false)),
             serving: Arc::new(Mutex::new(false)),
             interrupt_seen: Arc::new(AtomicBool::new(true)),
+            drain_on_stop: true,
             handlers: Vec::new(),
         };
         assert_eq!(shutdown.serving().unwrap_err().status, 130);

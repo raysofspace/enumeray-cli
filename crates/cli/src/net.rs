@@ -128,6 +128,14 @@ impl Session {
         self.active.confirm_account(&account)
     }
 
+    pub(crate) fn verify_interruptible(&self, stopped: &Arc<AtomicBool>) -> Result<()> {
+        let account = self
+            .request(Method::GET, "/me")
+            .interruptible(stopped)
+            .transfer_json(&[200])?;
+        self.active.confirm_account(&account)
+    }
+
     pub(crate) fn verify_for_submit(&self, deadline: Option<Instant>) -> Result<()> {
         let request = self.request(Method::GET, "/me");
         let request = match deadline {

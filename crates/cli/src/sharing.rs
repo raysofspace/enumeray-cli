@@ -170,9 +170,26 @@ pub fn serve(
                 "The service did not make the staged release claimable",
             ));
         }
+        let run_jobs = |queued| {
+            let context = ExecutionContext {
+                worker: &worker,
+                runs: &runs,
+                release: &release,
+                share,
+                version,
+                interrupted,
+                authority: &authority,
+            };
+            context.run_jobs(&home, queued, max_parallel, &shutdown, output)
+        };
+        let describe = || access::describe_interruptible(session, share, shutdown.owner_io_stop());
         let current = if active.is_some() {
             shutdown.serving()?;
-            Some(access::describe(session, share)?)
+            match describe() {
+                Ok(description) => Some(description),
+                Err(_) if shutdown.draining() => return run_jobs(queued),
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -202,10 +219,20 @@ pub fn serve(
                 if let Some(current) = previous.as_ref().filter(|_| shutdown.draining()) {
                     current.clone()
                 } else {
-                    match (request.json(&[200]), previous) {
+                    match (
+                        request
+                            .interruptible(shutdown.owner_io_stop())
+                            .transfer_json(&[200]),
+                        previous,
+                    ) {
                         (Ok(description), _) => description,
+                        (Err(_), Some(_)) if shutdown.draining() => return run_jobs(queued),
                         (Err(error), Some(_)) if worker.validity().is_ok() => {
-                            let current = access::describe(session, share)?;
+                            let current = match describe() {
+                                Ok(description) => description,
+                                Err(_) if shutdown.draining() => return run_jobs(queued),
+                                Err(error) => return Err(error),
+                            };
                             if current["name"] != activation["name"] {
                                 activation_confirmed = false;
                                 report_candidate_error(output, error, share)?;
@@ -238,22 +265,22 @@ pub fn serve(
             && !shutdown.draining()
             && let Some(email) = invite
         {
-            let handoff = access::invite(session, project, share, email)
-                .and_then(|invited| output.emit("invited", invited));
-            if let Err(error) = handoff {
+            let handoff = access::invite_interruptible(
+                session,
+                project,
+                share,
+                email,
+                Some(shutdown.owner_io_stop()),
+            )
+            .and_then(|invited| output.emit("invited", invited));
+            if let Err(error) = handoff
+                && !shutdown.draining()
+                && !shutdown.interrupted()
+            {
                 access::report_invitation_failure(output, error, share);
             }
         }
-        let context = ExecutionContext {
-            worker: &worker,
-            runs: &runs,
-            release: &release,
-            share,
-            version,
-            interrupted,
-            authority: &authority,
-        };
-        context.run_jobs(&home, queued, max_parallel, &shutdown, output)
+        run_jobs(queued)
     })();
 
     let drained = result.is_ok() && !shutdown.interrupted();
