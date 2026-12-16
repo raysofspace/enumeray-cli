@@ -1456,7 +1456,7 @@ impl ExecutionContext<'_> {
         let mut closed = recovery_closed(&current);
         let mut supervisor = None;
         let mut cancellation_control = None;
-        let mut recovered_control = None;
+        let mut recovered_control = cancellation_control::RecoveredControl::default();
         if job.stat("launch.json")?.is_none() {
             if source == ExecutionSource::BoundJournal {
                 UnprovenExecution::save(job, &current)?;
@@ -1667,7 +1667,7 @@ impl ExecutionContext<'_> {
                 logging.stop();
                 // Closing service recovery does not destroy or cancel the live local execution.
                 cancellation_control = None;
-                recovered_control = None;
+                recovered_control = cancellation_control::RecoveredControl::default();
             }
             if terminal {
                 break snapshot;
@@ -1754,22 +1754,13 @@ impl ExecutionContext<'_> {
                             Err(error) => return Err(error.into()),
                         }
                     } else if attached {
-                        self.worker.transfer_authority().check()?;
-                        let live = job.live_json("launch.json")?;
-                        check_launch_identity(&live, &current)?;
-                        if live["state"] == "running"
-                            && matched_live_supervisor(job, &live)?
-                            && let Some(binding) = cancellation_control::binding(&live, &current)?
-                        {
-                            let writer = match recovered_control.as_ref() {
-                                Some(writer) => writer,
-                                None => recovered_control.insert(
-                                    cancellation_control::Publisher::open(job, &self.worker.lease)?,
-                                ),
-                            };
-                            self.worker.transfer_authority().check()?;
-                            writer.request(job, binding, &current, self.worker.validity()?)?;
-                        }
+                        recovered_control.deliver(
+                            job,
+                            &current,
+                            &self.worker.lease,
+                            self.worker.validity()?,
+                            self.worker.transfer_authority(),
+                        )?;
                     }
                 }
             }
