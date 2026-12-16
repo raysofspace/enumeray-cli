@@ -150,7 +150,7 @@ pub fn serve(
                 active.is_some(),
                 &worker,
                 &authority,
-                &interrupted,
+                interrupted,
             )?
         } else {
             Value::Null
@@ -252,11 +252,19 @@ pub fn serve(
     })();
 
     let drained = result.is_ok() && !shutdown.interrupted();
-    let released = if drained {
+    let mut released = if drained {
         transfer::Retry::interruptible(interrupted).run(|| worker.release())
     } else {
         worker.release()
     };
+    if released
+        .as_ref()
+        .is_err_and(|error| error.code == "interrupted")
+    {
+        // A second interrupt can stop the graceful release retry before the
+        // next attempt. Still make the ordinary best-effort detach request.
+        released = worker.release();
+    }
     maintenance.stop();
     if shutdown.interrupted() {
         if released.is_err() {
