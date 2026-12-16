@@ -1696,14 +1696,9 @@ impl ExecutionContext<'_> {
                     }
                     Err(error) => return Err(error),
                 }
-                let budget = &current["run"]["execution_budget"];
-                if cancellation_control.is_some()
-                    && state == "running"
-                    && budget["requested_at"].is_null()
-                    && budget["deadline"].as_str().is_some_and(|deadline| {
-                        OffsetDateTime::parse(deadline, &Rfc3339)
-                            .is_ok_and(|deadline| OffsetDateTime::now_utc() >= deadline)
-                    })
+                if state == "running"
+                    && (supervisor.is_some() || attached)
+                    && execution_budget_due(&current["run"], OffsetDateTime::now_utc())
                 {
                     match report(
                         self.worker,
@@ -2764,6 +2759,15 @@ fn wait_to_retry(
     Ok(())
 }
 
+fn execution_budget_due(run: &Value, now: OffsetDateTime) -> bool {
+    let budget = &run["execution_budget"];
+    run["state"] == "running"
+        && budget["requested_at"].is_null()
+        && budget["deadline"].as_str().is_some_and(|deadline| {
+            OffsetDateTime::parse(deadline, &Rfc3339).is_ok_and(|deadline| now >= deadline)
+        })
+}
+
 fn report(
     worker: &Worker,
     endpoint: &str,
@@ -3327,6 +3331,23 @@ mod tests {
                 .is_none()
         );
         std::fs::remove_dir_all(&job.path).unwrap();
+    }
+
+    #[test]
+    fn execution_budget_uses_the_confirmed_deadline_once_while_running() {
+        let deadline = "2026-12-16T10:00:05Z";
+        let at = OffsetDateTime::parse(deadline, &Rfc3339).unwrap();
+        let mut run = json!({
+            "state": "running",
+            "execution_budget": {"deadline": deadline, "requested_at": null},
+        });
+        assert!(!execution_budget_due(&run, at - Duration::from_secs(1)));
+        assert!(execution_budget_due(&run, at));
+        run["state"] = json!("unknown");
+        assert!(!execution_budget_due(&run, at));
+        run["state"] = json!("running");
+        run["execution_budget"]["requested_at"] = json!(deadline);
+        assert!(!execution_budget_due(&run, at + Duration::from_secs(1)));
     }
 
     #[test]
