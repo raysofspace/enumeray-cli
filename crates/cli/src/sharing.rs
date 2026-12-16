@@ -602,6 +602,7 @@ enum ExecutionSource {
 struct RecoveredJobs {
     resumable: Vec<(Value, ExecutionSource)>,
     unsettled: BTreeSet<String>,
+    expired_unsettled: Option<String>,
     unproven_slots: usize,
 }
 
@@ -612,6 +613,14 @@ struct UnprovenExecution {
 }
 
 impl RecoveredJobs {
+    fn retain_expired_unproven(&mut self, run_id: &str, state: UnprovenExecution) {
+        if !state.delivered {
+            self.expired_unsettled
+                .get_or_insert_with(|| run_id.to_owned());
+        }
+        self.retain_unproven(run_id, state);
+    }
+
     fn retain_unproven(&mut self, run_id: &str, state: UnprovenExecution) {
         if state.occupies_slot {
             self.unproven_slots += 1;
@@ -711,7 +720,7 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<RecoveredJobs> {
                     if required_id(&record, "run_id")? != id {
                         return Err(Error::corruption());
                     }
-                    pending.retain_unproven(&id, state);
+                    pending.retain_expired_unproven(&id, state);
                     continue;
                 }
                 let journal =
@@ -720,10 +729,10 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<RecoveredJobs> {
                     return Err(Error::corruption());
                 }
                 if let Some(state) = UnprovenExecution::load(&job, &journal)? {
-                    pending.retain_unproven(&id, state);
+                    pending.retain_expired_unproven(&id, state);
                 } else if !settled_local_execution(&job, &journal, &id, &worker.lease)? {
                     let state = UnprovenExecution::save(&job, &journal)?;
-                    pending.retain_unproven(&id, state);
+                    pending.retain_expired_unproven(&id, state);
                 }
             }
             Err(error) => return Err(error),
@@ -918,6 +927,43 @@ fn unfinished_drain(assignment: &Value) -> Error {
         "drain_unsettled",
         format!("Run {run} recovery closed before delivery settled"),
     )
+}
+
+fn expired_unsettled_drain(run_id: &str) -> Error {
+    Error::new(
+        1,
+        "drain_unsettled",
+        format!("Run {run_id} expired before this worker verified its delivery"),
+    )
+}
+
+fn reconcile_unlisted_delivery(
+    assignments: &BTreeSet<String>,
+    unconfirmed: &mut BTreeSet<String>,
+    mut inspect: impl FnMut(&str) -> Result<Value>,
+) -> Result<()> {
+    let mut delivered = Vec::new();
+    for run_id in unconfirmed.difference(assignments) {
+        let assignment = match inspect(run_id) {
+            Err(error) if error.code == "run_expired" => {
+                return Err(expired_unsettled_drain(run_id));
+            }
+            Err(error) if error.retryable() => continue,
+            result => result?,
+        };
+        if assignment["run"]["run_id"] != run_id.as_str() {
+            return Err(Error::corruption());
+        }
+        if delivered_assignment(&assignment) {
+            delivered.push(run_id.clone());
+        } else if recovery_closed(&assignment) {
+            return Err(unfinished_drain(&assignment));
+        }
+    }
+    for run_id in delivered {
+        unconfirmed.remove(&run_id);
+    }
+    Ok(())
 }
 
 fn execution_terminal(state: &Value) -> bool {
@@ -1122,6 +1168,9 @@ impl ExecutionContext<'_> {
                             "availability",
                             json!({"share": self.share, "online": false}),
                         )?;
+                        if let Some(run_id) = &recovered.expired_unsettled {
+                            return Err(expired_unsettled_drain(run_id));
+                        }
                     }
 
                     while let Some(index) = tasks.iter().position(|task| task.thread.is_finished())
@@ -1203,27 +1252,33 @@ impl ExecutionContext<'_> {
                         });
                         next_snapshot = Instant::now() + Duration::from_millis(500);
                         match snapshot {
-                            Ok(assignments)
-                                if queue_empty && assignments.is_empty() && tasks.is_empty() =>
-                            {
-                                for run in &unconfirmed {
-                                    let assignment = self
-                                        .worker
-                                        .inspect_transfer(&format!("/worker/assignments/{run}"))?;
-                                    if !delivered_assignment(&assignment) {
-                                        return Err(unfinished_drain(&assignment));
-                                    }
+                            Ok(assignments) => {
+                                // Expired runs disappear from the snapshot. Check only
+                                // known unsettled runs it omitted, even when no
+                                // execution slot is available for a fresh claim.
+                                reconcile_unlisted_delivery(
+                                    &assignments,
+                                    &mut unconfirmed,
+                                    |run| {
+                                        self.worker
+                                            .inspect_transfer(&format!("/worker/assignments/{run}"))
+                                    },
+                                )?;
+                                if queue_empty
+                                    && assignments.is_empty()
+                                    && tasks.is_empty()
+                                    && unconfirmed.is_empty()
+                                {
+                                    self.worker.transfer_authority().check()?;
+                                    return Ok(());
                                 }
-                                self.worker.transfer_authority().check()?;
-                                return Ok(());
+                                if queue_empty && !deliveries_reported {
+                                    eprintln!(
+                                        "Drain is waiting for accepted run execution and delivery"
+                                    );
+                                    deliveries_reported = true;
+                                }
                             }
-                            Ok(_) if queue_empty && !deliveries_reported => {
-                                eprintln!(
-                                    "Drain is waiting for accepted run execution and delivery"
-                                );
-                                deliveries_reported = true;
-                            }
-                            Ok(_) => {}
                             Err(error) if error.retryable() => {}
                             Err(error) => return Err(error),
                         }
@@ -3296,6 +3351,72 @@ mod tests {
         assert!(!matched_live_supervisor(&job, &launch).unwrap());
 
         std::fs::remove_dir_all(&job.path).unwrap();
+    }
+
+    #[test]
+    fn expired_quarantine_blocks_drain_without_freeing_its_original_slot() {
+        let settled = local::unique();
+        let unresolved = local::unique();
+        let mut recovered = RecoveredJobs::default();
+
+        recovered.retain_expired_unproven(
+            &settled,
+            UnprovenExecution {
+                occupies_slot: false,
+                delivered: true,
+            },
+        );
+        assert!(recovered.expired_unsettled.is_none());
+        assert!(recovered.unsettled.is_empty());
+        recovered.retain_expired_unproven(
+            &unresolved,
+            UnprovenExecution {
+                occupies_slot: true,
+                delivered: false,
+            },
+        );
+
+        assert_eq!(recovered.unproven_slots, 1);
+        assert!(recovered.resumable.is_empty());
+        assert_eq!(recovered.unsettled, BTreeSet::from([unresolved.clone()]));
+        let error = expired_unsettled_drain(recovered.expired_unsettled.as_deref().unwrap());
+        assert_eq!(error.status, 1);
+        assert_eq!(error.code, "drain_unsettled");
+        assert!(error.message.contains(&unresolved));
+    }
+
+    #[test]
+    fn draining_checks_only_unconfirmed_delivery_omitted_from_the_snapshot() {
+        let pending = local::unique();
+        let omitted = local::unique();
+        let snapshot = BTreeSet::from([pending.clone()]);
+        let mut unconfirmed = BTreeSet::from([pending.clone(), omitted.clone()]);
+
+        reconcile_unlisted_delivery(&snapshot, &mut unconfirmed, |run| {
+            assert_eq!(run, omitted);
+            Err(Error::network())
+        })
+        .unwrap();
+        assert_eq!(unconfirmed.len(), 2);
+
+        let error = reconcile_unlisted_delivery(&snapshot, &mut unconfirmed, |run| {
+            assert_eq!(run, omitted);
+            Err(Error::service(410, &json!({"code": "run_expired"})))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "drain_unsettled");
+        assert!(error.message.contains(&omitted));
+        assert_eq!(unconfirmed.len(), 2);
+
+        reconcile_unlisted_delivery(&snapshot, &mut unconfirmed, |run| {
+            assert_eq!(run, omitted);
+            Ok(
+                json!({"run": {"run_id": run, "state": "failed", "logs_closed": true,
+                "result": {"complete": false, "entries": []}}}),
+            )
+        })
+        .unwrap();
+        assert_eq!(unconfirmed, BTreeSet::from([pending]));
     }
 
     #[test]
