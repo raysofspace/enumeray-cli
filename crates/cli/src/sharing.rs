@@ -1031,7 +1031,16 @@ fn record_observed_delivery(job: &Dir, assignment: &Value) -> Result<bool> {
     let assignment_id = required_id(assignment, "assignment_id")?;
     let prepared = prepared_result(job)?;
     check_committed_result(&assignment["run"]["result"], prepared.as_ref())?;
-    write_delivery_receipt(job, run_id, assignment_id)?;
+    // A receipt lets restart skip the job. Keep local reconciliation pending
+    // while only the service's delivery is verified.
+    if job.stat("launch.json")?.is_some() {
+        let launch = job.live_json("launch.json")?;
+        if execution_terminal(&launch["state"]) {
+            bound_launch_ready(job, &launch, assignment)?;
+            check_terminal_outcome(&launch, assignment)?;
+            write_delivery_receipt(job, run_id, assignment_id)?;
+        }
+    }
     Ok(true)
 }
 
@@ -1052,6 +1061,19 @@ fn acknowledged_delivery(job: &Dir, run_id: &str, assignment_id: &str) -> Result
 
 fn execution_terminal(state: &Value) -> bool {
     matches!(state.as_str(), Some("succeeded" | "failed" | "cancelled"))
+}
+
+fn check_terminal_outcome(launch: &Value, assignment: &Value) -> Result<()> {
+    let confirmed = &assignment["run"]["state"];
+    if execution_terminal(&launch["state"])
+        && execution_terminal(confirmed)
+        && launch["state"] != *confirmed
+    {
+        return Err(Error::local(
+            "The terminal journal conflicts with the confirmed outcome",
+        ));
+    }
+    Ok(())
 }
 
 fn check_retained_local_execution(job: &Dir, assignment: &Value, lease: &str) -> Result<()> {
@@ -1782,14 +1804,7 @@ impl ExecutionContext<'_> {
             let verified = bound_launch_ready(job, &snapshot, &current)?;
             let state = required_string(&snapshot, "state")?;
             let terminal = execution_terminal(&snapshot["state"]);
-            if terminal
-                && execution_terminal(&current["run"]["state"])
-                && snapshot["state"] != current["run"]["state"]
-            {
-                return Err(Error::local(
-                    "The terminal journal conflicts with the confirmed outcome",
-                ));
-            }
+            check_terminal_outcome(&snapshot, &current)?;
             let attached = supervisor.is_none() && !terminal && verified;
             if supervisor.is_none() && !verified {
                 if !awaiting_evidence {
@@ -3837,6 +3852,32 @@ mod tests {
 
         job.write_json(PREPARED_RESULT, &current["run"]["result"])
             .unwrap();
+        let mut launch = json!({
+            "schema_version": 1,
+            "run_id": run,
+            "assignment_id": assignment,
+            "digest": current["digest"],
+            "state": "running",
+            "finished_at": null,
+        });
+        job.write_json("launch.json", &launch).unwrap();
+        assert_eq!(inspect(&current).unwrap(), UnlistedDelivery::Confirmed);
+        assert!(!recovered_delivery_receipt(&job, &run).unwrap());
+
+        launch["state"] = json!("succeeded");
+        launch["finished_at"] = json!("2026-01-01T00:00:00Z");
+        job.write_json("launch.json", &launch).unwrap();
+        inspect(&current).unwrap_err();
+        assert!(!recovered_delivery_receipt(&job, &run).unwrap());
+
+        launch["state"] = current["run"]["state"].clone();
+        launch["finished_at"] = json!("invalid");
+        job.write_json("launch.json", &launch).unwrap();
+        inspect(&current).unwrap_err();
+        assert!(!recovered_delivery_receipt(&job, &run).unwrap());
+
+        launch["finished_at"] = json!("2026-01-01T00:00:00Z");
+        job.write_json("launch.json", &launch).unwrap();
         assert_eq!(inspect(&current).unwrap(), UnlistedDelivery::Confirmed);
         assert!(recovered_delivery_receipt(&job, &run).unwrap());
         assert_eq!(
