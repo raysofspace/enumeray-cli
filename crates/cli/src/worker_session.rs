@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const LEASE_SECONDS: u64 = 60;
@@ -298,6 +298,45 @@ impl Worker {
     }
 
     pub fn renew(&self, body: &Value) -> Result<Value> {
+        self.renew_lease(body, false)
+    }
+
+    pub(crate) fn begin_drain(&self) -> Result<Value> {
+        let body = json!({"lease_id": self.lease, "draining": true});
+        let lease = crate::transfer::Retry::worker(self.transfer_authority())
+            .run(|| self.renew_lease(&body, true))?;
+        if lease["ready"] != true || lease["draining"] != true {
+            return Err(Error::local(
+                "The service did not confirm the requested drain",
+            ));
+        }
+        Ok(lease)
+    }
+
+    pub(crate) fn release(&self) -> Result<()> {
+        let request = {
+            let state = self.authority()?;
+            // A confirmed closure may already have stopped the heartbeat.
+            // Retrying DELETE still addresses only this original generation.
+            self.transport
+                .request(Method::DELETE, "/worker/lease", &state.credential.token)
+                .lease(&self.lease)
+                .authorize_until(state.credential.validity)
+        };
+        request.timeout(Duration::from_secs(5)).send(&[204])?;
+        Ok(())
+    }
+
+    pub(crate) fn last_lease_expiry(&self) -> Option<String> {
+        self.authority()
+            .ok()?
+            .lease?
+            .expires_at
+            .format(&Rfc3339)
+            .ok()
+    }
+
+    fn renew_lease(&self, body: &Value, interruptible: bool) -> Result<Value> {
         let request = {
             let state = self.authority()?;
             let validity = if state.lease.is_some() {
@@ -311,10 +350,23 @@ impl Worker {
                 .authorize_until(validity)
         };
         let start = monotonic_ns();
-        let renewed = request
-            .timeout(Duration::from_secs(8))
-            .value(body)?
-            .json(&[200])?;
+        let timeout = Duration::from_secs(8);
+        let request = request.value(body)?;
+        let renewed = if interruptible {
+            request
+                .for_worker(self.transfer.clone())
+                .collection_until(Instant::now() + timeout)
+                .transfer_json(&[200])
+                .map_err(|error| {
+                    if error.code == "collection_deadline" {
+                        Error::network()
+                    } else {
+                        error
+                    }
+                })?
+        } else {
+            request.timeout(timeout).json(&[200])?
+        };
         if required_id(&renewed, "lease_id")? != self.lease {
             return Err(Error::local(
                 "The worker lease response changed its identity",

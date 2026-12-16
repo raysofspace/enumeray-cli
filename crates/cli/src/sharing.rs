@@ -1,5 +1,6 @@
 mod log_spool;
 mod output_tree;
+mod shutdown;
 
 use crate::access;
 use crate::data_tree::{self, Kind, SnapshotPlan, directory_at, split};
@@ -10,12 +11,13 @@ use crate::submission::copy_hashed;
 use crate::transfer::{self, Blob};
 use crate::worker_session::{Validity, Worker};
 use crate::{Error, Output, Result, terminal_line};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use rustix::fs::{Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, fstat};
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
 };
 use serde_json::{Value, json};
+use shutdown::Shutdown;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
@@ -52,8 +54,11 @@ pub fn serve(
     name: Option<&str>,
     invite: Option<&str>,
     limits: Limits,
+    drain_on_stop: bool,
     output: &Output,
 ) -> Result<u8> {
+    let shutdown = Shutdown::new(drain_on_stop)?;
+    let interrupted = &shutdown.interrupted;
     let project_meta = project.ensure(".enumeray")?;
     // Reject a foreign project before taking its lock or allowing session refresh.
     project_binding(session, &project_meta)?;
@@ -99,16 +104,14 @@ pub fn serve(
         (release, version, trial_id)
     };
     let version = version.as_str();
-    let interrupted = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&interrupted))?;
+    shutdown.check()?;
     let authority = Arc::new(AtomicBool::new(true));
     let worker = Worker::issue(
         session,
         share,
         worker_id,
         Arc::clone(&authority),
-        Arc::clone(&interrupted),
+        Arc::clone(interrupted),
     )?;
     let mut lease = json!({"lease_id": worker.lease, "ready": false});
     if let Some(limit) = limits.queued {
@@ -132,6 +135,7 @@ pub fn serve(
     }
     let maintenance = worker.maintain();
     let result = (|| {
+        shutdown.check()?;
         let queued = recover(&worker, &runs)?;
         let trial = if let Some(id) = trial_id.as_deref() {
             if active.is_none() && !queued.is_empty() {
@@ -156,6 +160,7 @@ pub fn serve(
         } else {
             json!([version])
         };
+        shutdown.check()?;
         let serving = worker.renew(
             &json!({"lease_id": worker.lease, "ready": true, "ready_versions": advertised}),
         )?;
@@ -165,6 +170,7 @@ pub fn serve(
             ));
         }
         let current = if active.is_some() {
+            shutdown.serving()?;
             Some(access::describe(session, share)?)
         } else {
             None
@@ -175,7 +181,11 @@ pub fn serve(
         };
         let mut activation_confirmed = true;
         let description = match current {
-            Some(current) if name.is_none() || current["name"] == desired_name => current,
+            Some(current)
+                if name.is_none() || current["name"] == desired_name || shutdown.draining() =>
+            {
+                current
+            }
             previous => {
                 let activation = json!({"expected_version_id": active, "expected_activation_seq": sequence,
                     "worker_id": worker_id, "lease_id": worker.lease, "name": desired_name, "trial": trial});
@@ -210,6 +220,7 @@ pub fn serve(
                 "The expected release did not become available",
             ));
         }
+        shutdown.serving()?;
         let name = required_string(&description, "name")?;
         publication::label(name)?;
         output.emit(
@@ -218,7 +229,10 @@ pub fn serve(
             "max_queued": serving["max_queued"], "max_input_bytes": serving["max_input_bytes"],
             "max_output_bytes": serving["max_output_bytes"]}),
         )?;
-        if activation_confirmed && let Some(email) = invite {
+        if activation_confirmed
+            && !shutdown.draining()
+            && let Some(email) = invite
+        {
             let handoff = access::invite(session, project, share, email)
                 .and_then(|invited| output.emit("invited", invited));
             if let Err(error) = handoff {
@@ -231,30 +245,48 @@ pub fn serve(
             release: &release,
             share,
             version,
-            interrupted: &interrupted,
+            interrupted,
             authority: &authority,
         };
-        context.run_jobs(&home, queued, max_parallel)?;
-        if !authority.load(Ordering::Acquire) {
-            return Err(Error::local("The live worker lease could not be renewed"));
-        }
-        Ok(())
+        context.run_jobs(&home, queued, max_parallel, &shutdown, output)
     })();
+
+    let drained = result.is_ok() && !shutdown.interrupted();
+    let released = if drained {
+        transfer::Retry::interruptible(interrupted).run(|| worker.release())
+    } else {
+        worker.release()
+    };
     maintenance.stop();
-    let released = worker
-        .request(Method::DELETE, "/worker/lease")
-        .and_then(|request| request.timeout(Duration::from_secs(5)).send(&[204]));
-    if let Err(error) = result
-        && (error.code != "interrupted" || !interrupted.load(Ordering::Acquire))
-    {
+    if shutdown.interrupted() {
+        if released.is_err() {
+            eprintln!("{}", drain_release_error(&worker));
+        }
+        output.emit(
+            "interrupted",
+            json!({"code": "interrupted", "message": "Sharing stopped", "retryable": false}),
+        )?;
+        return Ok(130);
+    }
+    if let Err(error) = result {
+        if released.is_err() {
+            eprintln!("{}", drain_release_error(&worker));
+        }
         return Err(error);
     }
-    released?;
-    output.emit(
-        "interrupted",
-        json!({"code": "interrupted", "message": "Sharing stopped", "retryable": false}),
-    )?;
-    Ok(130)
+    released.map_err(|_| drain_release_error(&worker))?;
+    output.emit("result", json!({"share": share, "drained": true}))?;
+    Ok(0)
+}
+
+fn drain_release_error(worker: &Worker) -> Error {
+    let message = worker.last_lease_expiry().map_or_else(
+        || "Could not confirm worker lease release".to_owned(),
+        |expires_at| {
+            format!("Could not confirm worker lease release. Last confirmed expiry {expires_at}")
+        },
+    );
+    Error::new(1, "lease_release_unconfirmed", message)
 }
 
 fn parallel_limit(home: &Dir, requested: Option<NonZeroU32>) -> Result<usize> {
@@ -487,13 +519,15 @@ fn saved_key(home: &Dir, name: &str, body: &Value) -> Result<String> {
     Ok(key)
 }
 
-fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
-    let mut pending = Vec::new();
+fn assignment_snapshot(
+    worker: &Worker,
+    mut visit: impl FnMut(&Value) -> Result<()>,
+) -> Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut path = "/worker/assignments".to_owned();
     loop {
-        let page = worker.inspect(&path)?;
+        let page = worker.inspect_transfer(&path)?;
         let items = page["items"]
             .as_array()
             .ok_or_else(|| Error::invalid("Invalid assignment page"))?;
@@ -502,32 +536,10 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
             if !ids.insert(id.to_owned()) {
                 return Err(Error::invalid("Repeated assignment while reconciling"));
             }
-            if let Some(path) = runs.stat(id)? {
-                if rustix::fs::FileType::from_raw_mode(path.st_mode)
-                    != rustix::fs::FileType::Directory
-                {
-                    return Err(Error::local("Unsafe worker run state"));
-                }
-                let directory = runs.child(id)?;
-                let journal = directory
-                    .json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
-                if journal["assignment_id"] != item["assignment_id"]
-                    || journal["digest"] != item["digest"]
-                {
-                    return Err(Error::local(
-                        "The recovered assignment differs from the local journal",
-                    ));
-                }
-                check_retained_local_execution(&directory, item, &worker.lease)?;
-            } else {
-                return Err(Error::local(
-                    "The recovered assignment has no independent local launch evidence",
-                ));
-            }
-            pending.push(item.clone());
+            visit(item)?;
         }
         if page["next_cursor"].is_null() {
-            break;
+            return Ok(ids);
         }
         let cursor = required_string(&page, "next_cursor")?;
         if !seen.insert(cursor.to_owned()) {
@@ -535,6 +547,36 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
         }
         path = net::with_cursor("/worker/assignments", cursor)?;
     }
+}
+
+fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
+    let mut pending = Vec::new();
+    let ids = assignment_snapshot(worker, |item| {
+        let id = required_id(&item["run"], "run_id")?;
+        if let Some(path) = runs.stat(id)? {
+            if rustix::fs::FileType::from_raw_mode(path.st_mode) != rustix::fs::FileType::Directory
+            {
+                return Err(Error::local("Unsafe worker run state"));
+            }
+            let directory = runs.child(id)?;
+            let journal =
+                directory.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
+            if journal["assignment_id"] != item["assignment_id"]
+                || journal["digest"] != item["digest"]
+            {
+                return Err(Error::local(
+                    "The recovered assignment differs from the local journal",
+                ));
+            }
+            check_retained_local_execution(&directory, item, &worker.lease)?;
+        } else {
+            return Err(Error::local(
+                "The recovered assignment has no independent local launch evidence",
+            ));
+        }
+        pending.push(item.clone());
+        Ok(())
+    })?;
     for id in runs.names()? {
         if !local::uuid(&id) {
             return Err(Error::local("Invalid worker run journal directory"));
@@ -546,7 +588,7 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
             if directory.stat("delivered.json")?.is_some() {
                 continue;
             }
-            let assignment = match worker.inspect(&format!("/worker/assignments/{id}")) {
+            let assignment = match worker.inspect_transfer(&format!("/worker/assignments/{id}")) {
                 Err(error)
                     if error.code == "run_expired"
                         && settled_local_execution(&directory, &journal, &id, &worker.lease)? =>
@@ -565,23 +607,35 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<Vec<Value>> {
     Ok(pending)
 }
 
-fn claim(worker: &Worker, home: &Dir) -> Result<Option<Value>> {
-    let body = json!({"lease_id": worker.lease});
-    let key = saved_key(home, "claim.json", &body)?;
-    let assignment = worker
-        .request(Method::POST, "/worker/claim")?
-        .key(&key)
-        .json_bounded(&[200, 204], data_tree::MAX_ASSIGNMENT_JSON_BYTES);
-    let assignment = match assignment {
-        Err(error) if error.retryable() => return Ok(None),
-        result => result?,
-    };
-    if assignment.is_null() {
-        home.remove_file("claim.json")?;
-        home.sync()?;
+fn claim(worker: &Worker, key: &str) -> Result<Option<Value>> {
+    let (status, assignment) = worker
+        .transfer_request(Method::POST, "/worker/claim")?
+        .key(key)
+        .transfer_status_json(&[200, 204], data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
+    if status == StatusCode::NO_CONTENT {
         return Ok(None);
     }
+    required_id(&assignment, "assignment_id")?;
     Ok(Some(assignment))
+}
+
+fn retire_claim(home: &Dir) -> Result<()> {
+    home.remove_file("claim.json")?;
+    home.sync()
+}
+
+fn delivered_assignment(assignment: &Value) -> bool {
+    let run = &assignment["run"];
+    execution_terminal(&run["state"]) && run["logs_closed"] == true && run["result"].is_object()
+}
+
+fn unfinished_drain(assignment: &Value) -> Error {
+    let run = assignment["run"]["run_id"].as_str().unwrap_or_default();
+    Error::new(
+        1,
+        "drain_unsettled",
+        format!("Run {run} recovery closed before delivery settled"),
+    )
 }
 
 fn execution_terminal(state: &Value) -> bool {
@@ -702,8 +756,9 @@ fn check_prelaunch_revision(refusal: &Value, assignment: &Value) -> Result<u64> 
 }
 
 struct RunTask<'scope> {
+    run_id: String,
     occupied: Arc<AtomicBool>,
-    thread: thread::ScopedJoinHandle<'scope, Result<()>>,
+    thread: thread::ScopedJoinHandle<'scope, Result<bool>>,
 }
 
 struct ExecutionContext<'a> {
@@ -717,15 +772,21 @@ struct ExecutionContext<'a> {
 }
 
 impl ExecutionContext<'_> {
-    fn run_jobs(&self, home: &Dir, recovered: Vec<Value>, limit: usize) -> Result<()> {
+    fn run_jobs(
+        &self,
+        home: &Dir,
+        recovered: Vec<Value>,
+        limit: usize,
+        shutdown: &Shutdown,
+        output: &Output,
+    ) -> Result<()> {
         thread::scope(|scope| {
             let start = |assignment: Value, claimed: bool| -> Result<RunTask<'_>> {
+                let run_id = required_id(&assignment["run"], "run_id")?.to_owned();
                 let job = self.journal(&assignment)?;
                 if claimed {
-                    // This is the only writer of the claim key. A second
-                    // request can use a new key after the assignment is durable.
-                    home.remove_file("claim.json")?;
-                    home.sync()?;
+                    // A second claim can use a new key after the assignment is durable.
+                    retire_claim(home)?;
                 }
                 let occupied = Arc::new(AtomicBool::new(!execution_terminal(
                     &assignment["run"]["state"],
@@ -734,41 +795,158 @@ impl ExecutionContext<'_> {
                 let thread = thread::Builder::new().spawn_scoped(scope, move || {
                     self.execute(&job, assignment, &slot, claimed)
                 })?;
-                Ok(RunTask { occupied, thread })
+                Ok(RunTask {
+                    run_id,
+                    occupied,
+                    thread,
+                })
             };
             let mut tasks = Vec::new();
             let result = (|| {
                 for assignment in recovered {
                     tasks.push(start(assignment, false)?);
                 }
+                let mut draining = false;
+                let mut queue_empty = false;
+                let mut post_cutoff_poll = false;
+                let mut in_flight = None::<Receiver<Result<Option<Value>>>>;
+                let mut unavailable_reported = false;
+                let mut deliveries_reported = false;
+                let mut unconfirmed = BTreeSet::new();
+                let mut next_snapshot = Instant::now();
+                let mut claim_delay = Duration::from_millis(250);
                 loop {
-                    while let Some(index) = tasks.iter().position(|task| task.thread.is_finished())
-                    {
-                        tasks
-                            .swap_remove(index)
-                            .thread
-                            .join()
-                            .map_err(|_| Error::local("A run task stopped unexpectedly"))??;
-                    }
-                    if self.interrupted.load(Ordering::Acquire)
-                        || !self.authority.load(Ordering::Acquire)
-                    {
-                        return Ok(());
+                    shutdown.check()?;
+                    if !self.authority.load(Ordering::Acquire) {
+                        return Err(Error::local("The live worker lease could not be renewed"));
                     }
                     self.worker.validity()?;
+                    if shutdown.draining() && !draining {
+                        self.worker.begin_drain()?;
+                        shutdown.check()?;
+                        draining = true;
+                        output.emit(
+                            "availability",
+                            json!({"share": self.share, "online": false}),
+                        )?;
+                    }
+
+                    while let Some(index) = tasks.iter().position(|task| task.thread.is_finished())
+                    {
+                        let task = tasks.swap_remove(index);
+                        if !task
+                            .thread
+                            .join()
+                            .map_err(|_| Error::local("A run task stopped unexpectedly"))??
+                        {
+                            unconfirmed.insert(task.run_id);
+                        }
+                    }
+
+                    if let Some(reply) = in_flight.as_ref() {
+                        match reply.try_recv() {
+                            Ok(result) => {
+                                in_flight = None;
+                                match result {
+                                    Ok(Some(assignment)) => {
+                                        tasks.push(start(assignment, true)?);
+                                        claim_delay = Duration::from_millis(250);
+                                        unavailable_reported = false;
+                                    }
+                                    Ok(None) => {
+                                        retire_claim(home)?;
+                                        queue_empty = draining && post_cutoff_poll;
+                                        claim_delay = Duration::from_millis(250);
+                                    }
+                                    Err(error) if draining && error.code == "share_offline" => {
+                                        retire_claim(home)?;
+                                        if !unavailable_reported {
+                                            eprintln!(
+                                                "Drain is waiting for accepted runs with unavailable releases"
+                                            );
+                                            unavailable_reported = true;
+                                        }
+                                        wait_to_retry(
+                                            self.worker,
+                                            &mut claim_delay,
+                                            &error,
+                                            || false,
+                                        )?;
+                                    }
+                                    Err(error) if error.retryable() => {
+                                        // Keep the original key after an ambiguous reply.
+                                        wait_to_retry(
+                                            self.worker,
+                                            &mut claim_delay,
+                                            &error,
+                                            || shutdown.draining() && !draining,
+                                        )?;
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {}
+                            Err(mpsc::TryRecvError::Disconnected) => return Err(Error::network()),
+                        }
+                    }
+
+                    if draining && Instant::now() >= next_snapshot {
+                        let snapshot = assignment_snapshot(self.worker, |assignment| {
+                            if recovery_closed(assignment) && !delivered_assignment(assignment) {
+                                return Err(unfinished_drain(assignment));
+                            }
+                            Ok(())
+                        });
+                        next_snapshot = Instant::now() + Duration::from_millis(500);
+                        match snapshot {
+                            Ok(assignments)
+                                if queue_empty && assignments.is_empty() && tasks.is_empty() =>
+                            {
+                                for run in &unconfirmed {
+                                    let assignment = self
+                                        .worker
+                                        .inspect_transfer(&format!("/worker/assignments/{run}"))?;
+                                    if !delivered_assignment(&assignment) {
+                                        return Err(unfinished_drain(&assignment));
+                                    }
+                                }
+                                self.worker.transfer_authority().check()?;
+                                return Ok(());
+                            }
+                            Ok(_) if queue_empty && !deliveries_reported => {
+                                eprintln!(
+                                    "Drain is waiting for accepted run execution and delivery"
+                                );
+                                deliveries_reported = true;
+                            }
+                            Ok(_) => {}
+                            Err(error) if error.retryable() => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+
                     let occupied = tasks
                         .iter()
                         .filter(|task| task.occupied.load(Ordering::Acquire))
                         .count();
-                    // Only the coordinator can claim. Its synchronous call owns
-                    // the last available reservation until a definitive reply.
-                    if occupied < limit
-                        && let Some(assignment) = claim(self.worker, home)?
+                    if !queue_empty
+                        && in_flight.is_none()
+                        && occupied < limit
+                        && (!shutdown.draining() || draining)
                     {
-                        tasks.push(start(assignment, true)?);
-                    } else {
-                        thread::sleep(Duration::from_millis(200));
+                        if home.stat("claim.json")?.is_none() {
+                            post_cutoff_poll = draining;
+                        }
+                        let key =
+                            saved_key(home, "claim.json", &json!({"lease_id": self.worker.lease}))?;
+                        let (send, reply) = mpsc::sync_channel(1);
+                        scope.spawn(move || {
+                            let _ = send.send(claim(self.worker, &key));
+                        });
+                        // This logical poll reserves the only slot not already held by a task.
+                        in_flight = Some(reply);
                     }
+                    thread::sleep(Duration::from_millis(100));
                 }
             })();
             if result.is_err() {
@@ -859,7 +1037,7 @@ impl ExecutionContext<'_> {
         original: Value,
         occupied: &AtomicBool,
         newly_claimed: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let run_id = required_id(&original["run"], "run_id")?.to_owned();
         let assignment_id = required_id(&original, "assignment_id")?.to_owned();
         let next_log = required_number(&original, "next_offset")?;
@@ -878,10 +1056,13 @@ impl ExecutionContext<'_> {
                 .map_err(|_| Error::local("A log delivery task stopped unexpectedly"))?;
             if delivered? {
                 match published {
-                    Ok(true) => job.write_json(
-                        "delivered.json",
-                        &json!({"run_id": run_id, "assignment_id": assignment_id}),
-                    )?,
+                    Ok(true) => {
+                        job.write_json(
+                            "delivered.json",
+                            &json!({"run_id": run_id, "assignment_id": assignment_id}),
+                        )?;
+                        return Ok(true);
+                    }
                     Ok(false) => {}
                     Err(error) if !self.interrupted.load(Ordering::Acquire) => {
                         eprintln!("Run {run_id} log delivery is pending. {error}");
@@ -889,7 +1070,7 @@ impl ExecutionContext<'_> {
                     Err(_) => {}
                 }
             }
-            Ok(())
+            Ok(false)
         })
     }
 

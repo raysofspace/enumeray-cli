@@ -434,11 +434,30 @@ impl Request {
         max: usize,
         bytes: Option<Bytes>,
     ) -> Result<Value> {
+        self.transfer_json_response(statuses, max, bytes)
+            .map(|(_, body)| body)
+    }
+
+    pub(crate) fn transfer_status_json(
+        self,
+        statuses: &[u16],
+        max: usize,
+    ) -> Result<(StatusCode, Value)> {
+        self.transfer_json_response(statuses, max, None)
+    }
+
+    fn transfer_json_response(
+        self,
+        statuses: &[u16],
+        max: usize,
+        bytes: Option<Bytes>,
+    ) -> Result<(StatusCode, Value)> {
         let deadline = self.collection_deadline;
         let response = self.send_bulk(statuses, bytes)?;
+        let status = response.status();
         let body = read_bulk_json(response, max);
         check_collection_deadline(deadline)?;
-        body
+        Ok((status, body?))
     }
 
     fn send_bulk(self, statuses: &[u16], bytes: Option<Bytes>) -> Result<BulkResponse> {
