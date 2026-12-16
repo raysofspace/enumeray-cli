@@ -1109,7 +1109,9 @@ fn reconcile_expired_local_execution(
             return Ok(());
         }
     } else if unstarted_refusal(job, assignment, lease)?.is_some() {
-        return check_before_first_launch(assignment);
+        check_before_first_launch(assignment)?;
+        pending.record_unsettled_expiry(run_id);
+        return Ok(());
     }
 
     let state = UnprovenExecution::save(job, assignment)?;
@@ -3654,6 +3656,42 @@ mod tests {
         assert_eq!(recovered.expired_unsettled.as_deref(), Some(run.as_str()));
         assert_eq!(recovered.unproven_slots, 1);
         assert!(job.stat(UNPROVEN_EXECUTION).unwrap().is_some());
+        std::fs::remove_dir_all(&job.path).unwrap();
+    }
+
+    #[test]
+    fn expired_prelaunch_refusal_frees_the_slot_and_keeps_delivery_unsettled() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let run = local::unique();
+        let lease = local::unique();
+        let predecessor = local::unique();
+        let mut assignment = drain_test_assignment(&run, &local::unique());
+        assignment["run"]["state"] = json!("queued");
+        assignment["run"]["share"] = json!(format!("sh_{}", "a".repeat(32)));
+        assignment["revision"] = json!(0);
+        job.write_json("assignment.json", &assignment).unwrap();
+        let refusal = prelaunch_refusal(&job, &assignment, &predecessor).unwrap();
+        job.write_json("prelaunch-refusal.json", &refusal).unwrap();
+        assert_eq!(
+            unstarted_refusal(&job, &assignment, &lease).unwrap(),
+            Some(refusal.clone()),
+        );
+
+        let mut recovered = RecoveredJobs::default();
+        reconcile_expired_local_execution(&job, &assignment, &lease, &mut recovered).unwrap();
+        assert_eq!(recovered.expired_unsettled.as_deref(), Some(run.as_str()));
+        assert_eq!(recovered.unproven_slots, 0);
+        assert!(recovered.resumable.is_empty());
+        assert_eq!(job.live_json("assignment.json").unwrap(), assignment);
+        assert_eq!(job.live_json("prelaunch-refusal.json").unwrap(), refusal);
+        assert_eq!(
+            job.names().unwrap(),
+            ["assignment.json", "prelaunch-refusal.json"]
+        );
         std::fs::remove_dir_all(&job.path).unwrap();
     }
 
