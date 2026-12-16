@@ -327,6 +327,77 @@ mod tests {
 
         std::fs::remove_dir_all(&job.path).unwrap();
     }
+
+    #[test]
+    fn recovered_cancellation_ignores_a_reused_numeric_pid() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let fixture = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let original = fixture.mkdir("original").unwrap();
+        let substitute = fixture.mkdir("substitute").unwrap();
+        let assignment = assigned_run();
+        let supervisor_name = super::super::SUPERVISOR_LOCK;
+        let original_lock = original.lock(supervisor_name).unwrap();
+        let substitute_lock = substitute.lock(supervisor_name).unwrap();
+
+        // Both views have the same simulated PID. Observe cancellation through
+        // the recovered supervisor mailbox, before it could reach a process.
+        let simulated_pid = 1_u32 << 30;
+        let launch = json!({
+            "schema_version": 1,
+            "run_id": assignment["run"]["run_id"],
+            "assignment_id": assignment["assignment_id"],
+            "digest": assignment["digest"],
+            "state": "running",
+            "supervisor_pid": simulated_pid,
+            "supervisor_lock": local_lock_identity(&fstat(&original_lock).unwrap()),
+            "cancellation_control": local::unique(),
+        });
+        let substitute_launch = json!({
+            "state": "running",
+            "supervisor_pid": simulated_pid,
+            "supervisor_lock": local_lock_identity(&fstat(&substitute_lock).unwrap()),
+            "cancellation_control": local::unique(),
+        });
+        assert_eq!(
+            substitute_launch["supervisor_pid"],
+            launch["supervisor_pid"]
+        );
+        assert!(matched_live_supervisor(&substitute, &substitute_launch).unwrap());
+        assert!(!matched_live_supervisor(&substitute, &launch).unwrap());
+        let target = binding(&launch, &assignment).unwrap().unwrap();
+        let substitute_target = binding(&substitute_launch, &assignment).unwrap().unwrap();
+
+        // Recovery reads the same saved launch in both cases.
+        original.write_json("launch.json", &launch).unwrap();
+        substitute.write_json("launch.json", &launch).unwrap();
+        let authority = TransferAuthority::fixture(
+            "worker",
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let lease = local::unique();
+        let validity = Validity::budget(Duration::from_secs(30));
+        let mut control = RecoveredControl::default();
+
+        assert_eq!(assignment["run"]["cancellation"], "requested");
+        control
+            .deliver(&substitute, &assignment, &lease, validity, &authority)
+            .unwrap();
+        assert!(substitute.stat(REQUEST).unwrap().is_none());
+        assert!(pending(&substitute, &substitute_target).is_none());
+
+        control
+            .deliver(&original, &assignment, &lease, validity, &authority)
+            .unwrap();
+        assert!(pending(&original, &target).is_some());
+        assert!(pending(&original, &substitute_target).is_none());
+
+        std::fs::remove_dir_all(&fixture.path).unwrap();
+    }
+
     #[test]
     fn unavailable_local_control_keeps_cancellation_pending_and_retries() {
         let temp = std::env::temp_dir().canonicalize().unwrap();
