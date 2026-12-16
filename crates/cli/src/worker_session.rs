@@ -111,6 +111,13 @@ impl Validity {
         ]
     }
 
+    pub(crate) fn is_live_within(self, duration: Duration) -> bool {
+        let limit = Self::budget(duration);
+        self.monotonic_ns <= limit.monotonic_ns
+            && self.expires_at <= limit.expires_at
+            && self.check().is_ok()
+    }
+
     pub fn from_local_arguments(mono: &str, wall: &str) -> Option<Self> {
         Some(Self {
             monotonic_ns: mono.parse().ok()?,

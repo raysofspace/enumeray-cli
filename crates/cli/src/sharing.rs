@@ -1,3 +1,4 @@
+mod cancellation_control;
 mod log_spool;
 mod output_tree;
 mod shutdown;
@@ -853,7 +854,7 @@ fn bound_launch_ready(job: &Dir, launch: &Value, assignment: &Value) -> Result<b
     matched_live_supervisor(job, launch)
 }
 
-fn supervisor_lock_identity(stat: &Stat) -> Value {
+fn local_lock_identity(stat: &Stat) -> Value {
     json!({"device": stat.st_dev, "inode": stat.st_ino, "changed_at": [stat.st_ctime, stat.st_ctime_nsec]})
 }
 
@@ -861,28 +862,30 @@ fn matched_live_supervisor(job: &Dir, launch: &Value) -> Result<bool> {
     if !matches!(launch["state"].as_str(), Some("spawning" | "running")) {
         return Ok(false);
     }
-    let Some(visible) = job.stat(SUPERVISOR_LOCK)? else {
+    protected_lock_is_held(job, SUPERVISOR_LOCK, &launch["supervisor_lock"])
+}
+
+fn protected_lock_is_held(job: &Dir, name: &str, expected: &Value) -> Result<bool> {
+    let Some(visible) = job.stat(name)? else {
         return Ok(false);
     };
     if !local::regular(&visible)
         || visible.st_uid != rustix::process::geteuid().as_raw()
         || visible.st_mode & 0o7777 != 0o600
-        || supervisor_lock_identity(&visible) != launch["supervisor_lock"]
+        || local_lock_identity(&visible) != *expected
     {
         return Ok(false);
     }
-    let file = job.open_lock(SUPERVISOR_LOCK)?;
+    let file = job.open_lock(name)?;
     let opened = fstat(&file).map_err(io::Error::from)?;
-    if supervisor_lock_identity(&opened) != launch["supervisor_lock"] {
+    if local_lock_identity(&opened) != *expected {
         return Ok(false);
     }
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(false),
-        Err(rustix::io::Errno::WOULDBLOCK) => {
-            Ok(job.stat(SUPERVISOR_LOCK)?.is_some_and(|visible| {
-                supervisor_lock_identity(&visible) == launch["supervisor_lock"]
-            }))
-        }
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(job
+            .stat(name)?
+            .is_some_and(|visible| local_lock_identity(&visible) == *expected)),
         Err(error) => Err(io::Error::from(error).into()),
     }
 }
@@ -1453,6 +1456,7 @@ impl ExecutionContext<'_> {
         let mut closed = recovery_closed(&current);
         let mut supervisor = None;
         let mut cancellation_control = None;
+        let mut recovered_control = None;
         if job.stat("launch.json")?.is_none() {
             if source == ExecutionSource::BoundJournal {
                 UnprovenExecution::save(job, &current)?;
@@ -1663,6 +1667,7 @@ impl ExecutionContext<'_> {
                 logging.stop();
                 // Closing service recovery does not destroy or cancel the live local execution.
                 cancellation_control = None;
+                recovered_control = None;
             }
             if terminal {
                 break snapshot;
@@ -1727,27 +1732,44 @@ impl ExecutionContext<'_> {
                 if current["run"]["cancellation"] == "requested"
                     && self.authority.load(Ordering::Acquire)
                     && !self.interrupted.load(Ordering::Acquire)
-                    && let Some(control) = cancellation_control.as_mut()
                 {
-                    let validity = self
-                        .worker
-                        .validity()?
-                        .earliest(Validity::budget(Duration::from_secs(2)));
-                    validity.check()?;
-                    let [monotonic, wall] = validity.local_arguments();
-                    let frame = format!("{monotonic} {wall}\n");
-                    // This single small pipe write is atomic. The next live poll can retry it.
-                    match control.write(frame.as_bytes()) {
-                        Ok(size) if size == frame.len() => {}
-                        Ok(_) => {
-                            return Err(Error::local("The supervisor control frame was truncated"));
+                    if let Some(control) = cancellation_control.as_mut() {
+                        let validity = cancellation_control::validity(self.worker.validity()?);
+                        validity.check()?;
+                        let [monotonic, wall] = validity.local_arguments();
+                        let frame = format!("{monotonic} {wall}\n");
+                        // This single small pipe write is atomic. The next live poll can retry it.
+                        match control.write(frame.as_bytes()) {
+                            Ok(size) if size == frame.len() => {}
+                            Ok(_) => {
+                                return Err(Error::local(
+                                    "The supervisor control frame was truncated",
+                                ));
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    io::ErrorKind::BrokenPipe | io::ErrorKind::WouldBlock
+                                ) => {}
+                            Err(error) => return Err(error.into()),
                         }
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::BrokenPipe | io::ErrorKind::WouldBlock
-                            ) => {}
-                        Err(error) => return Err(error.into()),
+                    } else if attached {
+                        self.worker.transfer_authority().check()?;
+                        let live = job.live_json("launch.json")?;
+                        check_launch_identity(&live, &current)?;
+                        if live["state"] == "running"
+                            && matched_live_supervisor(job, &live)?
+                            && let Some(binding) = cancellation_control::binding(&live, &current)?
+                        {
+                            let writer = match recovered_control.as_ref() {
+                                Some(writer) => writer,
+                                None => recovered_control.insert(
+                                    cancellation_control::Publisher::open(job, &self.worker.lease)?,
+                                ),
+                            };
+                            self.worker.transfer_authority().check()?;
+                            writer.request(job, binding, &current, self.worker.validity()?)?;
+                        }
                     }
                 }
             }
@@ -2526,8 +2548,10 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
     }
     journal["state"] = json!("spawning");
     journal["supervisor_pid"] = json!(process::id());
-    journal["supervisor_lock"] =
-        supervisor_lock_identity(&fstat(&singleton).map_err(io::Error::from)?);
+    journal["supervisor_lock"] = local_lock_identity(&fstat(&singleton).map_err(io::Error::from)?);
+    journal["cancellation_control"] = json!(local::unique());
+    let control_binding =
+        cancellation_control::binding(&journal, &assignment)?.ok_or_else(Error::corruption)?;
     job.write_json("launch.json", &journal)?;
     let cancellation = supervisor_cancellation()?;
     let began = local::now()?;
@@ -2547,7 +2571,13 @@ pub fn supervise(job: &Path, release: &Path, validity: Validity) -> Result<()> {
             journal["started_at"] = json!(began);
             journal["process_id"] = json!(process.id());
             job.write_json("launch.json", &journal)?;
-            journal["state"] = json!(settle_local_process(process, logs, &cancellation)?);
+            journal["state"] = json!(settle_local_process(process, logs, || {
+                cancellation
+                    .try_recv()
+                    .ok()
+                    .filter(|intent| intent.check().is_ok())
+                    .or_else(|| cancellation_control::pending(&job, &control_binding))
+            })?);
         }
         Err(_) => {
             journal["state"] = json!("failed");
@@ -2586,7 +2616,7 @@ fn supervisor_cancellation() -> Result<Receiver<Validity>> {
 fn settle_local_process(
     mut child: Child,
     capture: log_spool::Capture,
-    cancellation: &Receiver<Validity>,
+    cancellation: impl Fn() -> Option<Validity>,
 ) -> Result<&'static str> {
     let group = i32::try_from(child.id())
         .ok()
@@ -2636,9 +2666,7 @@ fn settle_local_process(
                     signalled_live_leader = sent && !terminal;
                     escalated = true;
                 }
-            } else if cancellation
-                .try_recv()
-                .is_ok_and(|intent| intent.check().is_ok())
+            } else if cancellation().is_some_and(|intent| intent.check().is_ok())
                 && signal_local_group(group, Signal::TERM)?
             {
                 grace = Some(Instant::now() + Duration::from_secs(10));
@@ -3362,12 +3390,12 @@ mod tests {
 
         let original_lock = job.lock(SUPERVISOR_LOCK).unwrap();
         assert!(!matched_live_supervisor(&job, &launch).unwrap());
-        launch["supervisor_lock"] = supervisor_lock_identity(&fstat(&original_lock).unwrap());
+        launch["supervisor_lock"] = local_lock_identity(&fstat(&original_lock).unwrap());
         assert!(matched_live_supervisor(&job, &launch).unwrap());
         job.rename(SUPERVISOR_LOCK, &job, "replaced.lock").unwrap();
         let replacement_lock = job.lock(SUPERVISOR_LOCK).unwrap();
         assert!(!matched_live_supervisor(&job, &launch).unwrap());
-        launch["supervisor_lock"] = supervisor_lock_identity(&fstat(&replacement_lock).unwrap());
+        launch["supervisor_lock"] = local_lock_identity(&fstat(&replacement_lock).unwrap());
         drop(replacement_lock);
         assert!(!matched_live_supervisor(&job, &launch).unwrap());
 
