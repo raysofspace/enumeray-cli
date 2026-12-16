@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub const SUPERVISOR: &str = "enumeray-local-supervisor";
 const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
 const OUTPUT_SNAPSHOT: &str = "output-snapshot";
+const PREPARED_RESULT: &str = "prepared-result.json";
 const OUTPUT_SNAPSHOT_OWNER: &str = "output-snapshot-owner.json";
 const OUTPUT_SNAPSHOT_MARKER: &str = "owner";
 const OUTPUT_WARNING_REPORTED: &str = "limit-warning-reported";
@@ -777,6 +778,7 @@ fn reconcile_recovered(
     let has_journal = job.stat("assignment.json")?.is_some();
     if let Some(source) = recovery_source(&job, assignment, &worker.lease)? {
         check_retained_local_execution(&job, assignment, &worker.lease)?;
+        record_observed_delivery(&job, assignment)?;
         pending.resumable.push((assignment.clone(), source));
         return Ok(());
     }
@@ -988,7 +990,7 @@ fn unlisted_delivery(
         return Err(Error::corruption());
     }
     check_same_assignment(&journal, &assignment)?;
-    if delivered_assignment(&assignment) {
+    if record_observed_delivery(job, &assignment)? {
         return Ok(UnlistedDelivery::Confirmed);
     }
     if recovery_closed(&assignment) {
@@ -1019,6 +1021,25 @@ fn reconcile_unlisted_delivery(
         unconfirmed.remove(&run_id);
     }
     Ok(())
+}
+
+fn record_observed_delivery(job: &Dir, assignment: &Value) -> Result<bool> {
+    if !delivered_assignment(assignment) {
+        return Ok(false);
+    }
+    let run_id = required_id(&assignment["run"], "run_id")?;
+    let assignment_id = required_id(assignment, "assignment_id")?;
+    let prepared = prepared_result(job)?;
+    check_committed_result(&assignment["run"]["result"], prepared.as_ref())?;
+    write_delivery_receipt(job, run_id, assignment_id)?;
+    Ok(true)
+}
+
+fn write_delivery_receipt(job: &Dir, run_id: &str, assignment_id: &str) -> Result<()> {
+    job.write_json(
+        "delivered.json",
+        &json!({"run_id": run_id, "assignment_id": assignment_id}),
+    )
 }
 
 fn acknowledged_delivery(job: &Dir, run_id: &str, assignment_id: &str) -> Result<bool> {
@@ -1570,10 +1591,7 @@ impl ExecutionContext<'_> {
             if delivered? {
                 match published {
                     Ok(true) => {
-                        job.write_json(
-                            "delivered.json",
-                            &json!({"run_id": run_id, "assignment_id": assignment_id}),
-                        )?;
+                        write_delivery_receipt(job, &run_id, &assignment_id)?;
                         return Ok(true);
                     }
                     Ok(false) => {}
@@ -2994,6 +3012,20 @@ fn send_execution_report(worker: &Worker, endpoint: &str, body: &Value) -> Resul
     }
 }
 
+fn prepared_result(job: &Dir) -> Result<Option<Value>> {
+    job.stat(PREPARED_RESULT)?
+        .map(|_| job.json_bounded(PREPARED_RESULT, data_tree::MAX_INVENTORY_JSON_BYTES))
+        .transpose()
+}
+
+fn check_committed_result(result: &Value, prepared: Option<&Value>) -> Result<()> {
+    if !result["complete"].is_boolean() || prepared.is_some_and(|expected| expected != result) {
+        return Err(Error::corruption());
+    }
+    data_tree::inventory(&result["entries"], true)?;
+    Ok(())
+}
+
 fn settle_result(
     worker: &Worker,
     release: &Release,
@@ -3001,23 +3033,12 @@ fn settle_result(
     endpoint: &str,
     assignment: &Value,
 ) -> Result<()> {
-    let prepared = "prepared-result.json";
-    let saved = job
-        .stat(prepared)?
-        .map(|_| job.json_bounded(prepared, data_tree::MAX_INVENTORY_JSON_BYTES))
-        .transpose()?;
+    let saved = prepared_result(job)?;
     let committed = assignment["run"]
         .get("result")
         .ok_or_else(Error::corruption)?;
     if !committed.is_null() {
-        if !committed["complete"].is_boolean() {
-            return Err(Error::corruption());
-        }
-        data_tree::inventory(&committed["entries"], true)?;
-        if saved.is_some_and(|expected| expected != *committed) {
-            return Err(Error::corruption());
-        }
-        return Ok(());
+        return check_committed_result(committed, saved.as_ref());
     }
     let (result, _) = publish_outputs(worker, release, job, assignment, saved.as_ref())?;
     if let Some(expected) = saved {
@@ -3025,7 +3046,7 @@ fn settle_result(
             return Err(Error::corruption());
         }
     } else {
-        job.write_json(prepared, &result)?;
+        job.write_json(PREPARED_RESULT, &result)?;
     }
     let finalized = loop {
         let error = match worker
@@ -3742,7 +3763,6 @@ mod tests {
         assert_eq!(inspect(&current).unwrap(), UnlistedDelivery::Pending);
 
         let current = delivered_test_assignment(current);
-        assert_eq!(inspect(&current).unwrap(), UnlistedDelivery::Confirmed);
         for field in [
             "/run/run_id",
             "/assignment_id",
@@ -3766,6 +3786,28 @@ mod tests {
             let observed = unlisted_delivery(&job, &run, &assignment, || Err(error)).unwrap_err();
             assert_eq!(observed.code, "run_expired");
         }
+
+        let mut malformed = current.clone();
+        malformed["run"]["result"]["entries"] = Value::Null;
+        inspect(&malformed).unwrap_err();
+        assert!(!recovered_delivery_receipt(&job, &run).unwrap());
+
+        job.write_json(PREPARED_RESULT, &json!({"complete": true, "entries": []}))
+            .unwrap();
+        assert_eq!(inspect(&current).unwrap_err().code, "integrity_error");
+        assert!(!recovered_delivery_receipt(&job, &run).unwrap());
+
+        job.write_json(PREPARED_RESULT, &current["run"]["result"])
+            .unwrap();
+        assert_eq!(inspect(&current).unwrap(), UnlistedDelivery::Confirmed);
+        assert!(recovered_delivery_receipt(&job, &run).unwrap());
+        assert_eq!(
+            unlisted_delivery(&job, &run, &assignment, || panic!(
+                "receipt survives restart"
+            ))
+            .unwrap(),
+            UnlistedDelivery::Confirmed,
+        );
         std::fs::remove_dir_all(&job.path).unwrap();
     }
 
