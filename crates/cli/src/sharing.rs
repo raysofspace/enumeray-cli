@@ -620,10 +620,14 @@ struct UnprovenExecution {
 impl RecoveredJobs {
     fn retain_expired_unproven(&mut self, run_id: &str, state: UnprovenExecution) {
         if !state.delivered {
-            self.expired_unsettled
-                .get_or_insert_with(|| run_id.to_owned());
+            self.record_unsettled_expiry(run_id);
         }
         self.report_unproven(run_id, state);
+    }
+
+    fn record_unsettled_expiry(&mut self, run_id: &str) {
+        self.expired_unsettled
+            .get_or_insert_with(|| run_id.to_owned());
     }
 
     fn retain_unproven(&mut self, assignment: &Value, state: UnprovenExecution) -> Result<()> {
@@ -721,7 +725,7 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<RecoveredJobs> {
             continue;
         }
         let job = runs.child(&id)?;
-        if job.stat("delivered.json")?.is_some() {
+        if recovered_delivery_receipt(&job, &id)? {
             continue;
         }
         match worker.inspect_transfer(&format!("/worker/assignments/{id}")) {
@@ -746,12 +750,7 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<RecoveredJobs> {
                 if journal["run"]["run_id"] != id {
                     return Err(Error::corruption());
                 }
-                if let Some(state) = UnprovenExecution::load(&job, &journal)? {
-                    pending.retain_expired_unproven(&id, state);
-                } else if !settled_local_execution(&job, &journal, &id, &worker.lease)? {
-                    let state = UnprovenExecution::save(&job, &journal)?;
-                    pending.retain_expired_unproven(&id, state);
-                }
+                reconcile_expired_local_execution(&job, &journal, &worker.lease, &mut pending)?;
             }
             Err(error) => return Err(error),
         }
@@ -1045,30 +1044,56 @@ fn check_retained_local_execution(job: &Dir, assignment: &Value, lease: &str) ->
     Ok(())
 }
 
-fn settled_local_execution(job: &Dir, assignment: &Value, id: &str, lease: &str) -> Result<bool> {
-    if assignment["run"]["run_id"] != id {
+fn recovered_delivery_receipt(job: &Dir, run_id: &str) -> Result<bool> {
+    if job.stat("delivered.json")?.is_none() || job.stat("assignment.json")?.is_none() {
         return Ok(false);
     }
-    if job.stat("launch.json")?.is_none() {
-        if unstarted_refusal(job, assignment, lease)?.is_none() {
-            return Ok(false);
-        }
-        // The authorized expiry confirms there is no more service work. The
-        // bound refusal proves that this assignment also has no local job.
-        check_before_first_launch(assignment)?;
-        return Ok(true);
+    let assignment = job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
+    if assignment["run"]["run_id"] != run_id {
+        return Err(Error::corruption());
     }
-    let launch = job.live_json("launch.json")?;
-    let assignment_id = required_id(assignment, "assignment_id")?;
-    let digest = required_string(assignment, "digest")?;
-    Ok(launch["schema_version"] == 1
-        && execution_terminal(&launch["state"])
-        && launch["run_id"] == id
-        && launch["assignment_id"] == assignment_id
-        && launch["digest"] == digest
-        && launch["finished_at"]
-            .as_str()
-            .is_some_and(|value| OffsetDateTime::parse(value, &Rfc3339).is_ok()))
+    acknowledged_delivery(job, run_id, required_id(&assignment, "assignment_id")?)
+}
+
+fn reconcile_expired_local_execution(
+    job: &Dir,
+    assignment: &Value,
+    lease: &str,
+    pending: &mut RecoveredJobs,
+) -> Result<()> {
+    let run_id = required_id(&assignment["run"], "run_id")?;
+    if let Some(state) = UnprovenExecution::load(job, assignment)? {
+        pending.retain_expired_unproven(run_id, state);
+        return Ok(());
+    }
+
+    if job.stat("launch.json")?.is_some() {
+        let launch = job.live_json("launch.json")?;
+        let assignment_id = required_id(assignment, "assignment_id")?;
+        let digest = required_string(assignment, "digest")?;
+        if launch["schema_version"] == 1
+            && execution_terminal(&launch["state"])
+            && launch["run_id"] == run_id
+            && launch["assignment_id"] == assignment_id
+            && launch["digest"] == digest
+            && launch["finished_at"]
+                .as_str()
+                .is_some_and(|value| OffsetDateTime::parse(value, &Rfc3339).is_ok())
+        {
+            // Terminal host evidence frees the slot. Only an authenticated
+            // delivery observation or the bound receipt settles the drain.
+            if !delivered_assignment(assignment) || assignment["run"]["state"] != launch["state"] {
+                pending.record_unsettled_expiry(run_id);
+            }
+            return Ok(());
+        }
+    } else if unstarted_refusal(job, assignment, lease)?.is_some() {
+        return check_before_first_launch(assignment);
+    }
+
+    let state = UnprovenExecution::save(job, assignment)?;
+    pending.retain_expired_unproven(run_id, state);
+    Ok(())
 }
 
 fn recovery_closed(assignment: &Value) -> bool {
@@ -3547,6 +3572,68 @@ mod tests {
         assert_eq!(error.status, 1);
         assert_eq!(error.code, "drain_unsettled");
         assert!(error.message.contains(&unresolved));
+    }
+
+    #[test]
+    fn expired_bound_terminal_evidence_frees_the_slot_and_keeps_delivery_unsettled() {
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let job = Dir::open(&temp, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let run = local::unique();
+        let assignment_id = local::unique();
+        let assignment = drain_test_assignment(&run, &assignment_id);
+        let receipt = json!({"run_id": run, "assignment_id": assignment_id});
+        let mut launch = json!({
+            "schema_version": 1,
+            "run_id": run,
+            "assignment_id": assignment_id,
+            "digest": assignment["digest"],
+            "state": "succeeded",
+            "finished_at": "2026-01-01T00:00:00Z",
+        });
+        job.write_json("assignment.json", &assignment).unwrap();
+        job.write_json("launch.json", &launch).unwrap();
+        assert!(!recovered_delivery_receipt(&job, &run).unwrap());
+
+        let mut wrong_receipt = receipt.clone();
+        wrong_receipt["assignment_id"] = json!(local::unique());
+        job.write_json("delivered.json", &wrong_receipt).unwrap();
+        assert!(!recovered_delivery_receipt(&job, &run).unwrap());
+
+        let lease = local::unique();
+        let mut recovered = RecoveredJobs::default();
+        reconcile_expired_local_execution(&job, &assignment, &lease, &mut recovered).unwrap();
+        assert_eq!(recovered.expired_unsettled.as_deref(), Some(run.as_str()));
+        assert_eq!(recovered.unproven_slots, 0);
+        assert!(recovered.resumable.is_empty());
+        assert_eq!(job.live_json("launch.json").unwrap(), launch);
+        assert_eq!(job.live_json("assignment.json").unwrap(), assignment);
+        assert_eq!(job.live_json("delivered.json").unwrap(), wrong_receipt);
+        assert!(job.stat(UNPROVEN_EXECUTION).unwrap().is_none());
+
+        job.write_json("delivered.json", &receipt).unwrap();
+        assert!(recovered_delivery_receipt(&job, &run).unwrap());
+
+        job.remove_file("delivered.json").unwrap();
+        let mut delivered = delivered_test_assignment(assignment.clone());
+        delivered["run"]["state"] = launch["state"].clone();
+        job.write_json("assignment.json", &delivered).unwrap();
+        let mut recovered = RecoveredJobs::default();
+        reconcile_expired_local_execution(&job, &delivered, &lease, &mut recovered).unwrap();
+        assert!(recovered.expired_unsettled.is_none());
+        assert_eq!(recovered.unproven_slots, 0);
+
+        launch["digest"] = json!(hash(b"unrelated release"));
+        job.write_json("launch.json", &launch).unwrap();
+        job.write_json("assignment.json", &assignment).unwrap();
+        let mut recovered = RecoveredJobs::default();
+        reconcile_expired_local_execution(&job, &assignment, &lease, &mut recovered).unwrap();
+        assert_eq!(recovered.expired_unsettled.as_deref(), Some(run.as_str()));
+        assert_eq!(recovered.unproven_slots, 1);
+        assert!(job.stat(UNPROVEN_EXECUTION).unwrap().is_some());
+        std::fs::remove_dir_all(&job.path).unwrap();
     }
 
     fn expiry_response(status: u16) -> Error {
