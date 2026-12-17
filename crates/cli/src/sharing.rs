@@ -1119,22 +1119,13 @@ fn run_lifecycle(
         } else {
             None
         };
-        if saved_active
-            .as_ref()
-            .is_some_and(|saved| saved["version_id"] != version)
-        {
-            active_error = Some(release_unavailable_error(
-                share,
-                version,
-                "active_binding_mismatch",
-            ));
-        }
         if let Some(record) = records.get(version).cloned() {
             active_digest = Some(record.digest.clone());
+            let digest = record.digest.clone();
             if active_error.is_none()
-                && saved_active
-                    .as_ref()
-                    .is_some_and(|saved| saved["digest"] != record.digest)
+                && saved_active.as_ref().is_some_and(|saved| {
+                    saved["version_id"] == version && saved["digest"] != digest
+                })
             {
                 active_error = Some(release_unavailable_error(
                     share,
@@ -1143,7 +1134,7 @@ fn run_lifecycle(
                 ));
             }
             if active_error.is_none() {
-                match Release::open(releases_dir, &record.digest) {
+                match Release::open(releases_dir, &digest) {
                     Ok(release) if release.candidate() == record.candidate => {
                         active_available = true;
                         release_map
@@ -1156,10 +1147,16 @@ fn run_lifecycle(
                             save_version_record(home, &updated)?;
                             records.insert(version.to_owned(), updated);
                         }
-                        if saved_active.is_none()
-                            && let Some(digest) = active_digest.as_deref()
-                        {
-                            save_release(home, version, digest)?;
+                        if saved_active.as_ref().is_none_or(|saved| {
+                            saved["version_id"] != version || saved["digest"] != digest
+                        }) {
+                            save_release(home, version, &digest)?;
+                        }
+                        if home.stat("activation.json")?.is_some() {
+                            let saved = home.json("activation.json")?;
+                            if saved["version_id"] == version {
+                                home.remove_file("activation.json")?;
+                            }
                         }
                     }
                     Ok(_) => {
@@ -1872,6 +1869,27 @@ fn recover(worker: &Worker, runs: &Dir) -> Result<RecoveredJobs> {
     Ok(pending)
 }
 
+fn local_unsettled_versions(runs: &Dir) -> Result<BTreeSet<String>> {
+    let mut versions = BTreeSet::new();
+    for run in runs.names()? {
+        if !local::uuid(&run) {
+            return Err(Error::local("Invalid worker run journal directory"));
+        }
+        let job = runs.child(&run)?;
+        if job.stat("delivered.json")?.is_some() || job.stat("assignment.json")?.is_none() {
+            continue;
+        }
+        let assignment =
+            job.json_bounded("assignment.json", data_tree::MAX_ASSIGNMENT_JSON_BYTES)?;
+        if let Some(version) = assignment["run"]["version_id"].as_str()
+            && local::uuid(version)
+        {
+            versions.insert(version.to_owned());
+        }
+    }
+    Ok(versions)
+}
+
 fn reconcile_recovered(
     worker: &Worker,
     runs: &Dir,
@@ -2454,6 +2472,19 @@ impl ExecutionContext<'_> {
             let mut tasks = Vec::new();
             let result = (|| {
                 for (assignment, source) in recovered.resumable {
+                    let version_id = required_id(&assignment["run"], "version_id")?;
+                    let present = self
+                        .releases
+                        .lock()
+                        .map_err(|_| Error::local("Could not read the staged releases"))?
+                        .contains_key(version_id);
+                    if !present {
+                        eprintln!(
+                            "Run {} is waiting for its pinned staged release.",
+                            required_id(&assignment["run"], "run_id")?
+                        );
+                        continue;
+                    }
                     tasks.push(start(assignment, source)?);
                 }
                 let mut draining = false;
@@ -2647,8 +2678,9 @@ impl ExecutionContext<'_> {
                         trial_started = true;
                     }
 
-                    let task_versions: BTreeSet<String> =
+                    let mut task_versions: BTreeSet<String> =
                         tasks.iter().map(|task| task.version_id.clone()).collect();
+                    task_versions.extend(local_unsettled_versions(self.runs)?);
                     if !shutdown.draining() && Instant::now() >= state.next_maintenance {
                         state.next_maintenance = Instant::now() + Duration::from_secs(1);
                         state.maintain(self.worker, shutdown, output, &task_versions)?;
@@ -6344,5 +6376,50 @@ mod tests {
         assert!(test_dir.append_file("stdout").is_err());
         assert!(test_dir.stat("target").unwrap().is_none());
         std::fs::remove_dir_all(test_dir.path).unwrap();
+    }
+
+    #[test]
+    fn unsettled_local_journals_keep_their_pinned_release() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let home = Dir::open(&parent, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let runs = home.mkdir("runs").unwrap();
+        let run = local::unique();
+        let version = local::unique();
+        let job = runs.mkdir(&run).unwrap();
+        job.write_json("assignment.json", &json!({"run":{"version_id": version}}))
+            .unwrap();
+        assert_eq!(
+            local_unsettled_versions(&runs)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![version]
+        );
+        job.write_json("delivered.json", &json!({"run_id": run}))
+            .unwrap();
+        assert!(local_unsettled_versions(&runs).unwrap().is_empty());
+        std::fs::remove_dir_all(home.path).unwrap();
+    }
+
+    #[test]
+    fn release_cleanup_resumes_detached_trees() {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let home = Dir::open(&parent, false)
+            .unwrap()
+            .mkdir(&local::unique())
+            .unwrap();
+        let cleanup = home.ensure("release-cleanup").unwrap();
+        let name = local::unique();
+        let detached = cleanup.mkdir(&name).unwrap();
+        detached
+            .write_new("private-file", b"detached bytes", PRIVATE)
+            .unwrap();
+        cleanup_release_copies(&home).unwrap();
+        assert!(cleanup.stat(&name).unwrap().is_none());
+        cleanup_release_copies(&home).unwrap();
+        std::fs::remove_dir_all(home.path).unwrap();
     }
 }
