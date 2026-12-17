@@ -606,6 +606,10 @@ impl<'a> ServeState<'a> {
         }
 
         save_attempt_expectations(self.home, self.active_version.as_deref(), self.sequence)?;
+        let active_release_present = match active_digest {
+            Some(digest) => self.releases_dir.stat(digest)?.is_some(),
+            None => false,
+        };
         let release = match publication::stage(self.project, self.releases_dir) {
             Ok(release) => release,
             Err(error) => {
@@ -614,6 +618,11 @@ impl<'a> ServeState<'a> {
             }
         };
         if active_digest == Some(release.digest.as_str()) {
+            if !active_release_present {
+                let installed = self.releases_dir.child(&release.digest)?;
+                self.releases_dir
+                    .discard_tree(&release.digest, &installed)?;
+            }
             let _ = self.home.remove_file("publication-attempt.json");
             return Ok(CandidateStatus::NoChange);
         }
@@ -1647,12 +1656,12 @@ fn confirm_registration(
     Ok(published)
 }
 
-fn report_candidate_error(output: &Output, error: Error, share: &str) -> Result<()> {
+fn report_candidate_error(output: &Output, mut error: Error, share: &str) -> Result<()> {
     if output.json {
-        output.emit(
-            "candidate_error",
-            error.with_details(json!({"share": share})).data(),
-        )
+        let mut details = error.details.as_object().cloned().unwrap_or_default();
+        details.insert("share".to_owned(), json!(share));
+        *error.details = Value::Object(details);
+        output.emit("candidate_error", error.data())
     } else {
         eprintln!("Share {share} is active under its saved name. {error}");
         Ok(())
