@@ -24,7 +24,7 @@ use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::num::NonZeroU32;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -52,6 +52,1314 @@ pub struct Limits {
     pub output_bytes: Option<Option<u64>>,
 }
 
+#[derive(Clone)]
+struct VersionRecord {
+    version_id: String,
+    digest: String,
+    candidate: Value,
+    registration_key: String,
+    published: bool,
+    staged: bool,
+}
+
+impl VersionRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "schema_version": 1,
+            "version_id": self.version_id,
+            "digest": self.digest,
+            "candidate": self.candidate,
+            "registration_key": self.registration_key,
+            "published": self.published,
+            "staged": self.staged,
+        })
+    }
+
+    fn from_json(version: &str, value: &Value) -> Result<Self> {
+        let digest = required_string(value, "digest")?;
+        let registration_key = required_string(value, "registration_key")?;
+        let candidate = &value["candidate"];
+        if value["schema_version"] != 1
+            || !local::uuid(version)
+            || required_string(value, "version_id")? != version
+            || digest.len() != 64
+            || !local::lower_hex(digest)
+            || !local::uuid(registration_key)
+            || !candidate.is_object()
+            || candidate["digest"] != digest
+            || !candidate["smoke_test"].is_boolean()
+            || !value["published"].is_boolean()
+            || !value["staged"].is_boolean()
+        {
+            return Err(Error::local("The saved version record is invalid"));
+        }
+        Ok(Self {
+            version_id: version.to_owned(),
+            digest: digest.to_owned(),
+            candidate: candidate.clone(),
+            registration_key: registration_key.to_owned(),
+            published: value["published"] == true,
+            staged: value["staged"] == true,
+        })
+    }
+}
+
+fn load_version_records(home: &Dir) -> Result<BTreeMap<String, VersionRecord>> {
+    let directory = home.ensure("versions")?;
+    let mut records = BTreeMap::new();
+    for name in directory.names()? {
+        let Some(version) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let value = directory.json(&name)?;
+        let record = VersionRecord::from_json(version, &value)?;
+        records.insert(version.to_owned(), record);
+    }
+    Ok(records)
+}
+
+fn save_version_record(home: &Dir, record: &VersionRecord) -> Result<()> {
+    home.ensure("versions")?
+        .write_json(&format!("{}.json", record.version_id), &record.to_json())
+}
+
+fn cleanup_release_copies(home: &Dir) -> Result<()> {
+    let cleanup = home.ensure("release-cleanup")?;
+    for name in cleanup.names()? {
+        if name.starts_with('.') {
+            continue;
+        }
+        let detached = cleanup.child(&name)?;
+        if !detached.same_mount_as(&cleanup)? {
+            continue;
+        }
+        let _ = cleanup.discard_tree(&name, &detached);
+    }
+    Ok(())
+}
+
+fn release_unavailable_error(share: &str, version: &str, cause: &str) -> Error {
+    Error::new(
+        1,
+        "release_unavailable",
+        "The active staged release could not be verified. Restore the exact release before restarting.",
+    )
+    .with_details(json!({
+        "share": share,
+        "version_id": version,
+        "cause": cause,
+    }))
+}
+
+enum CandidateStatus {
+    NoChange,
+    Pending,
+    Failed(Error),
+}
+
+enum LocalTrial {
+    Missing,
+    Passed(Value),
+    Running,
+    Failed,
+    Unknown,
+}
+
+fn attempt_expectations(home: &Dir) -> Result<Option<(Option<String>, u64)>> {
+    if home.stat("publication-attempt.json")?.is_none() {
+        return Ok(None);
+    }
+    let saved = home.json("publication-attempt.json")?;
+    let version = match saved.get("expected_version_id") {
+        Some(Value::Null) => None,
+        Some(Value::String(version)) if local::uuid(version) => Some(version.clone()),
+        _ => return Err(Error::local("The saved activation expectation is invalid")),
+    };
+    let sequence = required_number(&saved, "expected_activation_seq")?;
+    Ok(Some((version, sequence)))
+}
+
+fn save_attempt_expectations(home: &Dir, version: Option<&str>, sequence: u64) -> Result<()> {
+    home.write_json(
+        "publication-attempt.json",
+        &json!({
+            "expected_version_id": version,
+            "expected_activation_seq": sequence,
+        }),
+    )
+}
+
+fn cleanup_pending_files(home: &Dir) -> Result<()> {
+    for name in [
+        "registration.json",
+        "publication-attempt.json",
+        "activation.json",
+    ] {
+        if home.stat(name)?.is_some() {
+            home.remove_file(name)?;
+        }
+    }
+    Ok(())
+}
+
+fn save_pending_activation(
+    home: &Dir,
+    version_id: &str,
+    request: &Value,
+) -> Result<(String, Value)> {
+    if home.stat("activation.json")?.is_some() {
+        let saved = home.json("activation.json")?;
+        if saved["version_id"] == version_id && saved["request"] == *request {
+            return Ok((required_id(&saved, "idempotency_key")?.to_owned(), saved));
+        }
+    }
+    let key = local::unique();
+    let saved = json!({
+        "version_id": version_id,
+        "idempotency_key": key,
+        "request": request,
+    });
+    home.write_json("activation.json", &saved)?;
+    Ok((key, saved))
+}
+
+fn inspect_local_trial(home: &Dir, trial_id: &str, digest: &str) -> Result<LocalTrial> {
+    let trials = home.ensure("trials")?;
+    if trials.stat(trial_id)?.is_none() {
+        return Ok(LocalTrial::Missing);
+    }
+    let job = trials.child(trial_id)?;
+    if job.stat("trial.json")?.is_none() {
+        return Ok(LocalTrial::Missing);
+    }
+    let record = job.json("trial.json")?;
+    if record["trial_id"] != trial_id || record["digest"] != digest {
+        return Ok(LocalTrial::Unknown);
+    }
+    match record["state"].as_str() {
+        Some("passed") => match saved_trial_pass(&job, trial_id, digest) {
+            Ok(true) => Ok(LocalTrial::Passed(json!({
+                "trial_id": trial_id,
+                "digest": digest,
+                "outcome": "passed",
+            }))),
+            _ => Ok(LocalTrial::Unknown),
+        },
+        Some("intent" | "running") => Ok(LocalTrial::Running),
+        Some("failed" | "timed_out") => Ok(LocalTrial::Failed),
+        Some("interrupted") if record["process_group"].is_null() => Ok(LocalTrial::Failed),
+        Some("interrupted") => Ok(LocalTrial::Running),
+        _ => Ok(LocalTrial::Unknown),
+    }
+}
+
+fn register_candidate(
+    session: &Session,
+    home: &Dir,
+    share: &str,
+    records: &mut BTreeMap<String, VersionRecord>,
+    release: &Release,
+    key: &str,
+) -> Result<(VersionRecord, Option<String>)> {
+    let candidate = release.candidate();
+    home.write_json(
+        "registration.json",
+        &json!({
+            "request": candidate,
+            "idempotency_key": key,
+        }),
+    )?;
+    let published = confirm_registration(session, share, &candidate, key)?;
+    let version_id = required_id(&published, "version_id")?.to_owned();
+    let trial_id = published["trial_id"].as_str().map(str::to_owned);
+    let already_published = records
+        .get(&version_id)
+        .is_some_and(|record| record.published);
+    let record = VersionRecord {
+        version_id: version_id.clone(),
+        digest: release.digest.clone(),
+        candidate,
+        registration_key: key.to_owned(),
+        published: already_published,
+        staged: true,
+    };
+    save_version_record(home, &record)?;
+    records.insert(version_id.clone(), record.clone());
+    Ok((record, trial_id))
+}
+
+#[derive(Clone)]
+struct PendingCandidate {
+    record: VersionRecord,
+    release: Arc<Release>,
+    expected_version_id: Option<String>,
+    expected_activation_seq: u64,
+    desired_name: String,
+    trial_id: Option<String>,
+    attestation: Option<Value>,
+}
+
+struct ServeState<'a> {
+    session: &'a Session,
+    project: &'a Dir,
+    home: &'a Dir,
+    releases_dir: &'a Dir,
+    cleanup_dir: &'a Dir,
+    share: &'a str,
+    worker_id: &'a str,
+    records: BTreeMap<String, VersionRecord>,
+    releases: Arc<Mutex<BTreeMap<String, Arc<Release>>>>,
+    claimable: BTreeSet<String>,
+    active_version: Option<String>,
+    active_name: Option<String>,
+    sequence: u64,
+    pending: Option<PendingCandidate>,
+    trial: Option<Receiver<Result<Value>>>,
+    lease_ready: bool,
+    lease_response: Value,
+    invite: Option<&'a str>,
+    invited: bool,
+    announced: Option<(String, String)>,
+    next_maintenance: Instant,
+}
+
+struct LifecycleContext<'a> {
+    session: &'a Session,
+    project: &'a Dir,
+    home: &'a Dir,
+    releases_dir: &'a Dir,
+    cleanup_dir: &'a Dir,
+    runs: &'a Dir,
+    share: &'a str,
+    worker_id: &'a str,
+    worker: &'a Worker,
+    authority: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
+    shutdown: &'a Shutdown,
+    output: &'a Output,
+}
+
+impl<'a> ServeState<'a> {
+    fn release(&self, version: &str) -> Result<Arc<Release>> {
+        self.releases
+            .lock()
+            .map_err(|_| Error::local("Could not read the staged releases"))?
+            .get(version)
+            .cloned()
+            .ok_or_else(|| Error::local("The pinned staged release is unavailable"))
+    }
+
+    fn insert_release(&self, version: &str, release: Arc<Release>) -> Result<()> {
+        self.releases
+            .lock()
+            .map_err(|_| Error::local("Could not update the staged releases"))?
+            .insert(version.to_owned(), release);
+        Ok(())
+    }
+
+    fn sorted_claimable(&self) -> Vec<String> {
+        self.claimable.iter().cloned().collect()
+    }
+
+    fn set_lease_ready(&mut self, worker: &Worker, versions: &[String]) -> Result<Value> {
+        let mut versions = versions.to_vec();
+        versions.sort();
+        versions.dedup();
+        let response = worker.renew(&json!({
+            "lease_id": worker.lease,
+            "ready": true,
+            "ready_versions": versions,
+        }))?;
+        if response["ready"] != true || response["ready_versions"] != json!(versions) {
+            return Err(Error::local(
+                "The service did not accept the verified release set",
+            ));
+        }
+        self.lease_response = response.clone();
+        self.lease_ready = true;
+        self.claimable = versions.into_iter().collect();
+        Ok(response)
+    }
+
+    fn emit_ready(&mut self, output: &Output) -> Result<()> {
+        let version = self
+            .active_version
+            .clone()
+            .ok_or_else(|| Error::local("No active publication is available"))?;
+        let name = self
+            .active_name
+            .clone()
+            .ok_or_else(|| Error::local("The active publication has no name"))?;
+        publication::label(&name)?;
+        output.emit(
+            "ready",
+            json!({
+                "share": self.share,
+                "version_id": version,
+                "name": name,
+                "online": true,
+                "max_queued": self.lease_response["max_queued"],
+                "max_input_bytes": self.lease_response["max_input_bytes"],
+                "max_output_bytes": self.lease_response["max_output_bytes"],
+            }),
+        )?;
+        self.announced = Some((version, name));
+        Ok(())
+    }
+
+    fn maybe_invite(&mut self, output: &Output, shutdown: &Shutdown) -> Result<()> {
+        if self.invited || shutdown.draining() || shutdown.interrupted() {
+            return Ok(());
+        }
+        let Some(email) = self.invite else {
+            return Ok(());
+        };
+        self.invited = true;
+        let handoff = access::invite_interruptible(
+            self.session,
+            self.project,
+            self.share,
+            email,
+            Some(shutdown.owner_io_stop()),
+        )
+        .and_then(|invited| output.emit("invited", invited));
+        if let Err(error) = handoff
+            && !shutdown.draining()
+            && !shutdown.interrupted()
+        {
+            access::report_invitation_failure(output, error, self.share);
+        }
+        Ok(())
+    }
+
+    fn update_record(&mut self, record: VersionRecord) -> Result<()> {
+        save_version_record(self.home, &record)?;
+        self.records.insert(record.version_id.clone(), record);
+        Ok(())
+    }
+
+    fn prepare_candidate(
+        &mut self,
+        active_available: bool,
+        active_digest: Option<&str>,
+        name_override: Option<&str>,
+    ) -> Result<CandidateStatus> {
+        if self.home.stat("registration.json")?.is_some() {
+            let registration = self.home.json("registration.json")?;
+            let candidate = &registration["request"];
+            let digest = required_string(candidate, "digest")?;
+            if digest.len() != 64 || !local::lower_hex(digest) {
+                cleanup_pending_files(self.home)?;
+                return Ok(CandidateStatus::Failed(Error::local(
+                    "The saved candidate digest is invalid",
+                )));
+            }
+            if active_digest != Some(digest) {
+                let release = match Release::open(self.releases_dir, digest) {
+                    Ok(release) if release.candidate() == *candidate => Arc::new(release),
+                    Ok(_) => {
+                        cleanup_pending_files(self.home)?;
+                        return Ok(CandidateStatus::Failed(Error::local(
+                            "The pending staged release differs from its registration",
+                        )));
+                    }
+                    Err(error) => {
+                        cleanup_pending_files(self.home)?;
+                        return Ok(CandidateStatus::Failed(
+                        Error::new(
+                            1,
+                            "release_unavailable",
+                            "The pending staged release could not be verified. Restore it before retrying.",
+                        )
+                        .with_details(json!({
+                            "share": self.share,
+                            "digest": digest,
+                            "cause": error.code,
+                        })),
+                    ));
+                    }
+                };
+                let key = required_id(&registration, "idempotency_key")?.to_owned();
+                let published = confirm_registration(self.session, self.share, candidate, &key)?;
+                let version_id = required_id(&published, "version_id")?.to_owned();
+                let trial_id = published["trial_id"].as_str().map(str::to_owned);
+                let mut record = self
+                    .records
+                    .get(&version_id)
+                    .cloned()
+                    .unwrap_or(VersionRecord {
+                        version_id: version_id.clone(),
+                        digest: digest.to_owned(),
+                        candidate: candidate.clone(),
+                        registration_key: key.clone(),
+                        published: false,
+                        staged: true,
+                    });
+                record.digest = digest.to_owned();
+                record.candidate = candidate.clone();
+                record.registration_key = key;
+                record.staged = true;
+                if self.active_version.as_deref() == Some(version_id.as_str()) {
+                    record.published = true;
+                    self.update_record(record)?;
+                    self.insert_release(&version_id, release)?;
+                    save_release(self.home, &version_id, digest)?;
+                    let _ = self.home.remove_file("activation.json");
+                    let _ = self.home.remove_file("publication-attempt.json");
+                    return Ok(CandidateStatus::NoChange);
+                }
+                match attempt_expectations(self.home)? {
+                    Some((version, sequence))
+                        if version.as_deref() != self.active_version.as_deref()
+                            || sequence != self.sequence =>
+                    {
+                        cleanup_pending_files(self.home)?;
+                        return Ok(CandidateStatus::Failed(Error::new(
+                            1,
+                            "version_changed",
+                            "The publication changed before activation",
+                        )));
+                    }
+                    Some(_) => {}
+                    None => save_attempt_expectations(
+                        self.home,
+                        self.active_version.as_deref(),
+                        self.sequence,
+                    )?,
+                }
+                if self.home.stat("activation.json")?.is_some() {
+                    let previous = self.home.json("activation.json")?;
+                    if previous["version_id"] == version_id {
+                        // The previous process's lease is fenced. The publication pair
+                        // still matches, so a fresh activation may be attempted under
+                        // this session after the candidate's trial is again confirmed.
+                        self.home.remove_file("activation.json")?;
+                    }
+                }
+                self.update_record(record.clone())?;
+                self.insert_release(&version_id, Arc::clone(&release))?;
+                let desired_name = match name_override {
+                    Some(name) => name.to_owned(),
+                    None => match &self.active_name {
+                        Some(name) => name.clone(),
+                        None => release.name()?.to_owned(),
+                    },
+                };
+                if candidate["smoke_test"] != true {
+                    self.pending = Some(PendingCandidate {
+                        record,
+                        release,
+                        expected_version_id: self.active_version.clone(),
+                        expected_activation_seq: self.sequence,
+                        desired_name,
+                        trial_id: None,
+                        attestation: Some(Value::Null),
+                    });
+                    return Ok(CandidateStatus::Pending);
+                }
+                let Some(trial_id) = trial_id else {
+                    cleanup_pending_files(self.home)?;
+                    return Ok(CandidateStatus::Failed(Error::local(
+                        "A required smoke trial has no reserved trial identity",
+                    )));
+                };
+                match inspect_local_trial(self.home, &trial_id, digest)? {
+                    LocalTrial::Passed(proof) => {
+                        self.pending = Some(PendingCandidate {
+                            record,
+                            release,
+                            expected_version_id: self.active_version.clone(),
+                            expected_activation_seq: self.sequence,
+                            desired_name,
+                            trial_id: Some(trial_id),
+                            attestation: Some(proof),
+                        });
+                        return Ok(CandidateStatus::Pending);
+                    }
+                    LocalTrial::Missing | LocalTrial::Running => {
+                        self.pending = Some(PendingCandidate {
+                            record,
+                            release,
+                            expected_version_id: self.active_version.clone(),
+                            expected_activation_seq: self.sequence,
+                            desired_name,
+                            trial_id: Some(trial_id),
+                            attestation: None,
+                        });
+                        return Ok(CandidateStatus::Pending);
+                    }
+                    LocalTrial::Failed => {
+                        cleanup_pending_files(self.home)?;
+                    }
+                    LocalTrial::Unknown => {
+                        cleanup_pending_files(self.home)?;
+                        return Ok(CandidateStatus::Failed(Error::new(
+                            1,
+                            "trial_unknown",
+                            "The previous smoke trial launch is uncertain; restore or investigate it before retrying.",
+                        )));
+                    }
+                }
+            }
+        }
+
+        save_attempt_expectations(self.home, self.active_version.as_deref(), self.sequence)?;
+        let release = match publication::stage(self.project, self.releases_dir) {
+            Ok(release) => release,
+            Err(error) => {
+                let _ = self.home.remove_file("publication-attempt.json");
+                return Ok(CandidateStatus::Failed(error));
+            }
+        };
+        if active_digest == Some(release.digest.as_str()) {
+            let _ = self.home.remove_file("publication-attempt.json");
+            return Ok(CandidateStatus::NoChange);
+        }
+        let key = local::unique();
+        let (record, trial_id) = register_candidate(
+            self.session,
+            self.home,
+            self.share,
+            &mut self.records,
+            &release,
+            &key,
+        )?;
+        if self.active_version.as_deref() == Some(record.version_id.as_str()) {
+            cleanup_pending_files(self.home)?;
+            return Ok(CandidateStatus::NoChange);
+        }
+        let release = Arc::new(release);
+        self.insert_release(&record.version_id, Arc::clone(&release))?;
+        let desired_name = match name_override {
+            Some(name) => name.to_owned(),
+            None => match &self.active_name {
+                Some(name) => name.clone(),
+                None => release.name()?.to_owned(),
+            },
+        };
+        let mut pending = PendingCandidate {
+            record,
+            release,
+            expected_version_id: self.active_version.clone(),
+            expected_activation_seq: self.sequence,
+            desired_name,
+            trial_id: trial_id.clone(),
+            attestation: None,
+        };
+        if pending.record.candidate["smoke_test"] == true {
+            let Some(trial_id) = trial_id else {
+                cleanup_pending_files(self.home)?;
+                return Ok(CandidateStatus::Failed(Error::local(
+                    "A required smoke trial has no reserved trial identity",
+                )));
+            };
+            match inspect_local_trial(self.home, &trial_id, &pending.record.digest)? {
+                LocalTrial::Passed(proof) => pending.attestation = Some(proof),
+                LocalTrial::Missing | LocalTrial::Running => {}
+                LocalTrial::Failed | LocalTrial::Unknown => {
+                    cleanup_pending_files(self.home)?;
+                    return Ok(CandidateStatus::Failed(Error::new(
+                        1,
+                        "trial_unknown",
+                        "The newly registered smoke trial has invalid saved evidence",
+                    )));
+                }
+            }
+        } else {
+            pending.attestation = Some(Value::Null);
+        }
+        self.pending = Some(pending);
+        let _ = active_available;
+        Ok(CandidateStatus::Pending)
+    }
+
+    fn prepare_name_change(&mut self, new_name: &str) -> Result<bool> {
+        let Some(active) = self.active_version.clone() else {
+            return Ok(false);
+        };
+        if self.active_name.as_deref() == Some(new_name) {
+            return Ok(false);
+        }
+        let Some(record) = self.records.get(&active).cloned() else {
+            return Err(Error::local(
+                "The active version has no saved publication record",
+            ));
+        };
+        let release = self.release(&active)?;
+        let (trial_id, attestation) = if record.candidate["smoke_test"] == true {
+            let (candidate, key) = if self.home.stat("registration.json")?.is_some() {
+                let registration = self.home.json("registration.json")?;
+                let candidate = &registration["request"];
+                if candidate != &record.candidate {
+                    return Err(Error::local(
+                        "The active registration differs from the staged release",
+                    ));
+                }
+                (
+                    candidate.clone(),
+                    required_id(&registration, "idempotency_key")?.to_owned(),
+                )
+            } else {
+                (record.candidate.clone(), record.registration_key.clone())
+            };
+            let published = confirm_registration(self.session, self.share, &candidate, &key)?;
+            if published["version_id"] != active {
+                return Err(Error::new(
+                    1,
+                    "version_changed",
+                    "The publication changed before activation",
+                ));
+            }
+            let id = published["trial_id"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    Error::new(
+                        1,
+                        "trial_required",
+                        "The active smoke trial identity is unavailable",
+                    )
+                })?;
+            let proof = match inspect_local_trial(self.home, &id, &record.digest)? {
+                LocalTrial::Passed(proof) => proof,
+                _ => {
+                    return Err(Error::new(
+                        1,
+                        "trial_required",
+                        "The active smoke trial proof is unavailable for reactivation",
+                    ));
+                }
+            };
+            (Some(id), Some(proof))
+        } else {
+            (None, Some(Value::Null))
+        };
+        self.pending = Some(PendingCandidate {
+            record,
+            release,
+            expected_version_id: Some(active),
+            expected_activation_seq: self.sequence,
+            desired_name: new_name.to_owned(),
+            trial_id,
+            attestation,
+        });
+        Ok(true)
+    }
+
+    fn activate_pending(
+        &mut self,
+        worker: &Worker,
+        shutdown: &Shutdown,
+        output: &Output,
+    ) -> Result<bool> {
+        let Some(candidate) = self.pending.clone() else {
+            return Ok(false);
+        };
+        let Some(attestation) = candidate.attestation.clone() else {
+            return Ok(false);
+        };
+        if shutdown.draining() {
+            return Ok(false);
+        }
+        let first_publication = self.active_version.is_none();
+        if first_publication
+            && !self.lease_ready
+            && let Err(error) = self.set_lease_ready(worker, &[])
+        {
+            let _ = cleanup_pending_files(self.home);
+            self.pending = None;
+            return Err(error);
+        }
+        let replacement = self.active_version.is_some() && !self.lease_ready;
+        let mut activation = json!({
+            "expected_version_id": candidate.expected_version_id,
+            "expected_activation_seq": candidate.expected_activation_seq,
+            "worker_id": self.worker_id,
+            "lease_id": worker.lease,
+            "name": candidate.desired_name,
+            "trial": attestation,
+        });
+        if replacement {
+            activation["open_admission"] = json!(true);
+        }
+        let (key, saved) =
+            save_pending_activation(self.home, &candidate.record.version_id, &activation)?;
+        let endpoint = format!(
+            "/shares/{}/versions/{}/activate",
+            self.share, candidate.record.version_id
+        );
+        let send = |key: &str, body: &Value| -> Result<Value> {
+            self.session
+                .request(Method::POST, &endpoint)
+                .key(key)
+                .value(body)?
+                .interruptible(shutdown.owner_io_stop())
+                .transfer_json(&[200])
+        };
+        let mut outcome = send(&key, &activation);
+        if outcome.as_ref().is_err_and(|error| error.retryable())
+            && !shutdown.interrupted()
+            && worker.validity().is_ok()
+        {
+            outcome = send(&key, &activation);
+        }
+        let description = match outcome {
+            Ok(description) => description,
+            Err(error) if shutdown.interrupted() || error.code == "interrupted" => {
+                return Err(error);
+            }
+            Err(error) if error.code == "stale_lease" || worker.validity().is_err() => {
+                let current = access::describe_interruptible(
+                    self.session,
+                    self.share,
+                    shutdown.owner_io_stop(),
+                )?;
+                if current["share"] == self.share
+                    && current["version_id"] == candidate.record.version_id
+                    && current["name"] == candidate.desired_name
+                {
+                    current
+                } else {
+                    return Err(error);
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "version_changed" | "share_offline" | "invalid_transition" | "trial_required"
+                ) =>
+            {
+                let _ = cleanup_pending_files(self.home);
+                self.pending = None;
+                if first_publication {
+                    return Err(error);
+                }
+                report_candidate_error(output, error, self.share)?;
+                return Ok(false);
+            }
+            Err(error) => match access::describe_interruptible(
+                self.session,
+                self.share,
+                shutdown.owner_io_stop(),
+            ) {
+                Ok(current)
+                    if current["share"] == self.share
+                        && current["version_id"] == candidate.record.version_id
+                        && current["name"] == candidate.desired_name =>
+                {
+                    current
+                }
+                _ => return Err(error),
+            },
+        };
+        if description["share"] != self.share
+            || description["version_id"] != candidate.record.version_id
+            || description["online"] != true
+        {
+            return Err(Error::local(
+                "The expected release did not become available",
+            ));
+        }
+        let version = candidate.record.version_id.clone();
+        let name = required_string(&description, "name")?.to_owned();
+        let next_sequence = candidate.expected_activation_seq + 1;
+        self.active_version = Some(version.clone());
+        self.active_name = Some(name);
+        self.sequence = next_sequence;
+        let mut record = candidate.record;
+        record.published = true;
+        record.staged = true;
+        self.update_record(record)?;
+        self.insert_release(&version, Arc::clone(&candidate.release))?;
+        save_release(self.home, &version, &candidate.release.digest)?;
+        if replacement {
+            self.claimable = BTreeSet::from([version.clone()]);
+        } else {
+            self.claimable.insert(version.clone());
+        }
+        self.lease_ready = true;
+        self.lease_response["ready"] = json!(true);
+        self.lease_response["ready_versions"] = json!(self.sorted_claimable());
+        let mut archived = saved;
+        archived["response"] = description;
+        self.home
+            .ensure("activations")?
+            .write_json(&format!("{version}-{next_sequence}.json"), &archived)?;
+        let _ = self.home.remove_file("activation.json");
+        let _ = self.home.remove_file("publication-attempt.json");
+        self.pending = None;
+        shutdown.serving()?;
+        self.emit_ready(output)?;
+        self.maybe_invite(output, shutdown)?;
+        Ok(true)
+    }
+
+    fn maintain(
+        &mut self,
+        worker: &Worker,
+        shutdown: &Shutdown,
+        output: &Output,
+        task_versions: &BTreeSet<String>,
+    ) -> Result<()> {
+        let _ = cleanup_release_copies(self.home);
+        let records: Vec<VersionRecord> = self.records.values().cloned().collect();
+        for record in records {
+            if !record.published || !record.staged {
+                continue;
+            }
+            let present = self
+                .releases
+                .lock()
+                .map_err(|_| Error::local("Could not read the staged releases"))?
+                .contains_key(&record.version_id);
+            if !present
+                && let Ok(release) = Release::open(self.releases_dir, &record.digest)
+                && release.candidate() == record.candidate
+            {
+                self.insert_release(&record.version_id, Arc::new(release))?;
+            }
+        }
+
+        if let Some(active) = self.active_version.clone()
+            && !self.lease_ready
+            && self
+                .releases
+                .lock()
+                .map_err(|_| Error::local("Could not read the staged releases"))?
+                .contains_key(&active)
+        {
+            match self.set_lease_ready(worker, std::slice::from_ref(&active)) {
+                Ok(_) => {
+                    shutdown.serving()?;
+                    self.emit_ready(output)?;
+                    if self.pending.is_none() {
+                        self.maybe_invite(output, shutdown)?;
+                    }
+                }
+                Err(error) if error.retryable() => {}
+                Err(error) if error.http_status == Some(404) => {
+                    return Err(Error::local("The active version is not published"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        if self.lease_ready {
+            let active = self.active_version.clone();
+            let extras: Vec<String> = {
+                let releases = self
+                    .releases
+                    .lock()
+                    .map_err(|_| Error::local("Could not read the staged releases"))?;
+                self.records
+                    .values()
+                    .filter(|record| {
+                        record.published
+                            && record.staged
+                            && !self.claimable.contains(&record.version_id)
+                            && releases.contains_key(&record.version_id)
+                    })
+                    .map(|record| record.version_id.clone())
+                    .collect()
+            };
+            for version in extras {
+                let mut next = self.claimable.clone();
+                next.insert(version.clone());
+                if let Some(active) = &active {
+                    next.insert(active.clone());
+                }
+                let versions: Vec<_> = next.into_iter().collect();
+                match self.set_lease_ready(worker, &versions) {
+                    Ok(_) => {}
+                    Err(error) if error.http_status == Some(404) => {
+                        if let Some(record) = self.records.get_mut(&version) {
+                            record.published = false;
+                            save_version_record(self.home, record)?;
+                        }
+                        self.releases
+                            .lock()
+                            .map_err(|_| Error::local("Could not update the staged releases"))?
+                            .remove(&version);
+                    }
+                    Err(error) if error.retryable() => break,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        if shutdown.draining() {
+            return Ok(());
+        }
+        let mut in_use: BTreeSet<String> = task_versions.clone();
+        if let Some(active) = &self.active_version {
+            in_use.insert(active.clone());
+        }
+        if let Some(pending) = &self.pending {
+            in_use.insert(pending.record.version_id.clone());
+        }
+        let candidates: Vec<VersionRecord> = self
+            .records
+            .values()
+            .filter(|record| {
+                record.published && record.staged && !in_use.contains(&record.version_id)
+            })
+            .cloned()
+            .collect();
+        for record in candidates {
+            if !self
+                .releases
+                .lock()
+                .map_err(|_| Error::local("Could not read the staged releases"))?
+                .contains_key(&record.version_id)
+            {
+                continue;
+            }
+            let path = format!("/worker/versions/{}/reclamation", record.version_id);
+            let decision = match worker.request(Method::GET, &path)?.json(&[200]) {
+                Ok(decision) => decision,
+                Err(error) if error.retryable() => break,
+                Err(error) if error.http_status == Some(404) => continue,
+                Err(error) => return Err(error),
+            };
+            if decision["version_id"].as_str() != Some(record.version_id.as_str())
+                || decision["digest"].as_str() != Some(record.digest.as_str())
+                || decision["lease_id"].as_str() != Some(worker.lease.as_str())
+            {
+                return Err(Error::local(
+                    "The reclamation decision does not match its request",
+                ));
+            }
+            if decision["reclaimable"] != true {
+                continue;
+            }
+            if self.claimable.contains(&record.version_id) {
+                let mut next = self.claimable.clone();
+                next.remove(&record.version_id);
+                let versions: Vec<_> = next.into_iter().collect();
+                if self.lease_ready && self.set_lease_ready(worker, &versions).is_err() {
+                    continue;
+                }
+            }
+            if self.releases_dir.stat(&record.digest)?.is_none() {
+                self.releases
+                    .lock()
+                    .map_err(|_| Error::local("Could not update the staged releases"))?
+                    .remove(&record.version_id);
+                let mut updated = record;
+                updated.staged = false;
+                self.update_record(updated)?;
+                continue;
+            }
+            let cleanup_name = format!("{}.{}", record.digest, local::unique());
+            self.releases_dir
+                .rename(&record.digest, self.cleanup_dir, &cleanup_name)?;
+            self.releases
+                .lock()
+                .map_err(|_| Error::local("Could not update the staged releases"))?
+                .remove(&record.version_id);
+            let mut updated = record;
+            updated.staged = false;
+            self.update_record(updated)?;
+            if let Ok(detached) = self.cleanup_dir.child(&cleanup_name) {
+                let _ = self.cleanup_dir.discard_tree(&cleanup_name, &detached);
+            }
+            break;
+        }
+        Ok(())
+    }
+}
+
+fn run_lifecycle(
+    ctx: LifecycleContext<'_>,
+    active: Option<String>,
+    sequence: u64,
+    lease_response: Value,
+    max_parallel: usize,
+    name: Option<&str>,
+    invite: Option<&str>,
+) -> Result<()> {
+    let LifecycleContext {
+        session,
+        project,
+        home,
+        releases_dir,
+        cleanup_dir,
+        runs,
+        share,
+        worker_id,
+        worker,
+        authority,
+        interrupted,
+        shutdown,
+        output,
+    } = ctx;
+    shutdown.check()?;
+    let queued = recover(worker, runs)?;
+    cleanup_release_copies(home)?;
+    let mut records = load_version_records(home)?;
+    let release_map: Arc<Mutex<BTreeMap<String, Arc<Release>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+
+    let mut active_available = false;
+    let mut active_digest: Option<String> = None;
+    let mut active_error: Option<Error> = None;
+    if let Some(version) = active.as_deref() {
+        let saved_active = if home.stat("active.json")?.is_some() {
+            Some(home.json("active.json")?)
+        } else {
+            None
+        };
+        if saved_active
+            .as_ref()
+            .is_some_and(|saved| saved["version_id"] != version)
+        {
+            active_error = Some(release_unavailable_error(
+                share,
+                version,
+                "active_binding_mismatch",
+            ));
+        }
+        if let Some(record) = records.get(version).cloned() {
+            active_digest = Some(record.digest.clone());
+            if active_error.is_none()
+                && saved_active
+                    .as_ref()
+                    .is_some_and(|saved| saved["digest"] != record.digest)
+            {
+                active_error = Some(release_unavailable_error(
+                    share,
+                    version,
+                    "active_digest_mismatch",
+                ));
+            }
+            if active_error.is_none() {
+                match Release::open(releases_dir, &record.digest) {
+                    Ok(release) if release.candidate() == record.candidate => {
+                        active_available = true;
+                        release_map
+                            .lock()
+                            .map_err(|_| Error::local("Could not update the staged releases"))?
+                            .insert(version.to_owned(), Arc::new(release));
+                        if !record.published {
+                            let mut updated = record;
+                            updated.published = true;
+                            save_version_record(home, &updated)?;
+                            records.insert(version.to_owned(), updated);
+                        }
+                        if saved_active.is_none()
+                            && let Some(digest) = active_digest.as_deref()
+                        {
+                            save_release(home, version, digest)?;
+                        }
+                    }
+                    Ok(_) => {
+                        active_error = Some(release_unavailable_error(
+                            share,
+                            version,
+                            "release_contract_mismatch",
+                        ));
+                    }
+                    Err(error) => {
+                        active_error = Some(release_unavailable_error(share, version, &error.code));
+                    }
+                }
+            }
+        } else {
+            match resume_release(session, home, releases_dir, share, version) {
+                Ok((release, _trial)) => {
+                    let key = if home.stat("registration.json")?.is_some() {
+                        required_id(&home.json("registration.json")?, "idempotency_key")?.to_owned()
+                    } else {
+                        local::unique()
+                    };
+                    let record = VersionRecord {
+                        version_id: version.to_owned(),
+                        digest: release.digest.clone(),
+                        candidate: release.candidate(),
+                        registration_key: key,
+                        published: true,
+                        staged: true,
+                    };
+                    save_version_record(home, &record)?;
+                    records.insert(version.to_owned(), record);
+                    active_digest = Some(release.digest.clone());
+                    active_available = true;
+                    release_map
+                        .lock()
+                        .map_err(|_| Error::local("Could not update the staged releases"))?
+                        .insert(version.to_owned(), Arc::new(release));
+                    if let Some(digest) = active_digest.as_deref() {
+                        save_release(home, version, digest)?;
+                    }
+                }
+                Err(error) => {
+                    active_digest = saved_active.as_ref().and_then(|saved| {
+                        (saved["version_id"] == version)
+                            .then(|| saved["digest"].as_str().map(str::to_owned))
+                            .flatten()
+                    });
+                    active_error = Some(release_unavailable_error(share, version, &error.code));
+                }
+            }
+        }
+    }
+
+    let known: Vec<VersionRecord> = records.values().cloned().collect();
+    for record in known {
+        if !record.published || !record.staged {
+            continue;
+        }
+        let present = release_map
+            .lock()
+            .map_err(|_| Error::local("Could not read the staged releases"))?
+            .contains_key(&record.version_id);
+        if !present
+            && let Ok(release) = Release::open(releases_dir, &record.digest)
+            && release.candidate() == record.candidate
+        {
+            release_map
+                .lock()
+                .map_err(|_| Error::local("Could not update the staged releases"))?
+                .insert(record.version_id, Arc::new(release));
+        }
+    }
+
+    let active_name = if let Some(version) = active.as_deref() {
+        let description = access::describe_interruptible(session, share, shutdown.owner_io_stop())?;
+        if description["version_id"] != version {
+            return Err(Error::new(
+                1,
+                "version_changed",
+                "The publication changed before activation",
+            ));
+        }
+        Some(required_string(&description, "name")?.to_owned())
+    } else {
+        None
+    };
+
+    let mut state = ServeState {
+        session,
+        project,
+        home,
+        releases_dir,
+        cleanup_dir,
+        share,
+        worker_id,
+        records,
+        releases: Arc::clone(&release_map),
+        claimable: BTreeSet::new(),
+        active_version: active.clone(),
+        active_name,
+        sequence,
+        pending: None,
+        trial: None,
+        lease_ready: false,
+        lease_response,
+        invite,
+        invited: false,
+        announced: None,
+        next_maintenance: Instant::now() + Duration::from_secs(1),
+    };
+    let candidate_status =
+        state.prepare_candidate(active_available, active_digest.as_deref(), name)?;
+
+    if active.is_none() {
+        match candidate_status {
+            CandidateStatus::Pending => {}
+            CandidateStatus::Failed(error) => return Err(error),
+            CandidateStatus::NoChange => {
+                return Err(Error::local("No publication candidate is available"));
+            }
+        }
+    } else if active_available {
+        if let CandidateStatus::Failed(error) = candidate_status {
+            report_candidate_error(output, error, share)?;
+            state.pending = None;
+        }
+        if state.pending.is_none()
+            && let Some(new_name) = name
+            && let Err(error) = state.prepare_name_change(new_name)
+        {
+            report_candidate_error(output, error, share)?;
+        }
+        let immediate_same_version = state.pending.as_ref().is_some_and(|pending| {
+            pending.attestation.is_some()
+                && state.active_version.as_deref() == Some(pending.record.version_id.as_str())
+        });
+        let present: BTreeSet<String> = state
+            .releases
+            .lock()
+            .map_err(|_| Error::local("Could not read the staged releases"))?
+            .keys()
+            .cloned()
+            .collect();
+        let mut wanted = BTreeSet::new();
+        if let Some(version) = &state.active_version {
+            wanted.insert(version.clone());
+        }
+        for record in state.records.values() {
+            if record.published && present.contains(&record.version_id) {
+                wanted.insert(record.version_id.clone());
+            }
+        }
+        let wanted: Vec<_> = wanted.into_iter().collect();
+        match state.set_lease_ready(worker, &wanted) {
+            Ok(_) => {}
+            Err(error) if error.http_status == Some(404) => {
+                let active = state
+                    .active_version
+                    .clone()
+                    .ok_or_else(|| Error::local("The active version is unavailable"))?;
+                state.set_lease_ready(worker, &[active])?;
+            }
+            Err(error) => return Err(error),
+        }
+        if !immediate_same_version {
+            shutdown.serving()?;
+            state.emit_ready(output)?;
+            if state.pending.is_none() {
+                state.maybe_invite(output, shutdown)?;
+            }
+        }
+    } else {
+        match candidate_status {
+            CandidateStatus::Pending => {
+                let error = active_error.unwrap_or_else(|| {
+                    release_unavailable_error(
+                        share,
+                        active.as_deref().unwrap_or("unknown"),
+                        "active_release_unavailable",
+                    )
+                });
+                report_candidate_error(output, error, share)?;
+            }
+            CandidateStatus::NoChange | CandidateStatus::Failed(_) => {
+                return Err(active_error.unwrap_or_else(|| {
+                    release_unavailable_error(
+                        share,
+                        active.as_deref().unwrap_or("unknown"),
+                        "active_release_unavailable",
+                    )
+                }));
+            }
+        }
+    }
+
+    let context = ExecutionContext {
+        worker,
+        runs,
+        releases: Arc::clone(&state.releases),
+        share,
+        interrupted: Arc::clone(&interrupted),
+        authority: Arc::clone(&authority),
+    };
+    context.run_jobs(home, queued, max_parallel, shutdown, output, &mut state)
+}
+
 pub fn serve(
     session: &Session,
     project: &Dir,
@@ -70,8 +1378,10 @@ pub fn serve(
     let (binding, home) = prepare_binding(session, &project_meta)?;
     let _worker_lock = home.lock("worker.lock")?;
     let max_parallel = parallel_limit(&home, limits.parallel)?;
-    let releases = home.ensure("releases")?;
+    let releases_dir = home.ensure("releases")?;
     let runs = home.ensure("runs")?;
+    let cleanup_dir = home.ensure("release-cleanup")?;
+    cleanup_release_copies(&home)?;
     let share = required_string(&binding, "share")?;
     let worker_id = required_id(&binding, "worker_id")?;
     let share_path = format!("/shares/{share}");
@@ -86,28 +1396,13 @@ pub fn serve(
     let sequence = required_number(&reserved, "activation_seq")?;
     let active = match reserved.get("active_version_id") {
         Some(Value::Null) => None,
-        Some(Value::String(version)) if local::uuid(version) => Some(version.as_str()),
+        Some(Value::String(version)) if local::uuid(version) => Some(version.clone()),
         _ => {
             return Err(Error::local(
                 "The service returned an invalid active version",
             ));
         }
     };
-    let (release, version, trial_id) = if let Some(version) = active {
-        let (release, trial_id) = resume_release(session, &home, &releases, share, version).map_err(|error| {
-            Error::new(1, "release_unavailable", "The active staged release could not be verified. Restore the exact release before restarting.")
-                .with_details(json!({"share": share, "version_id": version, "cause": error.code}))
-        })?;
-        (release, version.to_owned(), trial_id)
-    } else {
-        let (release, published) =
-            pending_release(session, &home, project, &releases, share, sequence)?;
-        let version = required_id(&published, "version_id")?.to_owned();
-        let trial_id = published["trial_id"].as_str().map(str::to_owned);
-        save_release(&home, &version, &release.digest)?;
-        (release, version, trial_id)
-    };
-    let version = version.as_str();
     shutdown.check()?;
     let authority = Arc::new(AtomicBool::new(true));
     let worker = Worker::issue(
@@ -128,9 +1423,13 @@ pub fn serve(
         lease["max_output_bytes"] = json!(limit);
     }
     home.write_json("lease.json", &lease)?;
+    let mut lease_response = Value::Null;
     for attempt in 0.. {
         match worker.renew(&lease) {
-            Ok(_) => break,
+            Ok(response) => {
+                lease_response = response;
+                break;
+            }
             Err(error) if error.retryable() && attempt < 2 => {
                 thread::sleep(Duration::from_millis(200))
             }
@@ -138,158 +1437,29 @@ pub fn serve(
         }
     }
     let maintenance = worker.maintain();
-    let result = (|| {
-        shutdown.check()?;
-        let queued = recover(&worker, &runs)?;
-        let trial = if let Some(id) = trial_id.as_deref() {
-            if active.is_none()
-                && (!queued.resumable.is_empty()
-                    || !queued.unsettled.is_empty()
-                    || queued.expired_unsettled.is_some())
-            {
-                return Err(Error::local(
-                    "A smoke trial cannot take a slot while assigned work remains",
-                ));
-            }
-            smoke_trial(
-                &home,
-                &release,
-                id,
-                active.is_some(),
-                &worker,
-                &authority,
-                &shutdown,
-            )?
-        } else {
-            Value::Null
-        };
-        let advertised = if active.is_none() {
-            json!([])
-        } else {
-            json!([version])
-        };
-        shutdown.check()?;
-        let serving = worker.renew(
-            &json!({"lease_id": worker.lease, "ready": true, "ready_versions": advertised}),
-        )?;
-        shutdown.check()?;
-        if serving["ready"] != true || serving["ready_versions"] != advertised {
-            return Err(Error::local(
-                "The service did not make the staged release claimable",
-            ));
-        }
-        let run_jobs = |queued| {
-            let context = ExecutionContext {
-                worker: &worker,
-                runs: &runs,
-                release: &release,
-                share,
-                version,
-                interrupted,
-                authority: &authority,
-            };
-            context.run_jobs(&home, queued, max_parallel, &shutdown, output)
-        };
-        let describe = || access::describe_interruptible(session, share, shutdown.owner_io_stop());
-        let current = if active.is_some() {
-            shutdown.serving()?;
-            match describe() {
-                Ok(description) => Some(description),
-                Err(_) if shutdown.draining() => return run_jobs(queued),
-                Err(error) => return Err(error),
-            }
-        } else {
-            None
-        };
-        let desired_name = match name {
-            Some(name) => name,
-            None => release.name()?,
-        };
-        let mut activation_confirmed = true;
-        let description = match current {
-            Some(current)
-                if name.is_none() || current["name"] == desired_name || shutdown.draining() =>
-            {
-                current
-            }
-            previous => {
-                let activation = json!({"expected_version_id": active, "expected_activation_seq": sequence,
-                    "worker_id": worker_id, "lease_id": worker.lease, "name": desired_name, "trial": trial});
-                let key = saved_key(&home, "activation.json", &activation)?;
-                let request = session
-                    .request(
-                        Method::POST,
-                        &format!("{share_path}/versions/{version}/activate"),
-                    )
-                    .key(&key)
-                    .value(&activation)?;
-                shutdown.check()?;
-                if let Some(current) = previous.as_ref().filter(|_| shutdown.draining()) {
-                    current.clone()
-                } else {
-                    match (
-                        request
-                            .interruptible(shutdown.owner_io_stop())
-                            .transfer_json(&[200]),
-                        previous,
-                    ) {
-                        (Ok(description), _) => description,
-                        (Err(_), Some(_)) if shutdown.draining() => return run_jobs(queued),
-                        (Err(error), Some(_)) if worker.validity().is_ok() => {
-                            let current = match describe() {
-                                Ok(description) => description,
-                                Err(_) if shutdown.draining() => return run_jobs(queued),
-                                Err(error) => return Err(error),
-                            };
-                            if current["name"] != activation["name"] {
-                                activation_confirmed = false;
-                                report_candidate_error(output, error, share)?;
-                            }
-                            current
-                        }
-                        (Err(error), _) => return Err(error),
-                    }
-                }
-            }
-        };
-        if description["version_id"] != version
-            || description["share"] != share
-            || description["online"] != true
-        {
-            return Err(Error::local(
-                "The expected release did not become available",
-            ));
-        }
-        shutdown.serving()?;
-        let name = required_string(&description, "name")?;
-        publication::label(name)?;
-        output.emit(
-            "ready",
-            json!({"share": share, "version_id": version, "name": name, "online": true,
-            "max_queued": serving["max_queued"], "max_input_bytes": serving["max_input_bytes"],
-            "max_output_bytes": serving["max_output_bytes"]}),
-        )?;
-        if activation_confirmed
-            && !shutdown.draining()
-            && let Some(email) = invite
-        {
-            let handoff = access::invite_interruptible(
-                session,
-                project,
-                share,
-                email,
-                Some(shutdown.owner_io_stop()),
-            )
-            .and_then(|invited| output.emit("invited", invited));
-            if let Err(error) = handoff
-                && !shutdown.draining()
-                && !shutdown.interrupted()
-            {
-                access::report_invitation_failure(output, error, share);
-            }
-        }
-        run_jobs(queued)
-    })();
+    let result = run_lifecycle(
+        LifecycleContext {
+            session,
+            project,
+            home: &home,
+            releases_dir: &releases_dir,
+            cleanup_dir: &cleanup_dir,
+            runs: &runs,
+            share,
+            worker_id,
+            worker: &worker,
+            authority: Arc::clone(&authority),
+            interrupted: Arc::clone(interrupted),
+            shutdown: &shutdown,
+            output,
+        },
+        active,
+        sequence,
+        lease_response,
+        max_parallel,
+        name,
+        invite,
+    );
 
     let drained = result.is_ok() && !shutdown.interrupted();
     let mut released = if drained {
@@ -452,70 +1622,6 @@ fn staged_registration(home: &Dir, releases: &Dir, version: &str) -> Result<(Rel
         ));
     }
     Ok((release, key.to_owned()))
-}
-
-fn pending_release(
-    session: &Session,
-    home: &Dir,
-    project: &Dir,
-    releases: &Dir,
-    share: &str,
-    sequence: u64,
-) -> Result<(Release, Value)> {
-    let expected = json!({"expected_version_id": null, "expected_activation_seq": sequence});
-    if home.stat("publication-attempt.json")?.is_none() {
-        home.write_json("publication-attempt.json", &expected)?;
-    }
-    if home.json("publication-attempt.json")? != expected {
-        return Err(Error::local(
-            "The pending publication's activation expectations changed",
-        ));
-    }
-    if home.stat("registration.json")?.is_some() {
-        let registration = home.json("registration.json")?;
-        let candidate = &registration["request"];
-        let key = required_id(&registration, "idempotency_key")?;
-        let published = confirm_registration(session, share, candidate, key)?;
-        let retry = published["trial_id"]
-            .as_str()
-            .map(|trial| -> Result<_> {
-                let trials = home.ensure("trials")?;
-                if trials.stat(trial)?.is_none() {
-                    return Ok(false);
-                }
-                let job = trials.child(trial)?;
-                if job.stat("trial.json")?.is_none() {
-                    return Ok(false);
-                }
-                let record = job.json("trial.json")?;
-                Ok(record["trial_id"] == trial
-                    && record["digest"] == candidate["digest"]
-                    && matches!(
-                        record["state"].as_str(),
-                        Some("failed" | "timed_out" | "interrupted")
-                    ))
-            })
-            .transpose()?
-            .unwrap_or(false);
-        if !retry {
-            let release = Release::open(releases, required_string(candidate, "digest")?)?;
-            if release.candidate() != *candidate {
-                return Err(Error::local(
-                    "The staged bytes differ from the pending candidate",
-                ));
-            }
-            return Ok((release, published));
-        }
-    }
-    let release = publication::stage(project, releases)?;
-    let candidate = release.candidate();
-    let key = local::unique();
-    home.write_json(
-        "registration.json",
-        &json!({"request": candidate, "idempotency_key": key}),
-    )?;
-    let published = confirm_registration(session, share, &candidate, &key)?;
-    Ok((release, published))
 }
 
 fn confirm_registration(
@@ -1228,6 +2334,7 @@ struct RunProgress {
 
 struct RunTask<'scope> {
     run_id: String,
+    version_id: String,
     assignment_id: String,
     delivery: UnlistedDelivery,
     progress: Arc<RunProgress>,
@@ -1285,11 +2392,10 @@ impl RunTask<'_> {
 struct ExecutionContext<'a> {
     worker: &'a Worker,
     runs: &'a Dir,
-    release: &'a Release,
+    releases: Arc<Mutex<BTreeMap<String, Arc<Release>>>>,
     share: &'a str,
-    version: &'a str,
-    interrupted: &'a AtomicBool,
-    authority: &'a AtomicBool,
+    interrupted: Arc<AtomicBool>,
+    authority: Arc<AtomicBool>,
 }
 
 impl ExecutionContext<'_> {
@@ -1300,12 +2406,23 @@ impl ExecutionContext<'_> {
         limit: usize,
         shutdown: &Shutdown,
         output: &Output,
+        state: &mut ServeState<'_>,
     ) -> Result<()> {
         thread::scope(|scope| {
             let start = |assignment: Value, source: ExecutionSource| -> Result<RunTask<'_>> {
                 let run_id = required_id(&assignment["run"], "run_id")?.to_owned();
+                let version_id = required_id(&assignment["run"], "version_id")?.to_owned();
                 let assignment_id = required_id(&assignment, "assignment_id")?.to_owned();
-                let job = self.journal(&assignment)?;
+                let release = self
+                    .releases
+                    .lock()
+                    .map_err(|_| Error::local("Could not read the staged releases"))?
+                    .get(&version_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::local("The assignment is pinned to an unavailable staged release")
+                    })?;
+                let job = self.journal(&assignment, &release)?;
                 if source == ExecutionSource::FreshClaim {
                     // A second claim can use a new key after the assignment is durable.
                     retire_claim(home)?;
@@ -1316,10 +2433,11 @@ impl ExecutionContext<'_> {
                 });
                 let executing = Arc::clone(&progress);
                 let thread = thread::Builder::new().spawn_scoped(scope, move || {
-                    self.execute(&job, assignment, &executing, source)
+                    self.execute(&job, assignment, release, &executing, source)
                 })?;
                 Ok(RunTask {
                     run_id,
+                    version_id,
                     assignment_id,
                     delivery: UnlistedDelivery::Pending,
                     progress,
@@ -1348,24 +2466,28 @@ impl ExecutionContext<'_> {
                     }
                     self.worker.validity()?;
                     if shutdown.draining() && !draining {
-                        let mut delay = Duration::from_millis(250);
-                        loop {
-                            match self.worker.begin_drain() {
-                                Err(error) if error.retryable() => {
-                                    wait_to_retry(self.worker, &mut delay, &error, || false)?;
-                                }
-                                result => {
-                                    result?;
-                                    break;
+                        if state.lease_ready {
+                            let mut delay = Duration::from_millis(250);
+                            loop {
+                                match self.worker.begin_drain() {
+                                    Err(error) if error.retryable() => {
+                                        wait_to_retry(self.worker, &mut delay, &error, || false)?;
+                                    }
+                                    result => {
+                                        result?;
+                                        break;
+                                    }
                                 }
                             }
+                            shutdown.check()?;
+                            output.emit(
+                                "availability",
+                                json!({"share": self.share, "online": false}),
+                            )?;
+                        } else {
+                            queue_empty = true;
                         }
-                        shutdown.check()?;
                         draining = true;
-                        output.emit(
-                            "availability",
-                            json!({"share": self.share, "online": false}),
-                        )?;
                         if let Some(run_id) = &recovered.expired_unsettled {
                             return Err(expired_unsettled_drain(run_id));
                         }
@@ -1429,6 +2551,102 @@ impl ExecutionContext<'_> {
                         }
                     }
 
+                    if let Some(receiver) = state.trial.as_ref() {
+                        match receiver.try_recv() {
+                            Ok(result) => {
+                                state.trial = None;
+                                match result {
+                                    Ok(attestation) => {
+                                        if let Some(pending) = state.pending.as_mut() {
+                                            pending.attestation = Some(attestation);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        if shutdown.interrupted() || error.code == "interrupted" {
+                                            return Err(error);
+                                        }
+                                        let first = state.active_version.is_none();
+                                        state.pending = None;
+                                        if first {
+                                            return Err(error);
+                                        }
+                                        report_candidate_error(output, error, self.share)?;
+                                    }
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {}
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                return Err(Error::network());
+                            }
+                        }
+                    }
+
+                    if state
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.attestation.is_some())
+                    {
+                        let _ = state.activate_pending(self.worker, shutdown, output)?;
+                    }
+
+                    let occupied = unproven_slots.saturating_add(
+                        tasks
+                            .iter()
+                            .filter(|task| task.progress.occupied.load(Ordering::Acquire))
+                            .count(),
+                    );
+                    let mut trial_occupied = usize::from(state.trial.is_some());
+                    let mut trial_started = false;
+                    if !shutdown.draining()
+                        && state.trial.is_none()
+                        && state
+                            .pending
+                            .as_ref()
+                            .is_some_and(|pending| pending.attestation.is_none())
+                        && occupied < limit
+                    {
+                        let pending = state
+                            .pending
+                            .as_ref()
+                            .expect("trial candidate was checked above");
+                        let trial_id = pending.trial_id.clone().ok_or_else(|| {
+                            Error::local("A required smoke trial has no reserved identity")
+                        })?;
+                        let release = Arc::clone(&pending.release);
+                        let (send, receive) = mpsc::channel();
+                        let home_path = home.path.clone();
+                        let worker = self.worker.clone();
+                        let authority = Arc::clone(&self.authority);
+                        let interrupted = Arc::clone(&self.interrupted);
+                        state.trial = Some(receive);
+                        if thread::Builder::new()
+                            .spawn(move || {
+                                let result = run_smoke_trial_task(
+                                    home_path,
+                                    release,
+                                    trial_id,
+                                    Some(worker),
+                                    authority,
+                                    interrupted,
+                                );
+                                let _ = send.send(result);
+                            })
+                            .is_err()
+                        {
+                            state.trial = None;
+                            return Err(Error::local("Could not start the staged smoke trial"));
+                        }
+                        trial_occupied = 1;
+                        trial_started = true;
+                    }
+
+                    let task_versions: BTreeSet<String> =
+                        tasks.iter().map(|task| task.version_id.clone()).collect();
+                    if !shutdown.draining() && Instant::now() >= state.next_maintenance {
+                        state.next_maintenance = Instant::now() + Duration::from_secs(1);
+                        state.maintain(self.worker, shutdown, output, &task_versions)?;
+                    }
+
                     if draining && Instant::now() >= next_snapshot {
                         let snapshot = assignment_snapshot(self.worker, |assignment| {
                             if recovery_closed(assignment) && !delivered_assignment(assignment) {
@@ -1462,6 +2680,7 @@ impl ExecutionContext<'_> {
                                     && assignments.is_empty()
                                     && tasks.is_empty()
                                     && unconfirmed.is_empty()
+                                    && state.trial.is_none()
                                 {
                                     self.worker.transfer_authority().check()?;
                                     return Ok(());
@@ -1478,16 +2697,12 @@ impl ExecutionContext<'_> {
                         }
                     }
 
-                    let occupied = unproven_slots.saturating_add(
-                        tasks
-                            .iter()
-                            .filter(|task| task.progress.occupied.load(Ordering::Acquire))
-                            .count(),
-                    );
                     if !queue_empty
+                        && state.lease_ready
                         && in_flight.is_none()
-                        && occupied < limit
+                        && occupied.saturating_add(trial_occupied) < limit
                         && (!shutdown.draining() || draining)
+                        && !trial_started
                     {
                         if home.stat("claim.json")?.is_none() {
                             post_cutoff_poll = draining;
@@ -1511,14 +2726,15 @@ impl ExecutionContext<'_> {
         })
     }
 
-    fn journal(&self, original: &Value) -> Result<Dir> {
+    fn journal(&self, original: &Value, release: &Release) -> Result<Dir> {
         let run_id = required_id(&original["run"], "run_id")?;
+        let version_id = required_id(&original["run"], "version_id")?;
         let assignment_id = required_id(original, "assignment_id")?;
-        if original["digest"] != self.release.digest
-            || original["run"]["version_id"] != self.version
+        if original["digest"] != release.digest
+            || original["run"]["version_id"] != version_id
             || original["run"]["share"] != self.share
             || original["submission"]["share"] != self.share
-            || original["submission"]["version_id"] != self.version
+            || original["submission"]["version_id"] != version_id
         {
             return Err(Error::local(
                 "Assignment does not match the pinned executable and input contract",
@@ -1590,6 +2806,7 @@ impl ExecutionContext<'_> {
         &self,
         job: &Dir,
         original: Value,
+        release: Arc<Release>,
         progress: &RunProgress,
         source: ExecutionSource,
     ) -> Result<bool> {
@@ -1605,7 +2822,7 @@ impl ExecutionContext<'_> {
         thread::scope(|scope| {
             let logs =
                 scope.spawn(|| logging.publish(self.worker, job, &run_id, next_log, logs_closed));
-            let delivered = self.execute_run(job, original, progress, source, &logging);
+            let delivered = self.execute_run(job, original, release, progress, source, &logging);
             if !matches!(delivered, Ok(true)) {
                 logging.stop();
             }
@@ -1633,6 +2850,7 @@ impl ExecutionContext<'_> {
         &self,
         job: &Dir,
         original: Value,
+        release: Arc<Release>,
         progress: &RunProgress,
         source: ExecutionSource,
         logging: &log_spool::Delivery,
@@ -1671,7 +2889,7 @@ impl ExecutionContext<'_> {
                     "A new claim is not queued for its first launch",
                 ));
             }
-            if let Err(error) = self.release.revalidate() {
+            if let Err(error) = release.revalidate() {
                 if current["run"]["state"] == "queued"
                     && current["revision"] == 0
                     && current["run"]["started_at"].is_null()
@@ -1683,7 +2901,7 @@ impl ExecutionContext<'_> {
                 return Err(error);
             }
             let submitted = &current["submission"];
-            let declaration = &self.release.manifest["inputs"];
+            let declaration = &release.manifest["inputs"];
             let parameters =
                 crate::parameters::effective(&declaration["parameters"], &submitted["parameters"])
                     .map_err(|_| {
@@ -1736,7 +2954,7 @@ impl ExecutionContext<'_> {
                 result => result?,
             };
             let mut intent = json!({"schema_version": 1, "run_id": run_id, "assignment_id": assignment_id,
-                "digest": self.release.digest, "entrypoint": self.release.entrypoint, "state": "intent",
+                "digest": release.digest, "entrypoint": release.entrypoint, "state": "intent",
                 "input_identity_sha256": input_identity});
             let (fresh, checked) = if let Some(reconciled) = reconciled {
                 reconciled
@@ -1771,7 +2989,7 @@ impl ExecutionContext<'_> {
                 fcntl_setfl(&writer, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
                 launch
                     .arg0(SUPERVISOR)
-                    .args([job.path.as_os_str(), self.release.dir.path.as_os_str()])
+                    .args([job.path.as_os_str(), release.dir.path.as_os_str()])
                     .args(validity.local_arguments())
                     .process_group(0)
                     .env_clear()
@@ -1976,10 +3194,16 @@ impl ExecutionContext<'_> {
         // Confirmations can already be in flight while the receipt is still absent.
         progress.settling.store(true, Ordering::Release);
         logging.terminal(evidence["started_at"].is_string());
-        self.deliver(job, &endpoint, current)
+        self.deliver(job, &endpoint, current, &release)
     }
 
-    fn deliver(&self, job: &Dir, endpoint: &str, mut current: Value) -> Result<bool> {
+    fn deliver(
+        &self,
+        job: &Dir,
+        endpoint: &str,
+        mut current: Value,
+        release: &Release,
+    ) -> Result<bool> {
         let mut retry = false;
         let mut delay = Duration::from_millis(250);
         while self.authority.load(Ordering::Acquire) && !self.interrupted.load(Ordering::Acquire) {
@@ -1993,7 +3217,7 @@ impl ExecutionContext<'_> {
                 if recovery_closed(&current) {
                     return Err(Error::new(1, "recovery_closed", "Run recovery is closed"));
                 }
-                settle_result(self.worker, self.release, job, endpoint, &current)
+                settle_result(self.worker, release, job, endpoint, &current)
                     .map_err(result_delivery_error)
             })();
             match outcome {
@@ -2309,133 +3533,6 @@ impl TrialClock {
     }
 }
 
-fn smoke_trial(
-    home: &Dir,
-    release: &Release,
-    id: &str,
-    already_active: bool,
-    worker: &Worker,
-    authority: &AtomicBool,
-    shutdown: &Shutdown,
-) -> Result<Value> {
-    let attestation = json!({"trial_id": id, "digest": release.digest, "outcome": "passed"});
-    let job = home.ensure("trials")?.ensure(id)?;
-    let _lock = job.lock("trial.lock")?;
-    if saved_trial_pass(&job, id, &release.digest)? {
-        return Ok(attestation);
-    }
-    if already_active {
-        return Err(Error::local(
-            "The published staged release has no local passing smoke trial",
-        ));
-    }
-    release.revalidate()?;
-    let fixture = publication::smoke_fixture(&release.dir, &release.manifest)?
-        .ok_or_else(|| Error::local("A trial registration omitted its staged fixture"))?;
-    let fixture_inputs =
-        publication::file_tree(&fixture.inputs, &release.manifest["inputs"]["files"], true)?;
-    let names = fixture
-        .inputs
-        .names()?
-        .into_iter()
-        .filter(|name| name != "parameters.json")
-        .collect::<Vec<_>>();
-    prepare_execution(&job, &fixture.parameters, |inputs| {
-        fixture_inputs.freeze(&fixture.inputs, inputs, &names)?;
-        Ok(())
-    })?;
-    let tree = directory_at(&job, "execution")?;
-    let logs = directory_at(&tree, "logs")?;
-    logs.write_new("stdout", b"", PRIVATE)?;
-    logs.write_new("stderr", b"", PRIVATE)?;
-    let mut launch = local_program(release, &job, &tree, id)?;
-    launch
-        .program
-        .command
-        .stdout(logs.append_file("stdout")?)
-        .stderr(logs.append_file("stderr")?);
-    worker.validity()?.check()?;
-    if shutdown.interrupted() {
-        return Err(Error::new(
-            130,
-            "interrupted",
-            "Sharing was interrupted before the staged smoke trial",
-        ));
-    }
-    let clock = TrialClock::new(fixture.budget);
-    let started_at = clock
-        .started_at
-        .format(&Rfc3339)
-        .map_err(|_| Error::local("Invalid smoke start time"))?;
-    let deadline = clock
-        .deadline
-        .format(&Rfc3339)
-        .map_err(|_| Error::local("Invalid smoke deadline"))?;
-    let mut record = json!({"schema_version": 1, "trial_id": id, "digest": release.digest,
-        "workspace": tree.path, "started_at": started_at, "deadline": deadline, "state": "intent"});
-    job.write_json("trial.json", &record)?;
-    let check = || {
-        clock.check()?;
-        if shutdown.interrupted() {
-            return Err(Error::new(
-                130,
-                "interrupted",
-                "Sharing was interrupted during the staged smoke trial",
-            ));
-        }
-        if !authority.load(Ordering::Acquire) {
-            return Err(Error::local(
-                "The worker lost authority during the staged smoke trial",
-            ));
-        }
-        worker.validity()?.check()
-    };
-    let result = (|| {
-        check()?;
-        let mut child = launch.spawn()?;
-        wait_for_trial(&mut child, &check)?;
-        logs.data_file("stdout")?.sync_all()?;
-        logs.data_file("stderr")?.sync_all()?;
-        let outputs = directory_at(&tree, "outputs")?;
-        compare_smoke_outputs(
-            &fixture.expected,
-            &outputs,
-            &release.manifest["outputs"],
-            &check,
-        )?;
-        release.revalidate()?;
-        let finished_at = OffsetDateTime::now_utc();
-        check()?;
-        persist_trial_pass(&job, &mut record, finished_at, || {
-            // Certify only an already durable positive proof.
-            let confirmed_at = OffsetDateTime::now_utc();
-            clock.check_at(Instant::now(), confirmed_at)?;
-            check()?;
-            Ok(confirmed_at)
-        })
-    })();
-    if let Err(error) = &result {
-        let state = match error.code.as_str() {
-            "smoke_test_timeout" => "timed_out",
-            "interrupted" => "interrupted",
-            "trial_unknown" => "unknown",
-            _ => "failed",
-        };
-        record["state"] = json!(state);
-        record["finished_at"] = json!(local::now()?);
-        job.write_json("trial.json", &record)?;
-    }
-    result?;
-    if !saved_trial_pass(&job, id, &release.digest)? {
-        return Err(Error::new(
-            1,
-            "trial_unknown",
-            "The finished smoke trial proof is missing",
-        ));
-    }
-    Ok(attestation)
-}
-
 fn saved_trial_pass(job: &Dir, id: &str, digest: &str) -> Result<bool> {
     if job.stat("trial.json")?.is_none() {
         return Ok(false);
@@ -2506,6 +3603,7 @@ fn persist_trial_pass(
     sync(record)
 }
 
+#[cfg(test)]
 fn wait_for_trial(child: &mut Child, check: &impl Fn() -> Result<()>) -> Result<()> {
     let group = Pid::from_raw(i32::try_from(child.id()).map_err(|_| unknown_trial())?)
         .ok_or_else(unknown_trial)?;
@@ -2562,6 +3660,7 @@ fn process_group_settled(group: Pid) -> rustix::io::Result<bool> {
     }
 }
 
+#[cfg(test)]
 fn terminate_trial(child: &mut Child, group: Pid) -> Result<()> {
     let signal = |kind| match kill_process_group(group, kind) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
@@ -2642,6 +3741,329 @@ fn compare_smoke_outputs(
         }
     }
     check()
+}
+
+fn leader_start_time(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().nth(19)?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn trial_process_group(record: &Value) -> Result<Option<Pid>> {
+    let Some(raw) = record.get("process_group") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    raw.as_u64()
+        .and_then(|value| i32::try_from(value).ok())
+        .and_then(Pid::from_raw)
+        .map(Some)
+        .ok_or_else(|| Error::local("The saved trial process group is invalid"))
+}
+
+fn terminate_recovered_trial(group: Pid) -> Result<()> {
+    let signal = |kind| match kill_process_group(group, kind) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(_) => Err(unknown_trial()),
+    };
+    signal(Signal::TERM)?;
+    let grace = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < grace {
+        if trial_group_settled(group)? {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    signal(Signal::KILL)?;
+    let confirmation = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < confirmation {
+        if trial_group_settled(group)? {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(unknown_trial())
+}
+
+fn mark_trial_state(job: &Dir, record: &mut Value, state: &str) -> Result<()> {
+    record["state"] = json!(state);
+    record["finished_at"] = json!(local::now()?);
+    job.write_json("trial.json", record)
+}
+
+fn recover_smoke_trial(
+    job: &Dir,
+    record: &mut Value,
+    id: &str,
+    digest: &str,
+    interrupted: &AtomicBool,
+) -> Result<Value> {
+    if record["trial_id"] != id || record["digest"] != digest {
+        return Err(Error::local("The saved smoke trial identity changed"));
+    }
+    let Some(group) = trial_process_group(record)? else {
+        mark_trial_state(job, record, "unknown")?;
+        return Err(unknown_trial());
+    };
+    let deadline = trial_timestamp(record, "deadline")?;
+    loop {
+        if interrupted.load(Ordering::Acquire) {
+            return Err(Error::new(
+                130,
+                "interrupted",
+                "Sharing stopped while a staged smoke trial was running",
+            ));
+        }
+        if OffsetDateTime::now_utc() >= deadline {
+            if trial_group_settled(group)? {
+                mark_trial_state(job, record, "unknown")?;
+                return Err(unknown_trial());
+            }
+            terminate_recovered_trial(group)?;
+            mark_trial_state(job, record, "timed_out")?;
+            return Err(Error::new(
+                1,
+                "smoke_test_timeout",
+                "The staged smoke trial exceeded its deadline",
+            ));
+        }
+        if trial_group_settled(group)? {
+            mark_trial_state(job, record, "unknown")?;
+            return Err(unknown_trial());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn run_smoke_trial_task(
+    home_path: PathBuf,
+    release: Arc<Release>,
+    id: String,
+    worker: Option<Worker>,
+    authority: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
+) -> Result<Value> {
+    let home = Dir::open(&home_path, false)?;
+    let job = home.ensure("trials")?.ensure(&id)?;
+    let _lock = job.lock("trial.lock")?;
+    let attestation = json!({
+        "trial_id": id,
+        "digest": release.digest,
+        "outcome": "passed",
+    });
+    if job.stat("trial.json")?.is_some() {
+        let mut record = job.json("trial.json")?;
+        if record["schema_version"] != 1
+            || record["trial_id"] != id
+            || record["digest"] != release.digest
+        {
+            return Err(Error::local("The saved smoke trial identity changed"));
+        }
+        match record["state"].as_str() {
+            Some("passed") => {
+                if saved_trial_pass(&job, &id, &release.digest)? {
+                    return Ok(attestation);
+                }
+            }
+            Some("intent" | "running") => {
+                return recover_smoke_trial(&job, &mut record, &id, &release.digest, &interrupted);
+            }
+            Some("unknown") => return Err(unknown_trial()),
+            Some("failed" | "timed_out" | "interrupted") => {
+                return Err(Error::new(
+                    1,
+                    "trial_failed",
+                    "The previous smoke trial did not pass; repair the candidate before a fresh attempt",
+                ));
+            }
+            _ => return Err(Error::local("The saved smoke trial state is invalid")),
+        }
+    }
+    let worker = worker.ok_or_else(|| Error::local("A fresh smoke trial requires a live lease"))?;
+    worker.validity()?.check()?;
+    if !authority.load(Ordering::Acquire) {
+        return Err(Error::local(
+            "The worker lost authority before the staged smoke trial",
+        ));
+    }
+    release.revalidate()?;
+    let fixture = publication::smoke_fixture(&release.dir, &release.manifest)?
+        .ok_or_else(|| Error::local("A trial registration omitted its staged fixture"))?;
+    let fixture_inputs =
+        publication::file_tree(&fixture.inputs, &release.manifest["inputs"]["files"], true)?;
+    let names = fixture
+        .inputs
+        .names()?
+        .into_iter()
+        .filter(|name| name != "parameters.json")
+        .collect::<Vec<_>>();
+    prepare_execution(&job, &fixture.parameters, |inputs| {
+        fixture_inputs.freeze(&fixture.inputs, inputs, &names)?;
+        Ok(())
+    })?;
+    let tree = directory_at(&job, "execution")?;
+    let logs = directory_at(&tree, "logs")?;
+    logs.write_new("stdout", b"", PRIVATE)?;
+    logs.write_new("stderr", b"", PRIVATE)?;
+    let mut launch = local_program(&release, &job, &tree, &id)?;
+    launch
+        .program
+        .command
+        .stdout(logs.append_file("stdout")?)
+        .stderr(logs.append_file("stderr")?);
+    let clock = TrialClock::new(fixture.budget);
+    let started_at = clock
+        .started_at
+        .format(&Rfc3339)
+        .map_err(|_| Error::local("Invalid smoke start time"))?;
+    let deadline = clock
+        .deadline
+        .format(&Rfc3339)
+        .map_err(|_| Error::local("Invalid smoke deadline"))?;
+    let mut record = json!({
+        "schema_version": 1,
+        "trial_id": id,
+        "digest": release.digest,
+        "workspace": tree.path,
+        "started_at": started_at,
+        "deadline": deadline,
+        "state": "intent",
+    });
+    job.write_json("trial.json", &record)?;
+    worker.validity()?.check()?;
+    if interrupted.load(Ordering::Acquire) {
+        mark_trial_state(&job, &mut record, "interrupted")?;
+        return Err(Error::new(
+            130,
+            "interrupted",
+            "Sharing was interrupted before the staged smoke trial",
+        ));
+    }
+    if !authority.load(Ordering::Acquire) {
+        mark_trial_state(&job, &mut record, "interrupted")?;
+        return Err(Error::local(
+            "The worker lost authority before the staged smoke trial",
+        ));
+    }
+    let mut child = match launch.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            mark_trial_state(&job, &mut record, "failed")?;
+            return Err(Error::local("Could not launch the staged smoke program"));
+        }
+    };
+    let pid = child.id();
+    let group = Pid::from_raw(i32::try_from(pid).map_err(|_| unknown_trial())?)
+        .ok_or_else(unknown_trial)?;
+    record["state"] = json!("running");
+    record["process_id"] = json!(pid);
+    record["process_group"] = json!(pid);
+    if let Some(start) = leader_start_time(pid) {
+        record["leader_start_time"] = json!(start);
+    }
+    job.write_json("trial.json", &record)?;
+    let deadline_due = |now: OffsetDateTime| now >= clock.deadline;
+    let result = loop {
+        if interrupted.load(Ordering::Acquire) {
+            break Err(Error::new(
+                130,
+                "interrupted",
+                "Sharing stopped while a staged smoke trial was running",
+            ));
+        }
+        let leader = trial_leader(&mut child)?;
+        let settled = trial_group_settled(group)?;
+        if leader.is_some() && settled {
+            break if clock.check().is_err() || deadline_due(OffsetDateTime::now_utc()) {
+                Err(Error::new(
+                    1,
+                    "smoke_test_timeout",
+                    "The staged smoke trial exceeded its deadline",
+                ))
+            } else {
+                leader.map_or_else(
+                    || Err(unknown_trial()),
+                    |status| {
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(Error::new(
+                                1,
+                                "smoke_test_failed",
+                                "The staged smoke program did not exit successfully",
+                            ))
+                        }
+                    },
+                )
+            };
+        }
+        if clock.check().is_err() || deadline_due(OffsetDateTime::now_utc()) {
+            match terminate_recovered_trial(group) {
+                Ok(()) => {
+                    let _ = child.wait();
+                    break Err(Error::new(
+                        1,
+                        "smoke_test_timeout",
+                        "The staged smoke trial exceeded its deadline",
+                    ));
+                }
+                Err(error) => break Err(error),
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let result = result.and_then(|()| {
+        logs.data_file("stdout")?.sync_all()?;
+        logs.data_file("stderr")?.sync_all()?;
+        let outputs = directory_at(&tree, "outputs")?;
+        compare_smoke_outputs(
+            &fixture.expected,
+            &outputs,
+            &release.manifest["outputs"],
+            &|| {
+                clock.check()?;
+                Ok(())
+            },
+        )?;
+        release.revalidate()?;
+        let finished_at = OffsetDateTime::now_utc();
+        clock.check_at(Instant::now(), finished_at)?;
+        persist_trial_pass(&job, &mut record, finished_at, || {
+            let confirmed_at = OffsetDateTime::now_utc();
+            clock.check_at(Instant::now(), confirmed_at)?;
+            Ok(confirmed_at)
+        })?;
+        Ok(())
+    });
+    if let Err(error) = &result
+        && error.code != "interrupted"
+    {
+        let state = match error.code.as_str() {
+            "smoke_test_timeout" => "timed_out",
+            "trial_unknown" => "unknown",
+            _ => "failed",
+        };
+        mark_trial_state(&job, &mut record, state)?;
+    }
+    result?;
+    if !saved_trial_pass(&job, &id, &release.digest)? {
+        return Err(Error::new(
+            1,
+            "trial_unknown",
+            "The finished smoke trial proof is missing",
+        ));
+    }
+    Ok(attestation)
 }
 
 fn smoke_mismatch(path: &str) -> Error {
@@ -3752,6 +5174,7 @@ mod tests {
         thread::scope(|scope| {
             let task = RunTask {
                 run_id: omitted.clone(),
+                version_id: local::unique(),
                 assignment_id: omitted_assignment.clone(),
                 delivery: UnlistedDelivery::Pending,
                 progress: Arc::new(RunProgress {
@@ -3953,6 +5376,7 @@ mod tests {
                 let receipt = json!({"run_id": run, "assignment_id": assignment});
                 let mut task = RunTask {
                     run_id: run.clone(),
+                    version_id: local::unique(),
                     assignment_id: assignment.clone(),
                     delivery: UnlistedDelivery::Pending,
                     progress: Arc::new(RunProgress {
