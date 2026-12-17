@@ -595,7 +595,6 @@ impl<'a> ServeState<'a> {
                         cleanup_pending_files(self.home)?;
                     }
                     LocalTrial::Unknown => {
-                        cleanup_pending_files(self.home)?;
                         return Ok(CandidateStatus::Failed(Error::new(
                             1,
                             "trial_unknown",
@@ -660,7 +659,6 @@ impl<'a> ServeState<'a> {
                 LocalTrial::Passed(proof) => pending.attestation = Some(proof),
                 LocalTrial::Missing | LocalTrial::Running => {}
                 LocalTrial::Failed | LocalTrial::Unknown => {
-                    cleanup_pending_files(self.home)?;
                     return Ok(CandidateStatus::Failed(Error::new(
                         1,
                         "trial_unknown",
